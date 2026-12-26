@@ -21,6 +21,8 @@ header button svg { width:19px;stroke:currentColor;fill:none;stroke-width:1.7;st
 select { font:14px system-ui;background:#1e2431;color:white;padding:8px;max-width:95%;border:1px solid #424d61;border-radius:8px }
 #sessions small { font:13px system-ui;color:#b0bcd4;margin-top:9px }
 output { overflow-wrap:anywhere }
+output[data-status="failed"] { color:#ff737e }
+output[data-status="interrupted"] { color:#ffe574 }
 button:hover,button[aria-pressed=true] { color:#79f8ce;border-color:currentColor }
 main { min-height:calc(100svh - 72px);display:grid;place-items:center;padding:32px 0 }
 section { width:min(94vw,900px,126vh);container-type:inline-size }

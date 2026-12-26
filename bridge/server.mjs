@@ -43,25 +43,47 @@ async function claude() {
   }).sort((a, b) => Number(b.pose === 2) - Number(a.pose === 2) || b.time - a.time)
 }
 
+const turnStates = new Map([
+  ['inProgress', ['В процессе', 0]],
+  ['completed', ['Готово', 3]],
+  ['interrupted', ['Прервано', 5]],
+  ['failed', ['Ошибка', 6]]
+])
+
 async function codex() {
   const root = process.env.CODEX_HOME || join(homedir(), '.codex')
   const db = new DatabaseSync(join(root, 'state_5.sqlite'), { readOnly: true })
+  let history
 
   try {
-    const now = Date.now()
+    history = new DatabaseSync(join(root, 'thread_history_1.sqlite'), { readOnly: true })
+    const latest = history.prepare(`
+      SELECT status, started_at * 1000 AS start, completed_at * 1000 AS end, duration_ms
+      FROM thread_turns WHERE thread_id = ? ORDER BY rollout_ordinal DESC LIMIT 1
+    `)
     const rows = db.prepare(`
-      SELECT id, cwd, updated_at * 1000 AS time FROM threads
+      SELECT id, cwd FROM threads
       WHERE archived = 0 AND source IN ('cli', 'vscode', 'appServer')
         AND updated_at > ?
       ORDER BY updated_at DESC, id LIMIT 20
-    `).all(Math.floor(now / 1000) - 86400)
+    `).all(Math.floor(Date.now() / 1000) - 86400)
+    history.exec('BEGIN')
 
-    return rows.map(({ id, cwd, time }) => {
-      const fresh = now - time < 30000
+    return rows.map(({ id, cwd }) => {
+      const turn = latest.get(id)
+      const status = turnStates.has(turn?.status) ? turn.status : 'unknown'
+      const [label, pose] = turnStates.get(status) || ['Нет данных', 4]
+      const time = turn?.start ?? null
+      const elapsed = time != null && turn?.end != null ? turn.end - time : null
 
-      return session(id, cwd, fresh ? 'Обновлено' : 'В истории', fresh ? 0 : 4, time)
-    })
+      return {
+        ...session(id, cwd, label, pose, time),
+        status,
+        durationMs: turn?.duration_ms ?? elapsed
+      }
+    }).sort((a, b) => Number(b.status === 'inProgress') - Number(a.status === 'inProgress'))
   } finally {
+    history?.close()
     db.close()
   }
 }
@@ -71,7 +93,7 @@ let snapshot
 
 function sessions() {
   if (Date.now() >= expires) {
-    expires = Date.now() + 3000
+    expires = Date.now() + 1000
     snapshot = Promise.allSettled([claude(), codex()]).then(results =>
       results.map(result => result.status === 'fulfilled' ? result.value : null)
     )

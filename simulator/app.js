@@ -17,13 +17,39 @@ function displayState(agent) {
   return live ? agent.label : states[agent.state]
 }
 
+function duration(agent) {
+  const start = live ? agent.time : agent.since
+  const running = !live || agent.status === 'inProgress'
+  const ms = running && start != null ? Date.now() - start : agent.durationMs
+
+  if (!Number.isFinite(ms)) {
+    return ''
+  }
+
+  const seconds = Math.max(0, Math.floor(ms / 1000))
+  const minutes = Math.floor(seconds / 60)
+  const fields = minutes >= 60 ? [Math.floor(minutes / 60), minutes % 60] : [minutes]
+
+  return [...fields, seconds % 60].map(n => String(n).padStart(2, '0')).join(':')
+}
+
+function statusColor(agent, fallback) {
+  if (agent.status === 'failed') {
+    return '#ff737e'
+  }
+
+  return agent.state === 2 || agent.status === 'interrupted' ? '#ffe574' : fallback
+}
+
 function refresh() {
   agents = demo.map(({ name, color }, index) => {
     const list = lists[index]
     const item = list?.find(row => row.key === pinned[index]) || list?.[0]
 
     if (!item) {
-      pinned[index] = null
+      if (list) {
+        pinned[index] = null
+      }
 
       return { name, color, state: 4, project: '—', label: list ? 'Нет сессий' : 'Недоступен' }
     }
@@ -38,23 +64,25 @@ function refresh() {
 function showPicker() {
   const list = lists[selected] || []
   const options = list.map((item, i) => {
-    const time = new Date(item.time).toTimeString().slice(0, 8)
+    const time = item.time == null ? '—' : new Date(item.time).toTimeString().slice(0, 8)
 
     return new Option(`${i + 1} · ${item.project} · ${item.label} · ${time}`, item.key)
   })
 
-  if (document.activeElement !== picker) {
+  if (!list.length || document.activeElement !== picker) {
     picker.replaceChildren(...options)
     picker.hidden = !list.length
     picker.value = pinned[selected]
   }
 
   $('#sessions small').textContent = selected
-    ? 'Codex · до 20 диалогов за сутки · время обновления, без статуса выполнения'
+    ? 'Codex · до 20 диалогов за сутки · статус и время начала последнего запроса'
     : 'Claude Code · открытые сессии · время запуска'
 }
 
 async function poll() {
+  const started = performance.now()
+
   if (live && !document.hidden) {
     try {
       const response = await fetch('/sessions', {
@@ -76,7 +104,7 @@ async function poll() {
     }
   }
 
-  setTimeout(poll, 4000)
+  setTimeout(poll, Math.max(0, 2000 - (performance.now() - started)))
 }
 
 picker.onchange = () => {
@@ -136,6 +164,7 @@ function report() {
     showPicker()
   }
 
+  $('output').dataset.status = agent.status || ''
   $('output').textContent = !live && agent.state === 2
     ? agent.name + ' · Запустить тесты?  Y — да, N — нет'
     : agent.name + ' · ' + agent.project + ' · ' + displayState(agent)
@@ -327,8 +356,8 @@ function character(index, x, y) {
       }
     })
   })
-  const mark = ['', '...', '?', '✓', 'zZ'][state]
-  text(mark, x + 23, y + 7 + lift, state === 2 ? '#ffe574' : color, 13)
+  const mark = ['', '...', '?', '✓', 'zZ', 'Ⅱ', '!'][state]
+  text(mark, x + 23, y + 7 + lift, statusColor(agents[index], color), 13)
 
   for (const side of [-1, 1]) {
     const tap = state === 0 && (phase % 2 ? 1 : -1) === side
@@ -382,17 +411,16 @@ function draw() {
     const time = agent.time ? new Date(agent.time).toTimeString().slice(0, 8) : '—'
     text(title, 76, 36, agent.color, 12, 'left')
     text(live ? 'Сессия ' + number + '/' + count : agent.branch, 76, 50, '#b4b7e0', 10, 'left')
-    text(live ? (selected ? 'Обновлено ' : 'Запуск ') + time : actions[agent.state], 76, 70, '#fff', 11, 'left')
-    const elapsed = Math.floor((Date.now() - agent.since) / 1000)
-    const timer = live ? '' : '   ' + Math.floor(elapsed / 60) + ':' + String(elapsed % 60).padStart(2, '0')
-    text(displayState(agent) + timer, 120, 106, agent.color, 12)
+    text(live ? (selected ? 'Начало ' : 'Запуск ') + time : actions[agent.state], 76, 70, '#fff', 11, 'left')
+    const timer = duration(agent)
+    text([displayState(agent), timer].filter(Boolean).join('   '), 120, 106, statusColor(agent, agent.color), 12)
   } else {
     agents.forEach(({ name, color, state }, index) => {
       const x = 60 + index * 120
       const active = index === selected
       text(name, x, 33, color, 12)
       character(index, x, 49)
-      text(displayState(agents[index]), x, 104, state === 2 ? '#ffe574' : '#fff', 11)
+      text(displayState(agents[index]), x, 104, statusColor(agents[index], '#fff'), 11)
 
       if (active) {
         box(x - 49, 110, 98, 2, color)
