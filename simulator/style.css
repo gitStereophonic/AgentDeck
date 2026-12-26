@@ -60,6 +60,10 @@ small { display:block;font-size:1.35cqw }
 #keys b { color:#df5239 }
 nav { justify-content:center;gap:6px;margin-top:5cqw;font-size:14px;color:#b9c2d2;flex-wrap:wrap }
 nav button { padding:4px 8px;font:14px monospace;color:white;border-radius:6px }
+#effects { margin-top:12px }
+#effects:not([hidden]) { display:flex;flex-wrap:wrap;gap:7px }
+#effects button { font:12px system-ui;padding:6px 10px }
+#effects button[aria-pressed=true] { background:#143832 }
 nav span { display:flex;align-items:center;gap:6px;margin:0 6px }
 #step { margin:0 }
 output { display:block;text-align:center;margin:16px 0 0;color:#85e7c9;min-height:20px;font-size:14px }

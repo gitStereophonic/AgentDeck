@@ -8,7 +8,7 @@
 M5Canvas screen(&M5Cardputer.Display);
 WiFiUDP udp;
 mbedtls_gcm_context gcm;
-uint8_t request[32] = {'A','D','Q','2'};
+uint8_t request[32] = {'A','D','Q','3'};
 uint8_t packet[1434], plain[1406];
 uint32_t sent, received, lastDraw;
 bool listening, pending, linked, detail;
@@ -17,7 +17,8 @@ Preferences layout;
 int leftAgent = 1;
 const uint16_t colors[] = {0xfccb, 0x67f9};
 const char* names[] = {"Claude", "Codex"};
-const char* poses[] = {"Working", "Thinking", "Needs input", "Done", "Idle", "Stopped", "Error", "Edited", "Search"};
+const char* poses[] = {"Working", "Thinking", "Needs input", "Done", "Idle", "Stopped", "Error", "Edited", "Search",
+                       "Commit", "Push", "PR / MR", "Post", "Send", "Release", "Commit + Push"};
 
 struct Row {
   uint8_t key[8], state, pose;
@@ -250,6 +251,37 @@ void caption(const char* value, int x, int y, int limit, int age, uint16_t color
   }
 }
 
+const char* badges[] = {
+  "..44444...4445444.444454444555555555344454443344454443344454443333333333.........",
+  "....3.......333......111.....11211....11211....11111...3311133..3.555.3.....4....",
+  ".22..333.2..2.3.3..22..333..2....3...2..333...2.33.....223.....2..2......22......",
+  "......3.......33.....1133...111133..2111133...111133....33.33....33..3.....3.....",
+  ".........111111111211111112121111121112111211111222111121111121222222222.........",
+  "..2...55.222..155..222115....1111.....11112...5511222..55..2222......22.........."
+};
+
+void operationBadge(int pose, int x, int phase) {
+  int kind = pose == 15 ? (phase < 6 ? 9 : 10) : pose;
+  const uint16_t ink[] = {0, 0xff9a, 0x673f, 0xfb0d, 0xe4aa, 0xfeec};
+  int rise = kind == 10 ? phase : abs(6 - phase);
+  int left = x + 15 + (kind == 13 ? phase : 0);
+  int top = 51 - rise;
+  const char* sprite = badges[kind - 9];
+
+  for (int i = 0; i < 81; i++) {
+    if (sprite[i] != '.') {
+      box(left + i % 9 * 2, top + i / 9 * 2, 2, 2, ink[sprite[i] - '0']);
+    }
+  }
+
+  if (kind == 10) {
+    box(left + 8, top + 17, 2, 2 + phase % 4, 0xfc8b);
+  } else if (phase % 6 < 4) {
+    box(left + 17, top - 2, 6, 2, 0xfeec);
+    box(left + 19, top - 4, 2, 6, 0xfeec);
+  }
+}
+
 void character(int i, int x, int pose) {
   int phase = (tick + 3 * i) % 12;
   int y = 46 + (pose == 4 ? 5 : pose == 3 && phase < 3 ? -5 : phase < 6 ? 0 : -2);
@@ -279,7 +311,9 @@ void character(int i, int x, int pose) {
   for (int side : {-1,1}) {
     int hand = pose == 0 && (phase%2 ? 1 : -1) == side ? 68 : 72;
 
-    if (pose == 1 && side < 0) {
+    if (pose >= 9 && side > 0) {
+      hand = 67 - abs(6 - phase);
+    } else if (pose == 1 && side < 0) {
       hand = y + 6 + phase%4;
     } else if (pose == 3 || pose == 5) {
       hand = y + (pose == 3 ? 10 : 16);
@@ -288,7 +322,9 @@ void character(int i, int x, int pose) {
     box(x+side*(pose == 3 || pose == 5 ? 21 : 16)-3, hand, 6, 5, c);
   }
 
-  if (pose == 7) {
+  if (pose >= 9) {
+    operationBadge(pose, detail ? x - 6 : x, phase);
+  } else if (pose == 7) {
     box(x+16,69,11,2,TFT_WHITE);
 
     for (int j = 0; j < 6; j++) {
@@ -353,7 +389,7 @@ void draw() {
       const Agent& a = agents[i];
       const Row& row = a.rows[a.index];
       int x = detail ? 36 : (i == leftAgent ? 60 : 180);
-      bool valid = linked && a.count && row.pose <= 8;
+      bool valid = linked && a.count && row.pose < sizeof(poses) / sizeof(poses[0]);
       int pose = valid ? row.pose : 4;
       text(names[i],x,23,colors[i]);
       character(i,x,pose);

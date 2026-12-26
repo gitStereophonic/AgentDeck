@@ -18,6 +18,16 @@ function displayState(agent) {
 }
 
 const activityLabels = { thinking: 'Думает…', working: 'Работает', edited: 'Правка', searched: 'Поиск' }
+const operations = [
+  ['commit', 'Commit', 'Локальный коммит'],
+  ['push', 'Push', 'Отправка в Git'],
+  ['pr', 'PR / MR', 'Создание PR или MR'],
+  ['post', 'Публикация', 'Отзыв или комментарий'],
+  ['send', 'Сообщение', 'Отправка сообщения'],
+  ['deploy', 'Релиз', 'Релиз или деплой'],
+  ['commitPush', 'Commit + Push', 'Коммит и отправка']
+]
+const activityPoses = { thinking: 1, working: 0, edited: 7, searched: 8 }
 
 function duration(agent) {
   const start = live ? agent.time : agent.since
@@ -127,6 +137,24 @@ function setMode() {
 }
 const states = ['Пишет код', 'Думает…', 'Ждёт ответа', 'Готово', 'Спит', 'Прервано', 'Ошибка', 'Правка', 'Поиск']
 const actions = ['Изменяет файлы', 'Обдумывает задачу', 'Запустить тесты?', 'Задача завершена', 'Нет активных задач', 'Задача остановлена', 'Сбой задачи', 'Изменил файл', 'Искал в сети']
+const effectsPanel = $('#effects')
+operations.forEach(([key, title, description]) => {
+  const pose = states.length
+  states.push(title)
+  actions.push(description)
+  activityLabels[key] = title
+  activityPoses[key] = pose
+  const button = document.createElement('button')
+  button.textContent = title
+  button.title = 'Демо · ' + description
+  button.onclick = () => {
+    if (!live && !wifi) {
+      change(pose)
+      report()
+    }
+  }
+  effectsPanel.append(button)
+})
 const keys = [
   'Escape', ...'1234567890-=', 'Backspace',
   'Tab', ...'qwertyuiop[]\\',
@@ -184,6 +212,14 @@ function reset() {
 
 function report() {
   const agent = agents[selected]
+  effectsPanel.hidden = live || !!wifi
+
+  if (!effectsPanel.hidden) {
+    Array.from(effectsPanel.children).forEach((button, index) => {
+      button.setAttribute('aria-pressed', String(agent.state === index + 9))
+    })
+  }
+
   $('#sessions').hidden = !live || !!wifi
 
   if (wifi) {
@@ -502,7 +538,7 @@ keys.forEach((key, i) => {
 })
 
 const aliases = { ArrowLeft: ',', ArrowRight: '/', ArrowUp: ';', ArrowDown: '.' }
-document.querySelectorAll('nav button').forEach(button => {
+document.querySelectorAll('nav button[data-key]').forEach(button => {
   button.onclick = () => press(aliases[button.dataset.key] || button.dataset.key)
 })
 document.addEventListener('keydown', event => {
@@ -599,9 +635,40 @@ const faces = [
   ]
 ]
 
+const badges = [
+  '..44444...4445444.444454444555555555344454443344454443344454443333333333.........',
+  '....3.......333......111.....11211....11211....11111...3311133..3.555.3.....4....',
+  '.22..333.2..2.3.3..22..333..2....3...2..333...2.33.....223.....2..2......22......',
+  '......3.......33.....1133...111133..2111133...111133....33.33....33..3.....3.....',
+  '.........111111111211111112121111121112111211111222111121111121222222222.........',
+  '..2...55.222..155..222115....1111.....11112...5511222..55..2222......22..........'
+]
+
+function operationBadge(state, x, y, phase) {
+  const kind = state === 15 ? (phase < 6 ? 9 : 10) : state
+  const ink = ['', '#fff3d6', '#63e6ff', '#ff616f', '#e49450', '#ffdc63']
+  const rise = kind === 10 ? phase : Math.abs(6 - phase)
+  const left = x + 15 + (kind === 13 ? phase : 0)
+  const top = y + 5 - rise
+  const sprite = badges[kind - 9]
+
+  for (let i = 0; i < sprite.length; i++) {
+    if (sprite[i] !== '.') {
+      box(left + (i % 9) * 2, top + Math.floor(i / 9) * 2, 2, 2, ink[sprite[i]])
+    }
+  }
+
+  if (kind === 10) {
+    box(left + 8, top + 17, 2, 2 + phase % 4, '#ff9359')
+  } else if (phase % 6 < 4) {
+    box(left + 17, top - 2, 6, 2, '#ffdc63')
+    box(left + 19, top - 4, 2, 6, '#ffdc63')
+  }
+}
+
 function character(index, x, y) {
   const { color, activity } = agents[index]
-  const state = ({ thinking: 1, working: 0, edited: 7, searched: 8 })[activity] ?? agents[index].state
+  const state = activityPoses[activity] ?? agents[index].state
   const phase = (tick + index * 3) % 12
   const asleep = state === 4
   const lift = asleep ? 5 : state === 3 && phase < 3 ? -5 : phase < 6 ? 0 : -2
@@ -618,14 +685,19 @@ function character(index, x, y) {
     })
   })
   const mark = ['', '.'.repeat(1 + Math.floor(phase / 4)), '?', '✓', 'zZ', 'Ⅱ', '!', '', ''][state]
-  text(mark, x + 23, y + 7 + lift, state === 6 ? '#ff737e' : statusColor(agents[index], color), 13)
+
+  if (mark) {
+    text(mark, x + 23, y + 7 + lift, state === 6 ? '#ff737e' : statusColor(agents[index], color), 13)
+  }
 
   for (const side of [-1, 1]) {
     const tap = state === 0 && (phase % 2 ? 1 : -1) === side
     const reach = state === 5 || state === 3 ? 21 : 16
     let hand = tap ? 22 : 26
 
-    if (state === 1 && side === -1) {
+    if (state >= 9 && side === 1) {
+      hand = 21 - Math.abs(6 - phase)
+    } else if (state === 1 && side === -1) {
       hand = 6 + phase % 4
     } else if (state === 3 || state === 5) {
       hand = state === 3 ? 10 + lift : 16
@@ -634,7 +706,9 @@ function character(index, x, y) {
     box(x + side * reach - 3, y + hand, 6, 5, color)
   }
 
-  if (state === 7) {
+  if (state >= 9) {
+    operationBadge(state, detail ? x - 6 : x, y, phase)
+  } else if (state === 7) {
     const pen = x + 16 + phase % 5
     box(x + 16, y + 23, 11, 2, '#fff1cf')
 

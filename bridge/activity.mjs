@@ -1,5 +1,6 @@
 import { open, realpath } from 'node:fs/promises'
 import { join, sep } from 'node:path'
+import { callOperation, commandOperation, toolOperation } from './operations.mjs'
 
 const cursors = new Map()
 const claudeCursors = new Map()
@@ -22,10 +23,33 @@ export function retainActive(ids, provider = 'codex') {
   }
 }
 
+function signal(cursor, action, timestamp) {
+  const time = Date.parse(timestamp)
+
+  if (!action || !Number.isFinite(time)) {
+    return
+  }
+
+  if (action === 'push' && cursor.operation === 'commit' && time < cursor.expires) {
+    action = 'commitPush'
+  }
+
+  cursor.operation = action
+  cursor.expires = time + 5200
+}
+
 function consume(cursor, record) {
   const event = record.payload
 
   if (record.type === 'event_msg' && event?.type === 'item_completed') {
+    const item = event.item
+
+    if (item?.type === 'CommandExecution') {
+      signal(cursor, commandOperation(item.command), record.timestamp)
+    } else if (item?.type === 'McpToolCall' && !item.readOnlyHint) {
+      signal(cursor, toolOperation(item.tool), record.timestamp)
+    }
+
     const effect = effects.get(event.item?.type)
 
     if (effect && (!event.item.status || event.item.status === 'completed')) {
@@ -39,8 +63,11 @@ function consume(cursor, record) {
   }
 
   if (['function_call', 'custom_tool_call'].includes(event.type)) {
-    cursor.pending.set(event.call_id, true)
+    const action = callOperation(event)
+    cursor.pending.set(event.call_id, action)
+    signal(cursor, action, record.timestamp)
   } else if (['function_call_output', 'custom_tool_call_output'].includes(event.type)) {
+    signal(cursor, cursor.pending.get(event.call_id), record.timestamp)
     cursor.pending.delete(event.call_id)
     cursor.tapUntil = Date.parse(record.timestamp) + 1600
   }
@@ -57,7 +84,7 @@ function consumeClaude(cursor, record) {
       (typeof content === 'string' || (Array.isArray(content) && content.some(b => b.type === 'text') &&
         !content.some(b => b.type === 'tool_result')))) {
     cursor.pending.clear()
-    cursor.until = cursor.tapUntil = 0
+    cursor.until = cursor.tapUntil = cursor.expires = 0
   }
 
   if (!Array.isArray(content)) {
@@ -66,14 +93,17 @@ function consumeClaude(cursor, record) {
 
   for (const block of content) {
     if (record.type === 'assistant' && block.type === 'tool_use' && block.id) {
-      cursor.pending.set(block.id, claudeEffects.get(block.name) || 'working')
+      const action = block.name === 'Bash' ? commandOperation(block.input?.command) : toolOperation(block.name)
+      cursor.pending.set(block.id, { action, effect: claudeEffects.get(block.name) })
+      signal(cursor, action, record.timestamp)
     } else if (record.type === 'user' && block.type === 'tool_result' && block.tool_use_id) {
-      const effect = cursor.pending.get(block.tool_use_id)
+      const { action, effect } = cursor.pending.get(block.tool_use_id) || {}
+      signal(cursor, action, record.timestamp)
       cursor.pending.delete(block.tool_use_id)
       const time = Date.parse(record.timestamp)
       cursor.tapUntil = time + 1600
 
-      if (effect && effect !== 'working' && !block.is_error) {
+      if (effect && !block.is_error) {
         cursor.effect = effect
         cursor.until = time + 3600
       }
@@ -151,6 +181,10 @@ async function readActivity(directory, path, cache, id, consumeRecord, turn) {
         }
 
         cursor.partial = !cursor.skip && start < data.length ? Buffer.from(data.subarray(start)) : null
+      }
+
+      if (cursor.expires > Date.now()) {
+        return cursor.operation
       }
 
       if (cursor.until > Date.now()) {

@@ -15,6 +15,7 @@ if (!lan || key.length !== 32) {
 
 const socket = createSocket('udp4')
 const poses = { working: 0, thinking: 1, edited: 7, searched: 8 }
+const operationPoses = { commit: 9, push: 10, pr: 11, post: 12, send: 13, deploy: 14, commitPush: 15 }
 const algorithm = 'aes-256-gcm'
 const seen = new Set()
 let last = -Infinity
@@ -35,7 +36,7 @@ function putLabel(packet, offset, length, value) {
   }
 }
 
-function pack(lists) {
+function pack(lists, version) {
   const count = lists.reduce((sum, list) => sum + Math.min(20, list?.length || 0), 0)
   const stride = Math.min(95, Math.floor(1400 / Math.max(1, count)))
   const projectSize = Math.min(17, Math.floor((stride - 14) / 3))
@@ -52,7 +53,8 @@ function pack(lists) {
     for (const row of rows) {
       packet.write(row.key, offset, 8, 'hex')
       packet[offset + 8] = row.pose
-      packet[offset + 9] = poses[row.activity] ?? row.pose
+      const operation = version === 'ADQ3' ? operationPoses[row.activity] : undefined
+      packet[offset + 9] = operation ?? poses[row.activity] ?? row.pose
       const ms = row.durationMs ?? (row.time ? Date.now() - row.time : 0)
       packet.writeUInt32LE(Math.max(0, Math.min(0xffffffff, Math.floor(ms / 1000))), offset + 10)
       putLabel(packet, offset + 14, projectSize, row.project)
@@ -65,7 +67,9 @@ function pack(lists) {
 }
 
 socket.on('message', async (request, peer) => {
-  if (request.length !== 32 || request.toString('latin1', 0, 4) !== 'ADQ2' ||
+  const version = request.toString('latin1', 0, 4)
+
+  if (request.length !== 32 || !['ADQ2', 'ADQ3'].includes(version) ||
       performance.now() - last < 500 || !lan.netmask.split('.').every((mask, i) =>
         (peer.address.split('.')[i] & mask) === (address.split('.')[i] & mask))) {
     return
@@ -98,7 +102,7 @@ socket.on('message', async (request, peer) => {
     const response = await fetch('http://127.0.0.1:8764/sessions', {
       headers: { 'X-AgentDeck': '1' }, signal: AbortSignal.timeout(4200)
     })
-    const payload = pack(await response.json())
+    const payload = pack(await response.json(), version)
     const iv = randomBytes(12)
     const cipher = createCipheriv(algorithm, key, iv)
     cipher.setAAD(request)
