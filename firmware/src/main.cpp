@@ -1,0 +1,465 @@
+#include <M5Cardputer.h>
+#include <WiFi.h>
+#include <WiFiUdp.h>
+#include <mbedtls/gcm.h>
+#include <pair.h>
+
+M5Canvas screen(&M5Cardputer.Display);
+WiFiUDP udp;
+mbedtls_gcm_context gcm;
+uint8_t request[32] = {'A','D','Q','2'};
+uint8_t packet[1434], plain[1406];
+uint32_t sent, received, retryAt, lastDraw;
+bool listening, pending, linked, detail;
+int selected, tick, setupStep;
+String ssid, password;
+const uint16_t colors[] = {0xfccb, 0x67f9};
+const char* names[] = {"Claude", "Codex"};
+const char* poses[] = {"Working", "Thinking", "Needs input", "Done", "Idle", "Stopped", "Error", "Edited", "Search"};
+
+struct Row {
+  uint8_t key[8], state, pose;
+  uint32_t seconds;
+  char project[18];
+  char title[65];
+} __attribute__((packed));
+
+static_assert(offsetof(Row, project) == 14, "wire header size");
+
+struct Agent {
+  Row rows[20];
+  int count, index;
+  bool unavailable;
+  int changed;
+
+  void load(const uint8_t*& next, int n, int stride, int projectSize) {
+    uint8_t key[8];
+    memcpy(key, rows[index].key, 8);
+    unavailable = n == 255;
+    count = unavailable ? 0 : n;
+    index = 0;
+    const int titleSize = stride - 14 - projectSize;
+
+    for (int i = 0; i < count; i++) {
+      Row& row = rows[i];
+      memcpy(&row, next, 14 + projectSize);
+      row.project[projectSize] = 0;
+      memcpy(row.title, next + 14 + projectSize, titleSize);
+      row.title[titleSize] = 0;
+      next += stride;
+
+      if (!memcmp(rows[i].key, key, 8)) {
+        index = i;
+      }
+    }
+
+    if (count && memcmp(rows[index].key, key, 8)) {
+      changed = tick;
+    }
+  }
+} agents[2];
+
+void pollMac() {
+  uint32_t now = millis();
+
+  if (!WiFi.isConnected()) {
+    if (listening) {
+      udp.stop();
+      listening = linked = pending = false;
+    }
+
+    if (!setupStep && now - retryAt > 15000) {
+      WiFi.reconnect();
+      retryAt = now;
+    }
+
+    return;
+  }
+
+  if (!listening) {
+    listening = udp.begin(8766);
+    sent = now - 5000;
+  }
+
+  if (linked && now - received > 6500) {
+    linked = false;
+    Serial.println("DECK offline");
+  }
+
+  int size = udp.parsePacket();
+
+  if (size) {
+    int n = udp.read(packet, sizeof(packet));
+    udp.flush();
+
+    if (pending && n == size && n >= 34 && n <= sizeof(packet) &&
+        !mbedtls_gcm_auth_decrypt(&gcm, n - 28, packet, 12, request, 32, packet + n - 16, 16,
+                                  packet + 12, plain) && plain[0] == 'A' && plain[1] == 'N') {
+      int a = plain[2] == 255 ? 0 : plain[2];
+      int b = plain[3] == 255 ? 0 : plain[3];
+
+      int stride = plain[4], projectSize = plain[5];
+      int titleSize = stride - 14 - projectSize;
+
+      if (a <= 20 && b <= 20 && projectSize <= 17 && titleSize > 0 && titleSize <= 64 &&
+          n == 34 + (a + b) * stride) {
+        const uint8_t* next = plain + 6;
+        agents[0].load(next, plain[2], stride, projectSize);
+        agents[1].load(next, plain[3], stride, projectSize);
+        pending = false;
+        received = now;
+
+        if (!linked) {
+          Serial.printf("DECK live %d %d\n", a, b);
+        }
+
+        linked = true;
+      }
+    }
+  }
+
+  if (now - sent >= (pending ? 4600 : 1250)) {
+    sent = now;
+    esp_fill_random(request + 4, 12);
+    pending = !mbedtls_gcm_crypt_and_tag(&gcm, MBEDTLS_GCM_ENCRYPT, 0, request + 4, 12,
+                                        request, 4, plain, packet, 16, request + 16);
+
+    if (pending && udp.beginPacket(WiFi.broadcastIP(), 8765)) {
+      udp.write(request, sizeof(request));
+      udp.endPacket();
+    }
+  }
+}
+
+void connectWifi() {
+  retryAt = millis();
+  WiFi.disconnect();
+  WiFi.begin(ssid.c_str(), password.c_str());
+  password = "";
+  setupStep = 0;
+}
+
+void keyboard() {
+  auto& keys = M5Cardputer.Keyboard;
+
+  if (!keys.isChange() || !keys.isPressed()) {
+    return;
+  }
+
+  auto state = keys.keysState();
+
+  if (setupStep) {
+    String& field = setupStep == 1 ? ssid : password;
+
+    if (state.fn && keys.isKeyPressed('`')) {
+      password = "";
+      setupStep = 0;
+    } else if (state.del && field.length()) {
+      field.remove(field.length() - 1);
+    } else if (state.enter) {
+      if (setupStep == 1 && ssid.length()) {
+        setupStep = 2;
+      } else if (setupStep == 2 && (!password.length() || password.length() >= 8)) {
+        connectWifi();
+      }
+    } else {
+      for (char c : state.word) {
+        if (c >= 32 && c <= 126 && field.length() < (setupStep == 1 ? 32 : 63)) {
+          field += c;
+        }
+      }
+    }
+
+    return;
+  }
+
+  Agent& agent = agents[selected];
+
+  if (keys.isKeyPressed('w')) {
+    setupStep = 1;
+    ssid = password = "";
+  } else if (keys.isKeyPressed('1') || keys.isKeyPressed('2')) {
+    selected = keys.isKeyPressed('2');
+  } else if (keys.isKeyPressed(',') || keys.isKeyPressed('/')) {
+    selected ^= 1;
+  } else if (state.enter) {
+    detail = !detail;
+    agent.changed = tick;
+  } else if (state.del || keys.isKeyPressed('`')) {
+    detail = false;
+  } else if (agent.count && (state.space || keys.isKeyPressed('.') || keys.isKeyPressed(';'))) {
+    int delta = keys.isKeyPressed(';') ? -1 : 1;
+    agent.index = (agent.index + delta + agent.count) % agent.count;
+    agent.changed = tick;
+  }
+}
+
+const char* faces[2][12] = {
+  {
+    ".xx..........xx.",
+    ".xxx........xxx.",
+    ".xppxxxxxxxxppx.",
+    ".xppxxsxsxxxppx.",
+    ".xxxxxxxxxxxxxx.",
+    "xxxxxxxxxxxxxxxx",
+    "xxxddxxxxxxddxxx",
+    "xxxddxxxxxxddxxx",
+    "xppxxxwwwwxxxppx",
+    "xxxxxwwddwwxxxxx",
+    ".xxxxwwwwwwxxxx.",
+    "..ssssssssssss.."
+  },
+  {
+    ".......ww.......",
+    ".......xx.......",
+    ".......ss.......",
+    "..xxxxxxxxxxxx..",
+    ".xwwwwwwwwwwwwx.",
+    ".xxddddddddddxx.",
+    "sxxddxxddxxddxxs",
+    "sxxddxxddxxddxxs",
+    "sxxddddddddddxxs",
+    ".xxddddddddddxx.",
+    ".xxxxxxxxxxxxxx.",
+    "..ssssssssssss.."
+  }
+};
+
+void box(int x, int y, int w, int h, uint16_t color) {
+  screen.fillRect(x, y, w, h, color);
+}
+
+void text(const String& label, int x, int y, uint16_t color = TFT_WHITE) {
+  screen.setTextColor(color);
+  screen.drawCenterString(label, x, y);
+}
+
+// Russian capitals А..Я, one five-bit mask per scanline
+const uint8_t letters[32][7] = {
+  {14,17,17,31,17,17,17}, {31,16,16,30,17,17,30}, {30,17,17,30,17,17,30}, {31,16,16,16,16,16,16},
+  {6,10,10,10,10,31,17}, {31,16,16,30,16,16,31}, {21,21,21,14,21,21,21}, {14,17,1,6,1,17,14},
+  {17,17,19,21,25,17,17}, {10,4,17,19,21,25,17}, {17,18,20,24,20,18,17}, {7,9,9,9,9,9,17},
+  {17,27,21,21,17,17,17}, {17,17,17,31,17,17,17}, {14,17,17,17,17,17,14}, {31,17,17,17,17,17,17},
+  {30,17,17,30,16,16,16}, {14,17,16,16,16,17,14}, {31,4,4,4,4,4,4}, {17,17,17,15,1,17,14},
+  {4,14,21,21,21,14,4}, {17,17,10,4,10,17,17}, {18,18,18,18,18,31,1}, {17,17,17,15,1,1,1},
+  {21,21,21,21,21,21,31}, {21,21,21,21,21,31,1}, {24,8,8,14,9,9,14}, {17,17,17,29,21,21,29},
+  {16,16,16,30,17,17,30}, {14,17,1,7,1,17,14}, {18,21,21,29,21,21,18}, {15,17,17,15,5,9,17}
+};
+
+void caption(const char* value, int x, int y, int limit, int age, uint16_t color) {
+  int length = strlen(value);
+  int overflow = max(0, length - limit);
+  int start = constrain(age % (overflow + 18) - 9, 0, overflow);
+  int width = min(length, limit);
+  x -= width * 3;
+  screen.setTextColor(color);
+
+  for (int i = 0; i < width; i++, x += 6) {
+    uint8_t code = value[start + i];
+
+    if (code >= 128 && code <= 191) {
+      for (int line = 0; line < 7; line++) {
+        for (int col = 0; col < 5; col++) {
+          if (letters[code % 32][line] & (16 >> col)) {
+            screen.drawPixel(x + col, y + line, color);
+          }
+        }
+      }
+    } else {
+      screen.drawChar(code, x, y);
+    }
+  }
+}
+
+void character(int i, int x, int pose) {
+  int phase = (tick + 3 * i) % 12;
+  int y = 46 + (pose == 4 ? 5 : pose == 3 && phase < 3 ? -5 : phase < 6 ? 0 : -2);
+  uint16_t c = colors[i];
+  uint16_t dark = i ? 0x24f3 : 0xcaa7;
+  box(x-26,80,52,3,0x1085);
+  box(x-13,65,26,12,dark);
+
+  for (int j = 0; j < 12; j++) {
+    for (int k = 0; k < 16; k++) {
+      char pixel = faces[i][j][k];
+
+      if (pixel == '.') {
+        continue;
+      }
+
+      if (j == 6 && k > 2 && k < 13 && (phase == 11 || pose == 4)) {
+        pixel = i ? 'd' : 'x';
+      }
+
+      uint16_t ink = pixel == 'x' ? c : pixel == 's' ? dark : pixel == 'd' ? 0x10a6 :
+                     pixel == 'p' ? 0xfb2c : 0xff99;
+      box(x-16+k*2,y+j*2,2,2,ink);
+    }
+  }
+
+  for (int side : {-1,1}) {
+    int hand = pose == 0 && (phase%2 ? 1 : -1) == side ? 68 : 72;
+
+    if (pose == 1 && side < 0) {
+      hand = y + 6 + phase%4;
+    } else if (pose == 3 || pose == 5) {
+      hand = y + (pose == 3 ? 10 : 16);
+    }
+
+    box(x+side*(pose == 3 || pose == 5 ? 21 : 16)-3, hand, 6, 5, c);
+  }
+
+  if (pose == 7) {
+    box(x+16,69,11,2,TFT_WHITE);
+
+    for (int j = 0; j < 6; j++) {
+      box(x+16+phase%5+j*2,66-j*2,4,4,j == 5 ? 0xfb2c : j ? TFT_YELLOW : TFT_WHITE);
+    }
+  } else if (pose == 8) {
+    int lens = x+11+abs(phase-6);
+    box(lens,52,12,12,TFT_WHITE);
+    box(lens+2,54,8,8,0x4394);
+    box(lens+10,63,4,4,TFT_WHITE);
+    box(lens+13,66,4,4,TFT_WHITE);
+  } else if (pose == 3) {
+    screen.drawLine(x+20,y+5,x+23,y+8,c);
+    screen.drawLine(x+23,y+8,x+29,y,c);
+  } else {
+    const char* marks[] = {"","...","?","","zZ","II","!"};
+    text(pose == 1 ? String("...").substring(0,1+phase/4) : String(marks[pose]),x+24,y,
+         pose == 6 ? TFT_RED : pose == 2 ? TFT_YELLOW : c);
+  }
+
+  box(x-13,68,26,12,0x9cf9);
+  box(x-12,69,24,11,0x424d);
+  box(x-16,80,32,2,0xbd1c);
+  text(">_",x,71);
+}
+
+void draw() {
+  screen.fillScreen(0x1085);
+  const auto muted = 0xb59c;
+  text("AGENT DECK",39,4);
+  text(!WiFi.isConnected() ? "NO WIFI" : linked ? "LIVE" : "FIND MAC",121,4,linked ? colors[1] : TFT_YELLOW);
+  text(String(M5Cardputer.Power.getBatteryLevel())+"%",215,4,colors[1]);
+
+  if (setupStep) {
+    text(setupStep == 1 ? "Wi-Fi name (2.4 GHz)" : "Wi-Fi password",120,32,colors[1]);
+    String field = setupStep == 1 ? ssid : password;
+
+    if (setupStep == 2) {
+      for (int i = 0; i < field.length(); i++) {
+        field[i] = '*';
+      }
+    }
+
+    box(9,51,222,25,0x294b);
+    text(field.substring(field.length() > 32 ? field.length()-32 : 0)+"_",120,60);
+    text("Aa: Shift   DEL: erase",120,90,muted);
+    text("ENTER: next    Fn+Esc: cancel",120,115);
+  } else {
+    for (int y = 16; y < 85; y++) {
+      int t = y-16;
+      box(0,y,240,1,screen.color565(25+t*3,25+t,65+t));
+    }
+
+    for (int i = 1; i < 44; i++) {
+      box(i*53%240,19+i*i%41,1,1,(i+tick)%8 ? muted : TFT_WHITE);
+    }
+
+    for (int i = 0; i < 24; i++) {
+      int y = 54+i*17%26;
+      box(i*10,y,11,86-y,0x292a);
+
+      for (int j = y+3; j < 85; j += 6) {
+        box(i*10+3,j,2,2,j%4 ? 0x7313 : 0xfdb0);
+      }
+    }
+
+    box(0,85,240,2,0x7b53);
+
+    for (int i = 0; i < 2; i++) {
+      if (detail && i != selected) {
+        continue;
+      }
+
+      const Agent& a = agents[i];
+      const Row& row = a.rows[a.index];
+      int x = detail ? 36 : 60+i*120;
+      bool valid = linked && a.count && row.pose <= 8;
+      int pose = valid ? row.pose : 4;
+      text(names[i],x,23,colors[i]);
+      character(i,x,pose);
+      const char* label = !linked ? "Offline" : a.unavailable ? "Unavailable" : valid ? poses[pose] : "No session";
+      text(label,detail ? 120 : x,valid && !detail ? 102 : 93,
+           pose == 2 || pose == 5 ? TFT_YELLOW : pose == 6 ? 0xfbae : TFT_WHITE);
+
+      if (detail) {
+        box(70,21,165,61,0x10c7);
+        caption(valid ? row.title : "-",152,26,26,tick-a.changed,colors[i]);
+
+        if (valid) {
+          char line[36];
+          snprintf(line,sizeof(line),"%d/%d   %02lu:%02lu:%02lu",a.index+1,a.count,
+                   row.seconds/3600,row.seconds/60%60,row.seconds%60);
+          caption(row.project,152,40,26,0,muted);
+          text(line,152,54);
+          text(row.state <= 8 ? poses[row.state] : "-",152,68,muted);
+        }
+      } else {
+        if (valid) {
+          caption(row.title,x,90,19,tick-a.changed,colors[i]);
+        }
+
+        if (i == selected) {
+          box(x-45,111,90,2,colors[i]);
+          screen.fillTriangle(x-30,23,x-30,30,x-26,26,colors[i]);
+        }
+      }
+    }
+
+    box(0,113,240,22,0x2148);
+    text(!WiFi.isConnected() ? "W: Wi-Fi setup   2.4 GHz" : !linked ? "Start Mac bridge   W: Wi-Fi" :
+         detail ? "ESC: back   SPACE: session" : "1/2: agent  SPACE: next  OK: details",120,120,muted);
+  }
+
+  screen.pushSprite(0,0);
+  tick++;
+}
+
+void setup() {
+  auto config = M5.config();
+  M5Cardputer.begin(config, true);
+  Serial.begin(115200);
+  M5Cardputer.Display.setBrightness(145);
+  screen.setColorDepth(8);
+  screen.createSprite(240,135);
+  screen.setFont(&fonts::Font0);
+  mbedtls_gcm_init(&gcm);
+  mbedtls_gcm_setkey(&gcm, MBEDTLS_CIPHER_ID_AES, pairKey, 256);
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
+  WiFi.begin();
+}
+
+void loop() {
+  M5Cardputer.update();
+  keyboard();
+  pollMac();
+
+  if (millis() - lastDraw >= 160) {
+    lastDraw = millis();
+    draw();
+  }
+
+  static uint32_t reported;
+
+  if (millis() - reported > 4000) {
+    reported = millis();
+    Serial.printf("DECK wifi=%d live=%d rows=%d,%d named=%d,%d heap=%u\n",WiFi.isConnected(),linked,
+                  agents[0].count,agents[1].count,!!agents[0].rows[agents[0].index].title[0],
+                  !!agents[1].rows[agents[1].index].title[0],ESP.getFreeHeap());
+  }
+
+  delay(8);
+}

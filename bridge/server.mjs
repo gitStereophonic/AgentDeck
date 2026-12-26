@@ -20,10 +20,13 @@ const pages = new Map([
   ['/app.js', ['app.js', 'text/javascript']]
 ])
 
-function session(id, cwd, label, pose, time) {
+function session(id, cwd, label, pose, time, name) {
+  const key = createHmac('sha256', salt).update(id).digest('hex').slice(0, 16)
+  const project = basename(cwd || '') || '—'
+
   return {
-    key: createHmac('sha256', salt).update(id).digest('hex').slice(0, 16),
-    project: basename(cwd || '') || '—',
+    key, project,
+    sessionName: name?.replace(/\s+/g, ' ').trim() || project + ' #' + key.slice(0, 4),
     label, pose, time
   }
 }
@@ -50,7 +53,7 @@ async function claude() {
     }
 
     return {
-      ...session(id, item.cwd, label, pose, item.startedAt),
+      ...session(id, item.cwd, label, pose, item.startedAt, item.name),
       status,
       activity: pose === 0 ? await active.get(id) : null
     }
@@ -80,7 +83,7 @@ async function codex() {
       FROM thread_turns WHERE thread_id = ? ORDER BY rollout_ordinal DESC LIMIT 1
     `)
     const rows = db.prepare(`
-      SELECT id, cwd, rollout_path FROM threads
+      SELECT id, cwd, rollout_path, name FROM threads
       WHERE archived = 0 AND source IN ('cli', 'vscode', 'appServer')
         AND updated_at > ?
       ORDER BY updated_at DESC, id LIMIT 20
@@ -88,7 +91,7 @@ async function codex() {
     history.exec('BEGIN')
 
     const active = new Set()
-    const items = rows.map(async ({ id, cwd, rollout_path }) => {
+    const items = rows.map(async ({ id, cwd, rollout_path, name }) => {
       const turn = latest.get(id)
       const status = turnStates.has(turn?.status) ? turn.status : 'unknown'
       const [label, pose] = turnStates.get(status) || ['Нет данных', 4]
@@ -102,7 +105,7 @@ async function codex() {
       }
 
       return {
-        ...session(id, cwd, label, pose, time),
+        ...session(id, cwd, label, pose, time, name),
         status,
         activity: animation,
         durationMs: turn?.duration_ms ?? elapsed

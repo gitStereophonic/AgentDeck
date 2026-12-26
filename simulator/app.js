@@ -58,7 +58,10 @@ function refresh() {
 
     pinned[index] = item.key
 
-    return { name, color, ...item, state: item.pose }
+    const last = agents[index]
+    const titleStart = last.key === item.key && last.sessionName === item.sessionName ? last.titleStart : tick
+
+    return { name, color, ...item, state: item.pose, titleStart }
   })
   report()
 }
@@ -68,7 +71,7 @@ function showPicker() {
   const options = list.map((item, i) => {
     const time = item.time == null ? '—' : new Date(item.time).toTimeString().slice(0, 8)
 
-    return new Option(`${i + 1} · ${item.project} · ${item.label} · ${time}`, item.key)
+    return new Option(`${i + 1} · ${item.sessionName} · ${item.project} · ${item.label} · ${time}`, item.key)
   })
 
   if (!list.length || document.activeElement !== picker) {
@@ -170,7 +173,7 @@ function report() {
   $('output').dataset.activity = agent.activity || ''
   $('output').textContent = !live && agent.state === 2
     ? agent.name + ' · Запустить тесты?  Y — да, N — нет'
-    : [agent.name, agent.project, agent.activity && agent.label !== displayState(agent) && agent.label,
+    : [agent.name, agent.sessionName, agent.project, agent.activity && agent.label !== displayState(agent) && agent.label,
       displayState(agent)].filter(Boolean).join(' · ')
   draw()
 }
@@ -400,6 +403,25 @@ function character(index, x, y) {
   text('>_', x, y + 31, '#fff', 8)
 }
 
+function sessionTitle(agent, x, y, width) {
+  const title = agent.sessionName
+
+  if (!title) {
+    return
+  }
+
+  ctx.save()
+  ctx.beginPath()
+  ctx.rect(x - width / 2, y - 11, width, 14)
+  ctx.clip()
+  ctx.font = 'bold 10px monospace'
+  const overflow = Math.max(0, Math.ceil(ctx.measureText(title).width) - width)
+  const phase = (reduced.matches ? 0 : (tick - agent.titleStart) * 2) % (overflow + 32)
+  const shift = Math.max(0, Math.min(overflow, phase - 16))
+  text(title, overflow ? x - width / 2 - shift : x, y, agent.color, 10, overflow ? 'left' : 'center')
+  ctx.restore()
+}
+
 function draw() {
   const gradient = ctx.createLinearGradient(0, 15, 0, 88)
   gradient.addColorStop(0, '#171941')
@@ -439,8 +461,13 @@ function draw() {
     const count = lists[selected]?.length || 0
     const number = (lists[selected]?.findIndex(row => row.key === agent.key) ?? -1) + 1
     const time = agent.time ? new Date(agent.time).toTimeString().slice(0, 8) : '—'
-    text(title, 76, 36, agent.color, 12, 'left')
-    text(live ? 'Сессия ' + number + '/' + count : agent.branch, 76, 50, '#b4b7e0', 10, 'left')
+    if (agent.sessionName) {
+      sessionTitle(agent, 152, 35, 150)
+    } else {
+      text(title, 76, 36, agent.color, 12, 'left')
+    }
+
+    text(live ? number + '/' + count + ' ' + title : agent.branch, 76, 50, '#b4b7e0', 10, 'left')
     text(live ? (selected ? 'Начало ' : 'Запуск ') + time : actions[agent.state], 76, 70, '#fff', 11, 'left')
     const timer = duration(agent)
     text([displayState(agent), timer].filter(Boolean).join('   '), 120, 106, statusColor(agent, agent.color), 12)
@@ -450,10 +477,11 @@ function draw() {
       const active = index === selected
       text(name, x, 33, color, 12)
       character(index, x, 49)
-      text(displayState(agents[index]), x, 104, statusColor(agents[index], '#fff'), 11)
+      sessionTitle(agents[index], x, 99, 112)
+      text(displayState(agents[index]), x, live ? 111 : 104, statusColor(agents[index], '#fff'), 11)
 
       if (active) {
-        box(x - 49, 110, 98, 2, color)
+        box(x - 49, live ? 114 : 110, 98, 2, color)
         text('▶', x - 33, 32, color, 8)
       }
     })
