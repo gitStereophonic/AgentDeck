@@ -162,6 +162,8 @@ function swapAgents() {
 }
 
 function reset() {
+  clearTimeout(wifi?.timer)
+  wifi = null
   selected = leftAgent
   detail = false
 
@@ -182,6 +184,18 @@ function reset() {
 
 function report() {
   const agent = agents[selected]
+  $('#sessions').hidden = !live || !!wifi
+
+  if (wifi) {
+    caption.textContent = 'WI-FI · ДЕМО'
+    $('output').dataset.status = ''
+    $('output').dataset.activity = ''
+    $('output').textContent = 'Тестовое меню Wi-Fi · вымышленные сети · не вводи настоящий пароль'
+    draw()
+
+    return
+  }
+
   caption.textContent = live ? (lists.every(Boolean) ? 'LIVE' : lists.some(Boolean) ? 'ЧАСТИЧНО' : 'НЕТ СВЯЗИ') : 'ДЕМО'
 
   if (live) {
@@ -219,7 +233,209 @@ function change(state) {
   agent.since = Date.now()
 }
 
+const nearby = ['Studio', 'Workshop', 'Guest', 'Pixel Lab', 'Garden', 'Pocket']
+const saved = new Set(['Studio'])
+let connected = 'Studio'
+let wifi = null
+
+function wifiRows() {
+  return wifi.savedOnly ? [...saved] : nearby
+}
+
+function wifiScreen(page) {
+  clearTimeout(wifi?.timer)
+
+  if (!page) {
+    wifi = null
+  } else {
+    wifi = { ...wifi, page, error: '', length: 0 }
+
+    if (page === 'scan') {
+      wifi.index = 0
+      wifi.savedOnly = false
+      wifi.timer = setTimeout(() => wifiScreen('list'), 700)
+    } else if (page === 'join') {
+      wifi.timer = setTimeout(() => {
+        connected = wifi.name
+
+        if (!wifi.open) {
+          saved.add(connected)
+        }
+
+        wifiScreen('done')
+      }, 900)
+    } else if (page === 'done') {
+      wifi.timer = setTimeout(() => wifiScreen(null), 2000)
+    }
+  }
+
+  report()
+}
+
+function wifiPress(key) {
+  const rows = wifiRows()
+  const page = wifi.page
+
+  if (key === 'Escape') {
+    wifiScreen(['manual', 'password', 'open', 'forget'].includes(page) ? 'list' : null)
+
+    return
+  }
+
+  if (page === 'list') {
+    if (key === 'r') {
+      wifiScreen('scan')
+    } else if (key === 's') {
+      wifi.savedOnly = true
+      wifi.index = 0
+    } else if (key === 'm') {
+      wifi.name = ''
+      wifi.manual = true
+      wifi.open = false
+      wifiScreen('manual')
+    } else if (rows.length && (key === ';' || key === '.')) {
+      wifi.index = (wifi.index + (key === ';' ? -1 : 1) + rows.length) % rows.length
+    } else if (rows.length && ['Enter', 'e', 'f'].includes(key)) {
+      wifi.name = rows[wifi.index]
+      wifi.manual = false
+      wifi.open = wifi.name === 'Guest'
+
+      if (key === 'f') {
+        if (saved.has(wifi.name)) {
+          wifiScreen('forget')
+        }
+      } else {
+        wifiScreen(wifi.open ? 'open' : saved.has(wifi.name) && key !== 'e' ? 'join' : 'password')
+      }
+    }
+  } else if (page === 'manual' || page === 'password') {
+    wifi.error = ''
+
+    if (key === 'Enter') {
+      if (page === 'manual' && wifi.name) {
+        wifiScreen('password')
+      } else if (page === 'password') {
+        if (wifi.manual && !wifi.length) {
+          wifi.open = true
+          wifiScreen('open')
+        } else if (wifi.length < 8) {
+          wifi.error = 'Minimum 8 characters'
+        } else if (!saved.has(wifi.name) && saved.size >= 5) {
+          wifi.error = 'Full - Esc, S, F to forget'
+        } else {
+          wifiScreen('join')
+        }
+      }
+    } else if (key === 'Backspace') {
+      if (page === 'manual') {
+        wifi.name = wifi.name.slice(0, -1)
+      } else {
+        wifi.length = Math.max(0, wifi.length - 1)
+      }
+    } else if (/^[ -~]$/.test(key)) {
+      if (page === 'manual') {
+        wifi.name = (wifi.name + key).slice(0, 32)
+      } else {
+        wifi.length = Math.min(63, wifi.length + 1)
+      }
+    }
+  } else if (page === 'open' && key === 'Enter') {
+    wifiScreen('join')
+  } else if (page === 'forget' && key === 'Enter') {
+    saved.delete(wifi.name)
+
+    if (connected === wifi.name) {
+      connected = ''
+    }
+
+    wifi.savedOnly = true
+    wifi.index = 0
+    wifiScreen('list')
+  } else if (page === 'done') {
+    wifiScreen(null)
+  }
+
+  report()
+}
+
+function drawWifi() {
+  const mint = '#64ffcf'
+  const muted = '#b4b7e0'
+  const page = wifi.page
+  let hint = 'Esc: back'
+  box(0, 0, 240, 135, '#101630')
+  box(0, 0, 240, 17, '#0c1124')
+  text('WI-FI', 22, 12, mint)
+  text('DEMO', 218, 12, '#ffe574')
+  box(0, 114, 240, 21, '#222b46')
+
+  if (page === 'scan') {
+    text('Scanning 2.4 GHz…', 120, 67, mint)
+  } else if (page === 'list') {
+    const rows = wifiRows()
+    const first = Math.max(0, Math.min(wifi.index - 1, rows.length - 4))
+    text(wifi.savedOnly ? 'SAVED NETWORKS' : 'NEARBY  2.4 GHz', 120, 12)
+    text('R: scan   S: saved   M: manual', 120, 108, muted)
+
+    if (!rows.length) {
+      text('No saved networks', 120, 64, muted)
+    }
+
+    rows.slice(first, first + 4).forEach((name, i) => {
+      const y = 34 + 18 * i
+      const active = wifi.index === first + i
+
+      if (active) {
+        box(4, y - 11, 232, 16, '#324478')
+        text('▶', 12, y, mint)
+      }
+
+      text(name.length > 23 ? name.slice(0, 22) + '…' : name, 21, y, '#fff', 10, 'left')
+      text(connected === name ? 'ON' : saved.has(name) ? 'SAVED' : name === 'Guest' ? 'OPEN' : 'LOCK',
+        181, y, saved.has(name) || connected === name ? mint : muted)
+
+      if (!wifi.savedOnly) {
+        for (let j = 0; j < 4; j++) {
+          box(208 + j * 6, y - 2 - j * 2, 4, 2 + j * 2, j < 4 - Math.floor((first + i) / 2) ? mint : '#44496e')
+        }
+      }
+    })
+    hint = '↑↓  Enter   E: edit   F: forget   Esc'
+  } else {
+    text(page === 'manual' ? 'Wi-Fi name' : wifi.name, 120, 38, mint)
+
+    if (page === 'password' || page === 'manual') {
+      box(9, 49, 222, 23, '#29416b')
+      text((page === 'manual' ? wifi.name : '*'.repeat(Math.min(wifi.length, 32))) + '_', 120, 64)
+      text(wifi.error || (page === 'manual' ? 'Enter hidden SSID' : 'Demo only: type any 8+ characters'), 120, 94, '#ffe574')
+      hint = 'Enter: next   Del: erase   Esc: back'
+    } else {
+      const labels = { join: 'Connecting…', done: wifi.open ? 'Connected once' : 'Connected and saved',
+        forget: 'Forget this network?', open: 'Open network - join once?' }
+      text(labels[page], 120, 76)
+
+      if (page === 'open' || page === 'forget') {
+        hint = 'Enter: confirm   Esc: cancel'
+      }
+    }
+  }
+
+  text(hint, 120, 128, muted, 9)
+}
+
 function press(key) {
+  if (wifi) {
+    wifiPress(key)
+
+    return
+  }
+
+  if (key === 'w') {
+    wifiScreen('scan')
+
+    return
+  }
+
   const button = buttons.get(key)
   button?.classList.add('down')
   setTimeout(() => button?.classList.remove('down'), 150)
@@ -295,11 +511,18 @@ document.addEventListener('keydown', event => {
     return
   }
 
-  if (event.target.matches('button:focus-visible') && [' ', 'Enter'].includes(event.key)) {
+  if (!wifi && event.target.matches('button:focus-visible') && [' ', 'Enter'].includes(event.key)) {
     return
   }
 
   const key = aliases[event.key] || (event.code.startsWith('Key') ? event.code.slice(3).toLowerCase() : event.key)
+
+  if (wifi && ['password', 'manual'].includes(wifi.page) && event.key.length === 1) {
+    event.preventDefault()
+    wifiPress(event.key)
+
+    return
+  }
 
   if (buttons.has(key)) {
     event.preventDefault()
@@ -315,6 +538,10 @@ document.addEventListener('click', event => {
   }
 })
 canvas.onclick = event => {
+  if (wifi) {
+    return
+  }
+
   if (!detail) {
     selected = event.offsetX < canvas.clientWidth / 2 ? leftAgent : 1 - leftAgent
   }
@@ -449,6 +676,12 @@ function sessionTitle(agent, x, y, width) {
 }
 
 function draw() {
+  if (wifi) {
+    drawWifi()
+
+    return
+  }
+
   const gradient = ctx.createLinearGradient(0, 15, 0, 88)
   gradient.addColorStop(0, '#171941')
   gradient.addColorStop(0.65, '#564588')
@@ -514,7 +747,7 @@ function draw() {
   }
 
   box(0, 117, 240, 18, '#222b46')
-  const hint = detail ? 'ESC назад   SPACE ' + (live ? 'сессия' : 'статус') : '1/2 выбор  TAB обмен  ENTER детали'
+  const hint = detail ? 'ESC назад   SPACE ' + (live ? 'сессия' : 'статус') : '1/2 выбор  TAB обмен  W Wi-Fi  ENTER'
   text(!live && agent.state === 2 ? 'Тесты?   Y да    N нет' : hint, 120, 130, '#d3dbfb', 10)
 }
 

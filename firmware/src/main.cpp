@@ -10,12 +10,11 @@ WiFiUDP udp;
 mbedtls_gcm_context gcm;
 uint8_t request[32] = {'A','D','Q','2'};
 uint8_t packet[1434], plain[1406];
-uint32_t sent, received, retryAt, lastDraw;
+uint32_t sent, received, lastDraw;
 bool listening, pending, linked, detail;
-int selected, tick, setupStep;
+int selected, tick;
 Preferences layout;
 int leftAgent = 1;
-String ssid, password;
 const uint16_t colors[] = {0xfccb, 0x67f9};
 const char* names[] = {"Claude", "Codex"};
 const char* poses[] = {"Working", "Thinking", "Needs input", "Done", "Idle", "Stopped", "Error", "Edited", "Search"};
@@ -62,6 +61,11 @@ struct Agent {
   }
 } agents[2];
 
+void box(int x, int y, int w, int h, uint16_t color);
+void text(const String& label, int x, int y, uint16_t color);
+void caption(const char* value, int x, int y, int limit, int age, uint16_t color);
+#include "wifi_menu.h"
+
 void pollMac() {
   uint32_t now = millis();
 
@@ -69,11 +73,6 @@ void pollMac() {
     if (listening) {
       udp.stop();
       listening = linked = pending = false;
-    }
-
-    if (!setupStep && now - retryAt > 15000) {
-      WiFi.reconnect();
-      retryAt = now;
     }
 
     return;
@@ -134,14 +133,6 @@ void pollMac() {
   }
 }
 
-void connectWifi() {
-  retryAt = millis();
-  WiFi.disconnect();
-  WiFi.begin(ssid.c_str(), password.c_str());
-  password = "";
-  setupStep = 0;
-}
-
 void keyboard() {
   auto& keys = M5Cardputer.Keyboard;
 
@@ -151,27 +142,9 @@ void keyboard() {
 
   auto state = keys.keysState();
 
-  if (setupStep) {
-    String& field = setupStep == 1 ? ssid : password;
-
-    if (state.fn && keys.isKeyPressed('`')) {
-      password = "";
-      setupStep = 0;
-    } else if (state.del && field.length()) {
-      field.remove(field.length() - 1);
-    } else if (state.enter) {
-      if (setupStep == 1 && ssid.length()) {
-        setupStep = 2;
-      } else if (setupStep == 2 && (!password.length() || password.length() >= 8)) {
-        connectWifi();
-      }
-    } else {
-      for (char c : state.word) {
-        if (c >= 32 && c <= 126 && field.length() < (setupStep == 1 ? 32 : 63)) {
-          field += c;
-        }
-      }
-    }
+  if (WifiMenu::page != WifiMenu::Closed) {
+    char c = state.word.empty() ? 0 : state.word.back();
+    WifiMenu::key(state, state.fn && keys.isKeyPressed('`') ? '`' : c);
 
     return;
   }
@@ -183,8 +156,7 @@ void keyboard() {
     layout.putBool("codexLeft", leftAgent == 1);
     detail = false;
   } else if (keys.isKeyPressed('w')) {
-    setupStep = 1;
-    ssid = password = "";
+    WifiMenu::scan();
   } else if (keys.isKeyPressed('1') || keys.isKeyPressed('2')) {
     selected = keys.isKeyPressed('1') ? leftAgent : 1 - leftAgent;
   } else if (keys.isKeyPressed(',') || keys.isKeyPressed('/')) {
@@ -350,20 +322,8 @@ void draw() {
   text(!WiFi.isConnected() ? "NO WIFI" : linked ? "LIVE" : "FIND MAC",121,4,linked ? colors[1] : TFT_YELLOW);
   text(String(M5Cardputer.Power.getBatteryLevel())+"%",215,4,colors[1]);
 
-  if (setupStep) {
-    text(setupStep == 1 ? "Wi-Fi name (2.4 GHz)" : "Wi-Fi password",120,32,colors[1]);
-    String field = setupStep == 1 ? ssid : password;
-
-    if (setupStep == 2) {
-      for (int i = 0; i < field.length(); i++) {
-        field[i] = '*';
-      }
-    }
-
-    box(9,51,222,25,0x294b);
-    text(field.substring(field.length() > 32 ? field.length()-32 : 0)+"_",120,60);
-    text("Aa: Shift   DEL: erase",120,90,muted);
-    text("ENTER: next    Fn+Esc: cancel",120,115);
+  if (WifiMenu::page != WifiMenu::Closed) {
+    WifiMenu::draw();
   } else {
     for (int y = 16; y < 85; y++) {
       int t = y-16;
@@ -447,14 +407,13 @@ void setup() {
   screen.setFont(&fonts::Font0);
   mbedtls_gcm_init(&gcm);
   mbedtls_gcm_setkey(&gcm, MBEDTLS_CIPHER_ID_AES, pairKey, 256);
-  WiFi.mode(WIFI_STA);
-  WiFi.setAutoReconnect(true);
-  WiFi.begin();
+  WifiMenu::begin();
 }
 
 void loop() {
   M5Cardputer.update();
   keyboard();
+  WifiMenu::update();
   pollMac();
 
   if (millis() - lastDraw >= 160) {
