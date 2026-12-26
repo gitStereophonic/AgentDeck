@@ -1,4 +1,5 @@
 #include <M5Cardputer.h>
+#include <Preferences.h>
 #include <WiFi.h>
 #include <WiFiUdp.h>
 #include <mbedtls/gcm.h>
@@ -12,6 +13,8 @@ uint8_t packet[1434], plain[1406];
 uint32_t sent, received, retryAt, lastDraw;
 bool listening, pending, linked, detail;
 int selected, tick, setupStep;
+Preferences layout;
+int leftAgent = 1;
 String ssid, password;
 const uint16_t colors[] = {0xfccb, 0x67f9};
 const char* names[] = {"Claude", "Codex"};
@@ -175,11 +178,15 @@ void keyboard() {
 
   Agent& agent = agents[selected];
 
-  if (keys.isKeyPressed('w')) {
+  if (state.tab && keys.isPressed() == 1) {
+    leftAgent = 1 - leftAgent;
+    layout.putBool("codexLeft", leftAgent == 1);
+    detail = false;
+  } else if (keys.isKeyPressed('w')) {
     setupStep = 1;
     ssid = password = "";
   } else if (keys.isKeyPressed('1') || keys.isKeyPressed('2')) {
-    selected = keys.isKeyPressed('2');
+    selected = keys.isKeyPressed('1') ? leftAgent : 1 - leftAgent;
   } else if (keys.isKeyPressed(',') || keys.isKeyPressed('/')) {
     selected ^= 1;
   } else if (state.enter) {
@@ -385,7 +392,7 @@ void draw() {
 
       const Agent& a = agents[i];
       const Row& row = a.rows[a.index];
-      int x = detail ? 36 : 60+i*120;
+      int x = detail ? 36 : (i == leftAgent ? 60 : 180);
       bool valid = linked && a.count && row.pose <= 8;
       int pose = valid ? row.pose : 4;
       text(names[i],x,23,colors[i]);
@@ -420,7 +427,7 @@ void draw() {
 
     box(0,113,240,22,0x2148);
     text(!WiFi.isConnected() ? "W: Wi-Fi setup   2.4 GHz" : !linked ? "Start Mac bridge   W: Wi-Fi" :
-         detail ? "ESC: back   SPACE: session" : "1/2: agent  SPACE: next  OK: details",120,120,muted);
+         detail ? "ESC: back   SPACE: session" : "1/2: pick  TAB: swap  SPACE: next",120,120,muted);
   }
 
   screen.pushSprite(0,0);
@@ -431,6 +438,9 @@ void setup() {
   auto config = M5.config();
   M5Cardputer.begin(config, true);
   Serial.begin(115200);
+  layout.begin("agentdeck", false);
+  leftAgent = layout.getBool("codexLeft", true) ? 1 : 0;
+  selected = leftAgent;
   M5Cardputer.Display.setBrightness(145);
   screen.setColorDepth(8);
   screen.createSprite(240,135);

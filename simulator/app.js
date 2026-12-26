@@ -141,9 +141,28 @@ let selected, detail, audio
 let sound = false
 let tick = 0
 const reduced = matchMedia('(prefers-reduced-motion: reduce)')
+const orderKey = 'agentdeck.leftAgent'
+let leftAgent = 1
+
+try {
+  leftAgent = localStorage.getItem(orderKey) === 'claude' ? 0 : 1
+} catch {
+  // Keep the default when the browser blocks storage
+}
+
+function swapAgents() {
+  leftAgent = 1 - leftAgent
+  detail = false
+
+  try {
+    localStorage.setItem(orderKey, leftAgent ? 'codex' : 'claude')
+  } catch {
+    // Keep the new order for this page
+  }
+}
 
 function reset() {
-  selected = 0
+  selected = leftAgent
   detail = false
 
   if (live) {
@@ -206,10 +225,12 @@ function press(key) {
   setTimeout(() => button?.classList.remove('down'), 150)
   const state = agents[selected].state
 
-  if (key in arrows) {
+  if (key === 'Tab') {
+    swapAgents()
+  } else if (key in arrows) {
     selected = 1 - selected
   } else if (key === '1' || key === '2') {
-    selected = Number(key) - 1
+    selected = key === '1' ? leftAgent : 1 - leftAgent
   } else if (key === 'Enter') {
     detail = !detail
   } else if (key === 'Escape' || key === 'Backspace') {
@@ -240,6 +261,10 @@ keys.forEach((key, i) => {
   const label = labels[key] || key
   button.textContent = label.toUpperCase()
 
+  if (key === 'Tab') {
+    button.title = 'Поменять агентов местами'
+  }
+
   if (key.length > 1) {
     const span = document.createElement('span')
     span.textContent = label
@@ -265,7 +290,8 @@ document.querySelectorAll('nav button').forEach(button => {
   button.onclick = () => press(aliases[button.dataset.key] || button.dataset.key)
 })
 document.addEventListener('keydown', event => {
-  if (event.target === picker || event.metaKey || event.ctrlKey || event.altKey || event.key === 'Tab') {
+  if (event.target === picker || event.metaKey || event.ctrlKey || event.altKey ||
+      (event.key === 'Tab' && (event.shiftKey || event.target !== document.body))) {
     return
   }
 
@@ -290,7 +316,7 @@ document.addEventListener('click', event => {
 })
 canvas.onclick = event => {
   if (!detail) {
-    selected = Number(event.offsetX >= canvas.clientWidth / 2)
+    selected = event.offsetX < canvas.clientWidth / 2 ? leftAgent : 1 - leftAgent
   }
 
   press('Enter')
@@ -473,7 +499,7 @@ function draw() {
     text([displayState(agent), timer].filter(Boolean).join('   '), 120, 106, statusColor(agent, agent.color), 12)
   } else {
     agents.forEach(({ name, color, state }, index) => {
-      const x = 60 + index * 120
+      const x = index === leftAgent ? 60 : 180
       const active = index === selected
       text(name, x, 33, color, 12)
       character(index, x, 49)
@@ -488,7 +514,7 @@ function draw() {
   }
 
   box(0, 117, 240, 18, '#222b46')
-  const hint = detail ? 'ESC назад   SPACE ' + (live ? 'сессия' : 'статус') : '← → выбор   ENTER детали'
+  const hint = detail ? 'ESC назад   SPACE ' + (live ? 'сессия' : 'статус') : '1/2 выбор  TAB обмен  ENTER детали'
   text(!live && agent.state === 2 ? 'Тесты?   Y да    N нет' : hint, 120, 130, '#d3dbfb', 10)
 }
 
