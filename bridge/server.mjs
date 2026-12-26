@@ -6,6 +6,7 @@ import { homedir } from 'node:os'
 import { basename, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { promisify } from 'node:util'
+import { activity, retainActive } from './activity.mjs'
 
 const run = promisify(execFile)
 const host = '127.0.0.1'
@@ -58,30 +59,44 @@ async function codex() {
   try {
     history = new DatabaseSync(join(root, 'thread_history_1.sqlite'), { readOnly: true })
     const latest = history.prepare(`
-      SELECT status, started_at * 1000 AS start, completed_at * 1000 AS end, duration_ms
+      SELECT turn_id, rollout_byte_offset, status, started_at * 1000 AS start,
+        completed_at * 1000 AS end, duration_ms
       FROM thread_turns WHERE thread_id = ? ORDER BY rollout_ordinal DESC LIMIT 1
     `)
     const rows = db.prepare(`
-      SELECT id, cwd FROM threads
+      SELECT id, cwd, rollout_path FROM threads
       WHERE archived = 0 AND source IN ('cli', 'vscode', 'appServer')
         AND updated_at > ?
       ORDER BY updated_at DESC, id LIMIT 20
     `).all(Math.floor(Date.now() / 1000) - 86400)
     history.exec('BEGIN')
 
-    return rows.map(({ id, cwd }) => {
+    const active = new Set()
+    const items = rows.map(async ({ id, cwd, rollout_path }) => {
       const turn = latest.get(id)
       const status = turnStates.has(turn?.status) ? turn.status : 'unknown'
       const [label, pose] = turnStates.get(status) || ['Нет данных', 4]
       const time = turn?.start ?? null
       const elapsed = time != null && turn?.end != null ? turn.end - time : null
+      let animation = null
+
+      if (status === 'inProgress') {
+        active.add(id)
+        animation = await activity(root, id, rollout_path, turn)
+      }
 
       return {
         ...session(id, cwd, label, pose, time),
         status,
+        activity: animation,
         durationMs: turn?.duration_ms ?? elapsed
       }
-    }).sort((a, b) => Number(b.status === 'inProgress') - Number(a.status === 'inProgress'))
+    })
+    retainActive(active)
+
+    return Promise.all(items).then(list =>
+      list.sort((a, b) => Number(b.status === 'inProgress') - Number(a.status === 'inProgress'))
+    )
   } finally {
     history?.close()
     db.close()
@@ -89,14 +104,18 @@ async function codex() {
 }
 
 let expires = 0
+let reading = false
 let snapshot
 
 function sessions() {
-  if (Date.now() >= expires) {
+  if (!reading && Date.now() >= expires) {
+    reading = true
     expires = Date.now() + 1000
     snapshot = Promise.allSettled([claude(), codex()]).then(results =>
       results.map(result => result.status === 'fulfilled' ? result.value : null)
-    )
+    ).finally(() => {
+      reading = false
+    })
   }
 
   return snapshot

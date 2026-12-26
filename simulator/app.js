@@ -14,8 +14,10 @@ const mode = $('#mode')
 const caption = $('.caption span:last-child')
 
 function displayState(agent) {
-  return live ? agent.label : states[agent.state]
+  return live ? activityLabels[agent.activity] || agent.label : states[agent.state]
 }
+
+const activityLabels = { thinking: 'Думает…', working: 'Работает', edited: 'Правка', searched: 'Поиск' }
 
 function duration(agent) {
   const start = live ? agent.time : agent.since
@@ -76,7 +78,7 @@ function showPicker() {
   }
 
   $('#sessions small').textContent = selected
-    ? 'Codex · до 20 диалогов за сутки · статус и время начала последнего запроса'
+    ? 'Codex · статус в списке · на экране примерная активность и недавние действия'
     : 'Claude Code · открытые сессии · время запуска'
 }
 
@@ -104,7 +106,7 @@ async function poll() {
     }
   }
 
-  setTimeout(poll, Math.max(0, 2000 - (performance.now() - started)))
+  setTimeout(poll, Math.max(0, 1100 - (performance.now() - started)))
 }
 
 picker.onchange = () => {
@@ -120,8 +122,8 @@ function setMode() {
   agents = demo
   reset()
 }
-const states = ['Пишет код', 'Проверяет', 'Ждёт ответа', 'Готово', 'Спит']
-const actions = ['Изменяет файлы', 'Читает изменения', 'Запустить тесты?', 'Задача завершена', 'Нет активных задач']
+const states = ['Пишет код', 'Думает…', 'Ждёт ответа', 'Готово', 'Спит', 'Прервано', 'Ошибка', 'Правка', 'Поиск']
+const actions = ['Изменяет файлы', 'Обдумывает задачу', 'Запустить тесты?', 'Задача завершена', 'Нет активных задач', 'Задача остановлена', 'Сбой задачи', 'Изменил файл', 'Искал в сети']
 const keys = [
   'Escape', ...'1234567890-=', 'Backspace',
   'Tab', ...'qwertyuiop[]\\',
@@ -165,9 +167,10 @@ function report() {
   }
 
   $('output').dataset.status = agent.status || ''
+  $('output').dataset.activity = agent.activity || ''
   $('output').textContent = !live && agent.state === 2
     ? agent.name + ' · Запустить тесты?  Y — да, N — нет'
-    : agent.name + ' · ' + agent.project + ' · ' + displayState(agent)
+    : [agent.name, agent.project, agent.activity && agent.label, displayState(agent)].filter(Boolean).join(' · ')
   draw()
 }
 
@@ -340,10 +343,11 @@ const faces = [
 ]
 
 function character(index, x, y) {
-  const { color, state } = agents[index]
+  const { color, activity } = agents[index]
+  const state = ({ thinking: 1, working: 0, edited: 7, searched: 8 })[activity] ?? agents[index].state
   const phase = (tick + index * 3) % 12
   const asleep = state === 4
-  const lift = asleep ? 5 : phase < 6 ? 0 : -2
+  const lift = asleep ? 5 : state === 3 && phase < 3 ? -5 : phase < 6 ? 0 : -2
   const palette = { x: color, s: index ? '#229c99' : '#cd553a', d: '#141731', p: '#fc6560', w: '#fff1cf' }
   box(x - 26, y + 34, 52, 3, '#10132a')
   box(x - 13, y + 20, 26, 12, palette.s)
@@ -356,12 +360,37 @@ function character(index, x, y) {
       }
     })
   })
-  const mark = ['', '...', '?', '✓', 'zZ', 'Ⅱ', '!'][state]
-  text(mark, x + 23, y + 7 + lift, statusColor(agents[index], color), 13)
+  const mark = ['', '.'.repeat(1 + Math.floor(phase / 4)), '?', '✓', 'zZ', 'Ⅱ', '!', '', ''][state]
+  text(mark, x + 23, y + 7 + lift, state === 6 ? '#ff737e' : statusColor(agents[index], color), 13)
 
   for (const side of [-1, 1]) {
     const tap = state === 0 && (phase % 2 ? 1 : -1) === side
-    box(x + side * 15 - 3, y + (tap ? 23 : 26), 6, 5, color)
+    const reach = state === 5 || state === 3 ? 21 : 16
+    let hand = tap ? 22 : 26
+
+    if (state === 1 && side === -1) {
+      hand = 6 + phase % 4
+    } else if (state === 3 || state === 5) {
+      hand = state === 3 ? 10 + lift : 16
+    }
+
+    box(x + side * reach - 3, y + hand, 6, 5, color)
+  }
+
+  if (state === 7) {
+    const pen = x + 16 + phase % 5
+    box(x + 16, y + 23, 11, 2, '#fff1cf')
+
+    for (let i = 0; i < 6; i++) {
+      box(pen + i * 2, y + 20 - i * 2, 4, 4, i === 5 ? '#ff737e' : i ? '#ffd264' : '#fff1cf')
+    }
+  } else if (state === 8) {
+    const lens = x + 11 + Math.abs(phase - 6)
+    box(lens, y + 6, 12, 12, '#fff1cf')
+    box(lens + 2, y + 8, 8, 8, '#44709f')
+    box(lens + 3, y + 9, 3, 3, '#adfaff')
+    box(lens + 10, y + 17, 4, 4, '#fff1cf')
+    box(lens + 13, y + 20, 4, 4, '#fff1cf')
   }
 
   box(x - 13, y + 22, 26, 12, '#959dce')
