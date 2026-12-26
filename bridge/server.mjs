@@ -6,7 +6,7 @@ import { homedir } from 'node:os'
 import { basename, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { promisify } from 'node:util'
-import { activity, retainActive } from './activity.mjs'
+import { activity, claudeActivity, retainActive } from './activity.mjs'
 
 const run = promisify(execFile)
 const host = '127.0.0.1'
@@ -34,14 +34,30 @@ async function claude() {
     ['busy', ['Работает', 0]], ['running', ['Работает', 0]],
     ['blocked', ['Ждёт ввода', 2]], ['waiting', ['Ждёт ввода', 2]],
     ['idle', ['Свободен', 4]], ['shell', ['Терминал', 1]],
-    ['completed', ['Готово', 3]], ['failed', ['Ошибка', 2]]
+    ['completed', ['Готово', 3]], ['failed', ['Ошибка', 6]],
+    ['interrupted', ['Прервано', 5]]
   ])
 
-  return JSON.parse(stdout).map(item => {
-    const [label, pose] = labels.get(item.status || item.state) || ['Открыта', 1]
+  const root = process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude')
+  const active = new Map()
+  const rows = await Promise.all(JSON.parse(stdout).map(async item => {
+    const status = item.status || item.state
+    const [label, pose] = labels.get(status) || ['Открыта', 1]
+    const id = item.sessionId || item.id
 
-    return session(item.sessionId || item.id, item.cwd, label, pose, item.startedAt)
-  }).sort((a, b) => Number(b.pose === 2) - Number(a.pose === 2) || b.time - a.time)
+    if (pose === 0 && !active.has(id)) {
+      active.set(id, claudeActivity(root, id, item.cwd))
+    }
+
+    return {
+      ...session(id, item.cwd, label, pose, item.startedAt),
+      status,
+      activity: pose === 0 ? await active.get(id) : null
+    }
+  }))
+  retainActive(active, 'claude')
+
+  return rows.sort((a, b) => Number(b.pose === 2) - Number(a.pose === 2) || b.time - a.time)
 }
 
 const turnStates = new Map([

@@ -79,7 +79,7 @@ function showPicker() {
 
   $('#sessions small').textContent = selected
     ? 'Codex · статус в списке · на экране примерная активность и недавние действия'
-    : 'Claude Code · открытые сессии · время запуска'
+    : 'Claude Code · статус и время запуска в списке · на экране примерная активность'
 }
 
 async function poll() {
@@ -170,7 +170,8 @@ function report() {
   $('output').dataset.activity = agent.activity || ''
   $('output').textContent = !live && agent.state === 2
     ? agent.name + ' · Запустить тесты?  Y — да, N — нет'
-    : [agent.name, agent.project, agent.activity && agent.label, displayState(agent)].filter(Boolean).join(' · ')
+    : [agent.name, agent.project, agent.activity && agent.label !== displayState(agent) && agent.label,
+      displayState(agent)].filter(Boolean).join(' · ')
   draw()
 }
 

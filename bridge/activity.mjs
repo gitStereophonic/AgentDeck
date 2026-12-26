@@ -2,15 +2,22 @@ import { open, realpath } from 'node:fs/promises'
 import { join, sep } from 'node:path'
 
 const cursors = new Map()
+const claudeCursors = new Map()
+const claudeEffects = new Map([
+  ['Edit', 'edited'], ['Write', 'edited'], ['MultiEdit', 'edited'], ['NotebookEdit', 'edited'],
+  ['WebSearch', 'searched'], ['WebFetch', 'searched']
+])
 const effects = new Map([
   ['FileChange', 'edited'],
   ['WebSearch', 'searched']
 ])
 
-export function retainActive(ids) {
-  for (const id of cursors.keys()) {
+export function retainActive(ids, provider = 'codex') {
+  const cache = provider === 'claude' ? claudeCursors : cursors
+
+  for (const id of cache.keys()) {
     if (!ids.has(id)) {
-      cursors.delete(id)
+      cache.delete(id)
     }
   }
 }
@@ -32,18 +39,68 @@ function consume(cursor, record) {
   }
 
   if (['function_call', 'custom_tool_call'].includes(event.type)) {
-    cursor.pending.add(event.call_id)
+    cursor.pending.set(event.call_id, true)
   } else if (['function_call_output', 'custom_tool_call_output'].includes(event.type)) {
     cursor.pending.delete(event.call_id)
     cursor.tapUntil = Date.parse(record.timestamp) + 1600
   }
 }
 
-export async function activity(root, id, path, turn) {
+function consumeClaude(cursor, record) {
+  const content = record.message?.content
+
+  if (record.isSidechain || !['assistant', 'user'].includes(record.type)) {
+    return
+  }
+
+  if (record.type === 'user' && !record.isMeta &&
+      (typeof content === 'string' || (Array.isArray(content) && content.some(b => b.type === 'text') &&
+        !content.some(b => b.type === 'tool_result')))) {
+    cursor.pending.clear()
+    cursor.until = cursor.tapUntil = 0
+  }
+
+  if (!Array.isArray(content)) {
+    return
+  }
+
+  for (const block of content) {
+    if (record.type === 'assistant' && block.type === 'tool_use' && block.id) {
+      cursor.pending.set(block.id, claudeEffects.get(block.name) || 'working')
+    } else if (record.type === 'user' && block.type === 'tool_result' && block.tool_use_id) {
+      const effect = cursor.pending.get(block.tool_use_id)
+      cursor.pending.delete(block.tool_use_id)
+      const time = Date.parse(record.timestamp)
+      cursor.tapUntil = time + 1600
+
+      if (effect && effect !== 'working' && !block.is_error) {
+        cursor.effect = effect
+        cursor.until = time + 3600
+      }
+    }
+  }
+}
+
+export function claudeActivity(root, id, cwd) {
+  if (!/^[a-z0-9-]+$/i.test(id) || !cwd) {
+    return null
+  }
+
+  const directory = join(root, 'projects')
+  const path = join(directory, cwd.replace(/[^a-z0-9]/gi, '-'), id + '.jsonl')
+
+  return readActivity(directory, path, claudeCursors, id, consumeClaude)
+}
+
+export function activity(root, id, path, turn) {
+  return readActivity(join(root, 'sessions'), path, cursors, id, consume, turn)
+}
+
+async function readActivity(directory, path, cache, id, consumeRecord, turn) {
   try {
     const file = await realpath(path)
 
-    if (!file.startsWith(await realpath(join(root, 'sessions')) + sep) || !file.endsWith('.jsonl')) {
+    if (!file.startsWith(await realpath(directory) + sep) || !file.endsWith('.jsonl')) {
       return null
     }
 
@@ -51,11 +108,12 @@ export async function activity(root, id, path, turn) {
 
     try {
       const { size, ino } = await handle.stat()
-      let cursor = cursors.get(id)
+      let cursor = cache.get(id)
 
-      if (!cursor || cursor.turn !== turn.turn_id || cursor.ino !== ino || cursor.offset > size) {
-        cursor = { turn: turn.turn_id, ino, offset: turn.rollout_byte_offset, pending: new Set() }
-        cursors.set(id, cursor)
+      if (!cursor || cursor.turn !== turn?.turn_id || cursor.ino !== ino || cursor.offset > size) {
+        const offset = turn ? turn.rollout_byte_offset : Math.max(0, size - 1024 * 1024)
+        cursor = { turn: turn?.turn_id, ino, offset, pending: new Map(), skip: !turn && offset > 0 }
+        cache.set(id, cursor)
       }
 
       if (!Number.isSafeInteger(cursor.offset) || cursor.offset < 0 || cursor.offset > size) {
@@ -77,15 +135,22 @@ export async function activity(root, id, path, turn) {
 
         for (let end = data.indexOf(10); end >= 0; end = data.indexOf(10, start)) {
           try {
-            consume(cursor, JSON.parse(data.toString('utf8', start, end)))
+            if (!cursor.skip) {
+              consumeRecord(cursor, JSON.parse(data.toString('utf8', start, end)))
+            }
           } catch {
             // Ignore malformed records without logging their contents
           }
 
+          cursor.skip = false
           start = end + 1
         }
 
-        cursor.partial = start < data.length ? Buffer.from(data.subarray(start)) : null
+        if (data.length - start > 4 * 1024 * 1024) {
+          cursor.skip = true
+        }
+
+        cursor.partial = !cursor.skip && start < data.length ? Buffer.from(data.subarray(start)) : null
       }
 
       if (cursor.until > Date.now()) {
@@ -97,7 +162,7 @@ export async function activity(root, id, path, turn) {
       await handle.close()
     }
   } catch {
-    cursors.delete(id)
+    cache.delete(id)
 
     return null
   }
