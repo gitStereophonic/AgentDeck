@@ -7,6 +7,7 @@
 <header>
   <strong><svg viewBox="0 0 22 18" width="32" fill="currentColor"><path d="M2 4h4V2h10v2h4v2h2v8h-2v2h-4v-2H6v2H2v-2H0V6h2zM5 7v4h3V7zm9 0v4h3V7z" fill-rule="evenodd"/></svg>AgentDeck</strong>
   <span>Симулятор</span>
+  <button id="mode" hidden>Демо</button>
   <button id="sound" title="Звук" aria-label="Звук" aria-pressed="false"><svg viewBox="0 0 24 24"><path d="M3 9h4l5-4v14l-5-4H3z"/><path id="waves" d="m16 10 5 5m0-5-5 5"/></svg></button>
   <button id="reset" title="Начать заново" aria-label="Начать заново"><svg viewBox="0 0 24 24"><path d="M4 5v6h6M4 11a8 8 0 1 1 1 6"/></svg></button>
 </header>
@@ -24,10 +25,14 @@
     <nav>
       <span><button data-key="ArrowLeft">←</button><button data-key="ArrowRight">→</button> Агент</span>
       <span><button data-key="Enter">Enter</button> Детали</span>
-      <span><button data-key=" ">Space</button> Состояние</span>
+      <span><button data-key=" ">Space</button> <span id="step">Состояние</span></span>
       <span><button data-key="Escape">Esc</button> Назад</span>
     </nav>
     <output aria-live="polite"></output>
+    <div id="sessions" hidden>
+      <select aria-label="Сессия"></select>
+      <small></small>
+    </div>
   </section>
 </main>
 <script src="app.js"></script>

@@ -1,10 +1,97 @@
 const $ = selector => document.querySelector(selector)
 const canvas = $('canvas')
 const ctx = canvas.getContext('2d')
-const agents = [
+const demo = [
   { name: 'Claude', color: '#ff995e', project: 'Player', branch: 'feat/controls' },
   { name: 'Codex', color: '#64ffcf', project: 'AgentDeck', branch: 'main' }
 ]
+let agents = demo
+let live = location.protocol === 'http:' && location.hostname === '127.0.0.1'
+let lists = [[], []]
+const pinned = [null, null]
+const picker = $('select')
+const mode = $('#mode')
+const caption = $('.caption span:last-child')
+
+function displayState(agent) {
+  return live ? agent.label : states[agent.state]
+}
+
+function refresh() {
+  agents = demo.map(({ name, color }, index) => {
+    const list = lists[index]
+    const item = list?.find(row => row.key === pinned[index]) || list?.[0]
+
+    if (!item) {
+      pinned[index] = null
+
+      return { name, color, state: 4, project: '—', label: list ? 'Нет сессий' : 'Недоступен' }
+    }
+
+    pinned[index] = item.key
+
+    return { name, color, ...item, state: item.pose }
+  })
+  report()
+}
+
+function showPicker() {
+  const list = lists[selected] || []
+  const options = list.map((item, i) => {
+    const time = new Date(item.time).toTimeString().slice(0, 8)
+
+    return new Option(`${i + 1} · ${item.project} · ${item.label} · ${time}`, item.key)
+  })
+
+  if (document.activeElement !== picker) {
+    picker.replaceChildren(...options)
+    picker.hidden = !list.length
+    picker.value = pinned[selected]
+  }
+
+  $('#sessions small').textContent = selected
+    ? 'Codex · до 20 диалогов за сутки · время обновления, без статуса выполнения'
+    : 'Claude Code · открытые сессии · время запуска'
+}
+
+async function poll() {
+  if (live && !document.hidden) {
+    try {
+      const response = await fetch('/sessions', {
+        headers: { 'X-AgentDeck': '1' }, signal: AbortSignal.timeout(6000)
+      })
+      const data = await response.json()
+
+      if (!Array.isArray(data) || data.length !== 2) {
+        throw new Error()
+      }
+
+      lists = data
+    } catch {
+      lists = [null, null]
+    }
+
+    if (live) {
+      refresh()
+    }
+  }
+
+  setTimeout(poll, 4000)
+}
+
+picker.onchange = () => {
+  pinned[selected] = picker.value
+  picker.blur()
+  refresh()
+}
+
+function setMode() {
+  mode.textContent = live ? 'В демо' : 'К сессиям'
+  $('#sessions').hidden = !live
+  $('#step').textContent = live ? 'Сессия' : 'Состояние'
+  agents = demo
+  reset()
+}
 const states = ['Пишет код', 'Проверяет', 'Ждёт ответа', 'Готово', 'Спит']
 const actions = ['Изменяет файлы', 'Читает изменения', 'Запустить тесты?', 'Задача завершена', 'Нет активных задач']
 const keys = [
@@ -25,6 +112,14 @@ const reduced = matchMedia('(prefers-reduced-motion: reduce)')
 function reset() {
   selected = 0
   detail = false
+
+  if (live) {
+    pinned.fill(null)
+    refresh()
+
+    return
+  }
+
   const start = Date.now()
   agents.forEach((agent, index) => {
     agent.state = index
@@ -35,9 +130,15 @@ function reset() {
 
 function report() {
   const agent = agents[selected]
-  $('output').textContent = agent.state === 2
+  caption.textContent = live ? (lists.every(Boolean) ? 'LIVE' : lists.some(Boolean) ? 'ЧАСТИЧНО' : 'НЕТ СВЯЗИ') : 'ДЕМО'
+
+  if (live) {
+    showPicker()
+  }
+
+  $('output').textContent = !live && agent.state === 2
     ? agent.name + ' · Запустить тесты?  Y — да, N — нет'
-    : agent.name + ' · ' + agent.project + ' · ' + states[agent.state]
+    : agent.name + ' · ' + agent.project + ' · ' + displayState(agent)
   draw()
 }
 
@@ -77,6 +178,17 @@ function press(key) {
     detail = !detail
   } else if (key === 'Escape' || key === 'Backspace') {
     detail = false
+  } else if (live) {
+    const list = lists[selected]
+
+    if (key === ' ' && list?.length) {
+      const current = list.findIndex(item => item.key === pinned[selected])
+      pinned[selected] = list[(current + 1) % list.length].key
+      beep()
+      refresh()
+
+      return
+    }
   } else if (key === ' ') {
     change((state + 1) % states.length)
   } else if (state === 2 && ['y', 'n'].includes(key)) {
@@ -117,7 +229,7 @@ document.querySelectorAll('nav button').forEach(button => {
   button.onclick = () => press(aliases[button.dataset.key] || button.dataset.key)
 })
 document.addEventListener('keydown', event => {
-  if (event.metaKey || event.ctrlKey || event.altKey || event.key === 'Tab') {
+  if (event.target === picker || event.metaKey || event.ctrlKey || event.altKey || event.key === 'Tab') {
     return
   }
 
@@ -253,7 +365,7 @@ function draw() {
   box(0, 86, 240, 3, '#786a9a')
   box(0, 0, 240, 16, '#0c1124')
   text('AGENT DECK', 6, 12, '#fff', 10, 'left')
-  text('DEMO', 94, 12, '#959ccc', 9)
+  text(live ? (lists[selected] ? 'LIVE' : 'OFF') : 'DEMO', 94, 12, '#959ccc', 9)
   text(new Date().toTimeString().slice(0, 5), 198, 12)
   box(220, 5, 14, 7, '#66edc4')
   box(234, 7, 2, 3, '#66edc4')
@@ -264,18 +376,23 @@ function draw() {
     character(selected, 36, 49)
     text(agent.name, 36, 35, agent.color, 12)
     box(69, 21, 166, 62, '#151832')
-    text(agent.project, 76, 36, agent.color, 12, 'left')
-    text(agent.branch, 76, 50, '#b4b7e0', 10, 'left')
-    text(actions[agent.state], 76, 70, '#fff', 11, 'left')
+    const title = agent.project.length > 20 ? agent.project.slice(0, 19) + '…' : agent.project
+    const count = lists[selected]?.length || 0
+    const number = (lists[selected]?.findIndex(row => row.key === agent.key) ?? -1) + 1
+    const time = agent.time ? new Date(agent.time).toTimeString().slice(0, 8) : '—'
+    text(title, 76, 36, agent.color, 12, 'left')
+    text(live ? 'Сессия ' + number + '/' + count : agent.branch, 76, 50, '#b4b7e0', 10, 'left')
+    text(live ? (selected ? 'Обновлено ' : 'Запуск ') + time : actions[agent.state], 76, 70, '#fff', 11, 'left')
     const elapsed = Math.floor((Date.now() - agent.since) / 1000)
-    text(states[agent.state] + '   ' + Math.floor(elapsed / 60) + ':' + String(elapsed % 60).padStart(2, '0'), 120, 106, agent.color, 12)
+    const timer = live ? '' : '   ' + Math.floor(elapsed / 60) + ':' + String(elapsed % 60).padStart(2, '0')
+    text(displayState(agent) + timer, 120, 106, agent.color, 12)
   } else {
     agents.forEach(({ name, color, state }, index) => {
       const x = 60 + index * 120
       const active = index === selected
       text(name, x, 33, color, 12)
       character(index, x, 49)
-      text(states[state], x, 104, state === 2 ? '#ffe574' : '#fff', 11)
+      text(displayState(agents[index]), x, 104, state === 2 ? '#ffe574' : '#fff', 11)
 
       if (active) {
         box(x - 49, 110, 98, 2, color)
@@ -285,11 +402,20 @@ function draw() {
   }
 
   box(0, 117, 240, 18, '#222b46')
-  const hint = detail ? 'ESC назад   SPACE статус' : '← → выбор   ENTER детали'
-  text(agent.state === 2 ? 'Тесты?   Y да    N нет' : hint, 120, 130, '#d3dbfb', 10)
+  const hint = detail ? 'ESC назад   SPACE ' + (live ? 'сессия' : 'статус') : '← → выбор   ENTER детали'
+  text(!live && agent.state === 2 ? 'Тесты?   Y да    N нет' : hint, 120, 130, '#d3dbfb', 10)
 }
 
-reset()
+mode.hidden = !live
+mode.onclick = () => {
+  live = !live
+  setMode()
+}
+setMode()
+
+if (live) {
+  poll()
+}
 setInterval(() => {
   if (!document.hidden) {
     tick += reduced.matches ? 0 : 1

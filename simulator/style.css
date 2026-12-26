@@ -14,6 +14,13 @@ button { cursor:pointer;color:inherit;font:inherit;border:0 }
 header button,nav button { background:#1e2431;border:1px solid #384050;border-radius:9px;padding:8px;display:grid;place-items:center }
 header button svg { width:19px;stroke:currentColor;fill:none;stroke-width:1.7;stroke-linejoin:round;stroke-linecap:round }
 #sound { margin-left:auto }
+[hidden] { display:none }
+#mode { font-size:13px;color:#79f8ce;margin-left:auto }
+#mode:not([hidden]) + #sound { margin-left:0 }
+#sessions { text-align:center;margin-top:12px }
+select { font:14px system-ui;background:#1e2431;color:white;padding:8px;max-width:95%;border:1px solid #424d61;border-radius:8px }
+#sessions small { font:13px system-ui;color:#b0bcd4;margin-top:9px }
+output { overflow-wrap:anywhere }
 button:hover,button[aria-pressed=true] { color:#79f8ce;border-color:currentColor }
 main { min-height:calc(100svh - 72px);display:grid;place-items:center;padding:32px 0 }
 section { width:min(94vw,900px,126vh);container-type:inline-size }
@@ -52,6 +59,7 @@ small { display:block;font-size:1.35cqw }
 nav { justify-content:center;gap:6px;margin-top:5cqw;font-size:14px;color:#b9c2d2;flex-wrap:wrap }
 nav button { padding:4px 8px;font:14px monospace;color:white;border-radius:6px }
 nav span { display:flex;align-items:center;gap:6px;margin:0 6px }
+#step { margin:0 }
 output { display:block;text-align:center;margin:16px 0 0;color:#85e7c9;min-height:20px;font-size:14px }
 @media(max-width:620px) {
   header span { display:none }
