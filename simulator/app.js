@@ -1,0 +1,298 @@
+const $ = selector => document.querySelector(selector)
+const canvas = $('canvas')
+const ctx = canvas.getContext('2d')
+const agents = [
+  { name: 'Claude', color: '#ff995e', project: 'Player', branch: 'feat/controls' },
+  { name: 'Codex', color: '#64ffcf', project: 'AgentDeck', branch: 'main' }
+]
+const states = ['Пишет код', 'Проверяет', 'Ждёт ответа', 'Готово', 'Спит']
+const actions = ['Изменяет файлы', 'Читает изменения', 'Запустить тесты?', 'Задача завершена', 'Нет активных задач']
+const keys = [
+  'Escape', ...'1234567890-=', 'Backspace',
+  'Tab', ...'qwertyuiop[]\\',
+  'fn', 'Shift', ..."asdfghjkl;'", 'Enter',
+  'Control', 'opt', 'Alt', ...'zxcvbnm,./ '
+]
+const symbols = [...'!@#$%^&*()_+']
+const arrows = { ',': '←', '.': '↓', '/': '→', ';': '↑' }
+const labels = { Escape: 'esc', Backspace: 'del', Shift: 'Aa', Control: 'ctrl', Enter: 'ok ↵', ' ': '␣' }
+const buttons = new Map()
+let selected, detail, audio
+let sound = false
+let tick = 0
+const reduced = matchMedia('(prefers-reduced-motion: reduce)')
+
+function reset() {
+  selected = 0
+  detail = false
+  const start = Date.now()
+  agents.forEach((agent, index) => {
+    agent.state = index
+    agent.since = start - (index ? 87 : 222) * 1000
+  })
+  report()
+}
+
+function report() {
+  const agent = agents[selected]
+  $('output').textContent = agent.state === 2
+    ? agent.name + ' · Запустить тесты?  Y — да, N — нет'
+    : agent.name + ' · ' + agent.project + ' · ' + states[agent.state]
+  draw()
+}
+
+function beep() {
+  if (!sound) {
+    return
+  }
+
+  audio ??= new AudioContext()
+  const osc = audio.createOscillator()
+  const gain = audio.createGain()
+  osc.frequency.value = 480 + selected * 160
+  gain.gain.value = 0.05
+  gain.gain.exponentialRampToValueAtTime(0.001, audio.currentTime + 0.09)
+  osc.connect(gain).connect(audio.destination)
+  osc.start()
+  osc.stop(audio.currentTime + 0.1)
+}
+
+function change(state) {
+  const agent = agents[selected]
+  agent.state = state
+  agent.since = Date.now()
+}
+
+function press(key) {
+  const button = buttons.get(key)
+  button?.classList.add('down')
+  setTimeout(() => button?.classList.remove('down'), 150)
+  const state = agents[selected].state
+
+  if (key in arrows) {
+    selected = 1 - selected
+  } else if (key === '1' || key === '2') {
+    selected = Number(key) - 1
+  } else if (key === 'Enter') {
+    detail = !detail
+  } else if (key === 'Escape' || key === 'Backspace') {
+    detail = false
+  } else if (key === ' ') {
+    change((state + 1) % states.length)
+  } else if (state === 2 && ['y', 'n'].includes(key)) {
+    change(key === 'y' ? 1 : 3)
+  }
+
+  beep()
+  report()
+}
+
+keys.forEach((key, i) => {
+  const button = document.createElement('button')
+  const label = labels[key] || key
+  button.textContent = label.toUpperCase()
+
+  if (key.length > 1) {
+    const span = document.createElement('span')
+    span.textContent = label
+    span.style.background = ({ Escape: '#d84a37', fn: '#d84a37', Shift: '#435ca1', opt: '#198d78' })[key] || ''
+    button.replaceChildren(span)
+  } else if (key in arrows) {
+    const arrow = document.createElement('b')
+    arrow.textContent = arrows[key]
+    button.prepend(arrow)
+  } else if (symbols[i - 1]) {
+    const sup = document.createElement('sup')
+    sup.textContent = symbols[i - 1]
+    button.append(sup)
+  }
+
+  button.onclick = () => press(key)
+  buttons.set(key, button)
+  $('#keys').append(button)
+})
+
+const aliases = { ArrowLeft: ',', ArrowRight: '/', ArrowUp: ';', ArrowDown: '.' }
+document.querySelectorAll('nav button').forEach(button => {
+  button.onclick = () => press(aliases[button.dataset.key] || button.dataset.key)
+})
+document.addEventListener('keydown', event => {
+  if (event.metaKey || event.ctrlKey || event.altKey || event.key === 'Tab') {
+    return
+  }
+
+  if (event.target.matches('button:focus-visible') && [' ', 'Enter'].includes(event.key)) {
+    return
+  }
+
+  const key = aliases[event.key] || (event.code.startsWith('Key') ? event.code.slice(3).toLowerCase() : event.key)
+
+  if (buttons.has(key)) {
+    event.preventDefault()
+
+    if (!event.repeat) {
+      press(key)
+    }
+  }
+})
+document.addEventListener('click', event => {
+  if (event.detail && event.target.closest('button')) {
+    event.target.closest('button').blur()
+  }
+})
+canvas.onclick = event => {
+  if (!detail) {
+    selected = Number(event.offsetX >= canvas.clientWidth / 2)
+  }
+
+  press('Enter')
+}
+$('#reset').onclick = reset
+$('#sound').onclick = () => {
+  sound = !sound
+  $('#sound').setAttribute('aria-pressed', sound)
+  $('#waves').setAttribute('d', sound ? 'M16 8q4 4 0 8M19 5q7 7 0 14' : 'm16 10 5 5m0-5-5 5')
+  beep()
+}
+
+function box(x, y, w, h, color) {
+  ctx.fillStyle = color
+  ctx.fillRect(x, y, w, h)
+}
+
+function text(value, x, y, color = '#f6f5ff', size = 10, align = 'center') {
+  ctx.fillStyle = color
+  ctx.textAlign = align
+  ctx.font = 'bold ' + size + 'px monospace'
+  ctx.fillText(value, x, y)
+}
+
+const faces = [
+  [
+    '.xx..........xx.',
+    '.xxx........xxx.',
+    '.xppxxxxxxxxppx.',
+    '.xppxxsxsxxxppx.',
+    '.xxxxxxxxxxxxxx.',
+    'xxxxxxxxxxxxxxxx',
+    'xxxddxxxxxxddxxx',
+    'xxxddxxxxxxddxxx',
+    'xppxxxwwwwxxxppx',
+    'xxxxxwwddwwxxxxx',
+    '.xxxxwwwwwwxxxx.',
+    '..ssssssssssss..'
+  ],
+  [
+    '.......ww.......',
+    '.......xx.......',
+    '.......ss.......',
+    '..xxxxxxxxxxxx..',
+    '.xwwwwwwwwwwwwx.',
+    '.xxddddddddddxx.',
+    'sxxddxxddxxddxxs',
+    'sxxddxxddxxddxxs',
+    'sxxddddddddddxxs',
+    '.xxddddddddddxx.',
+    '.xxxxxxxxxxxxxx.',
+    '..ssssssssssss..'
+  ]
+]
+
+function character(index, x, y) {
+  const { color, state } = agents[index]
+  const phase = (tick + index * 3) % 12
+  const asleep = state === 4
+  const lift = asleep ? 5 : phase < 6 ? 0 : -2
+  const palette = { x: color, s: index ? '#229c99' : '#cd553a', d: '#141731', p: '#fc6560', w: '#fff1cf' }
+  box(x - 26, y + 34, 52, 3, '#10132a')
+  box(x - 13, y + 20, 26, 12, palette.s)
+  faces[index].forEach((row, j) => {
+    Array.from(row).forEach((pixel, i) => {
+      if (pixel !== '.') {
+        const blink = j === 6 && (phase === 11 || asleep)
+        const ink = blink && i > 2 && i < 13 ? (index ? 'd' : 'x') : pixel
+        box(x - 16 + i * 2, y + lift + j * 2, 2, 2, palette[ink])
+      }
+    })
+  })
+  const mark = ['', '...', '?', '✓', 'zZ'][state]
+  text(mark, x + 23, y + 7 + lift, state === 2 ? '#ffe574' : color, 13)
+
+  for (const side of [-1, 1]) {
+    const tap = state === 0 && (phase % 2 ? 1 : -1) === side
+    box(x + side * 15 - 3, y + (tap ? 23 : 26), 6, 5, color)
+  }
+
+  box(x - 13, y + 22, 26, 12, '#959dce')
+  box(x - 12, y + 23, 24, 11, '#44496e')
+  box(x - 16, y + 34, 32, 2, '#babde4')
+  text('>_', x, y + 31, '#fff', 8)
+}
+
+function draw() {
+  const gradient = ctx.createLinearGradient(0, 15, 0, 88)
+  gradient.addColorStop(0, '#171941')
+  gradient.addColorStop(0.65, '#564588')
+  gradient.addColorStop(1, '#ee897f')
+  box(0, 0, 240, 135, gradient)
+
+  for (let i = 1; i < 44; i++) {
+    box(i * 53 % 240, 19 + i * i % 41, 1, 1, (i + tick) % 8 ? '#b3afe1' : '#fff')
+  }
+
+  for (let i = 0; i < 24; i++) {
+    const y = 54 + i * 17 % 26
+    box(i * 10, y, 11, 92 - y, '#292853')
+
+    for (let j = y + 3; j < 85; j += 6) {
+      box(i * 10 + 3, j, 2, 2, j % 4 ? '#72629c' : '#ffb678')
+    }
+  }
+
+  box(0, 86, 240, 49, '#11172c')
+  box(0, 86, 240, 3, '#786a9a')
+  box(0, 0, 240, 16, '#0c1124')
+  text('AGENT DECK', 6, 12, '#fff', 10, 'left')
+  text('DEMO', 94, 12, '#959ccc', 9)
+  text(new Date().toTimeString().slice(0, 5), 198, 12)
+  box(220, 5, 14, 7, '#66edc4')
+  box(234, 7, 2, 3, '#66edc4')
+  box(230, 6, 3, 5, '#0c1124')
+  const agent = agents[selected]
+
+  if (detail) {
+    character(selected, 36, 49)
+    text(agent.name, 36, 35, agent.color, 12)
+    box(69, 21, 166, 62, '#151832')
+    text(agent.project, 76, 36, agent.color, 12, 'left')
+    text(agent.branch, 76, 50, '#b4b7e0', 10, 'left')
+    text(actions[agent.state], 76, 70, '#fff', 11, 'left')
+    const elapsed = Math.floor((Date.now() - agent.since) / 1000)
+    text(states[agent.state] + '   ' + Math.floor(elapsed / 60) + ':' + String(elapsed % 60).padStart(2, '0'), 120, 106, agent.color, 12)
+  } else {
+    agents.forEach(({ name, color, state }, index) => {
+      const x = 60 + index * 120
+      const active = index === selected
+      text(name, x, 33, color, 12)
+      character(index, x, 49)
+      text(states[state], x, 104, state === 2 ? '#ffe574' : '#fff', 11)
+
+      if (active) {
+        box(x - 49, 110, 98, 2, color)
+        text('▶', x - 33, 32, color, 8)
+      }
+    })
+  }
+
+  box(0, 117, 240, 18, '#222b46')
+  const hint = detail ? 'ESC назад   SPACE статус' : '← → выбор   ENTER детали'
+  text(agent.state === 2 ? 'Тесты?   Y да    N нет' : hint, 120, 130, '#d3dbfb', 10)
+}
+
+reset()
+setInterval(() => {
+  if (!document.hidden) {
+    tick += reduced.matches ? 0 : 1
+    draw()
+  }
+}, 180)
