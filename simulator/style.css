@@ -70,12 +70,22 @@ nav button { padding:4px 8px;font:14px monospace;color:white;border-radius:6px }
 #effects button[aria-pressed=true] { background:#143832 }
 nav span { display:flex;align-items:center;gap:6px;margin:0 6px }
 #step,#enterHint { margin:0 }
-#inboxButton,#inboxControls { display:flex;align-items:center;gap:8px }
-#inboxButton[hidden],#inboxControls[hidden],#inboxControls button[hidden] { display:none }
-#inboxButton,#inboxControls button { font:600 14px system-ui;padding:8px 12px;border-radius:8px }
-#inboxButton,#inboxControls button[data-key="Enter"],#inboxControls button[data-key="e"] {
+#sessionButton,#inboxButton,#inboxControls { display:flex;align-items:center;gap:8px }
+#sessionButton[hidden],#inboxButton[hidden],#inboxControls[hidden],#inboxControls button[hidden] { display:none }
+#sessionButton,#inboxButton,#inboxControls button,#sessionControls button { font:600 14px system-ui;padding:8px 12px;border-radius:8px }
+#sessionButton,#inboxButton,#inboxControls button[data-key="Enter"],#inboxControls button[data-key="e"] {
   color:#8af5d6;background:#153331;border-color:#316459
 }
+#sessionControls:not([hidden]),#sessionControls div { display:flex;gap:8px;align-items:center }
+#sessionControls div { gap:4px;padding:3px;background:#0d1323;border:1px solid #323c52;border-radius:11px }
+#sessionControls button { min-height:44px;min-width:44px }
+#sessionControls div button { min-height:38px;color:#b2bfd9;border-color:transparent;background:transparent }
+#sessionControls div button[aria-pressed=true] { color:var(--accent);background:#243348 }
+#sessionControls button[data-key="Enter"] { color:#0e1728;background:var(--accent);border-color:transparent }
+#sessionControls button:disabled { opacity:.4;cursor:default }
+#sessionControls:not([hidden]) ~ output { color:#e4eafe;line-height:1.5 }
+#sessionMeta { display:none;text-align:center;font-size:13px;font-variant-numeric:tabular-nums;color:#aabbd9;margin-top:4px }
+#sessionControls:not([hidden]) ~ #sessionMeta { display:block;min-height:1.5em }
 #inboxButton b { background:#89f4d1;color:#101c22;border-radius:12px;padding:0 6px }
 #inboxButton b:empty { display:none }
 #inboxControls button { height:42px;min-width:44px }
@@ -102,7 +112,13 @@ nav span { display:flex;align-items:center;gap:6px;margin:0 6px }
 #composer #mic[aria-pressed=true] { color:#ffb1b9;background:#622a39 }
 output { display:block;text-align:center;margin:16px 0 0;color:#85e7c9;min-height:20px;font-size:14px }
 @media(max-width:620px) {
-  #inboxButton { grid-column:1/-1;justify-content:center;min-height:44px }
+  #sessionButton,#inboxButton { justify-content:center;min-height:44px }
+  #sessionControls:not([hidden]) { display:grid;grid-template-columns:44px 44px minmax(0,1fr) auto;gap:8px;max-width:380px;margin-inline:auto }
+  #sessionControls div { grid-column:1/-1 }
+  #sessionControls div button { flex:1;min-height:42px }
+  #sessionControls button { padding:8px }
+  #sessionControls button[data-key^="Arrow"] { font-size:18px }
+  #sessionControls:not([hidden]) ~ output { font-size:13px;min-height:3em }
   #inboxControls { gap:6px }
   #inboxControls button { padding:8px 10px;height:44px }
   header span { display:none }
