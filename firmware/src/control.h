@@ -5,6 +5,7 @@ enum Page { Closed, Menu, Edit, Review, Confirm, Recording, Sending, Recognizing
 Page page = Closed;
 bool verified, probed;
 Row target;
+int replyAgent = -1;
 WiFiClient local;
 WiFiClientSecure secure;
 WiFiClient* link = &local;
@@ -26,6 +27,32 @@ uint32_t deadline;
 uint8_t aad[32], frame[1055], clear[1025];
 int16_t samples[2][blockSamples];
 
+int recipient() {
+  return replyAgent < 0 ? selected : replyAgent;
+}
+
+const Row* liveRow(int agent, const uint8_t* key) {
+  const Agent& a = agents[agent];
+
+  for (int i = 0; linked && i < a.count; i++) {
+    if (!memcmp(a.rows[i].key, key, 8)) {
+      return &a.rows[i];
+    }
+  }
+
+  return nullptr;
+}
+
+const Row* replyRow(int agent, const uint8_t* key, const uint8_t* revision) {
+  const Row* row = liveRow(agent, key);
+
+  if (!row || row->state != (agent ? Alerts::Done : Alerts::Idle) || memcmp(revision, row->revision, 8)) {
+    return nullptr;
+  }
+
+  return row;
+}
+
 bool sameSession() {
   const Agent& a = agents[selected];
 
@@ -33,6 +60,10 @@ bool sameSession() {
 }
 
 bool sameTarget() {
+  if (replyAgent >= 0) {
+    return replyRow(replyAgent, target.key, target.revision) != nullptr;
+  }
+
   const Agent& a = agents[selected];
 
   return sameSession() && !memcmp(target.revision, a.rows[a.index].revision, 8);
@@ -101,7 +132,7 @@ void sendText() {
   }
 
   clear[0] = 1;
-  clear[1] = selected;
+  clear[1] = recipient();
   memcpy(clear + 2, target.key, 8);
   memcpy(clear + 10, target.revision, 8);
   memcpy(clear + 18, body.c_str(), body.length());
@@ -375,8 +406,9 @@ void update() {
   }
 }
 
-void begin(Page next) {
-  target = agents[selected].rows[agents[selected].index];
+void begin(Page next, const Row& row, int reply = -1) {
+  target = row;
+  replyAgent = reply;
   started = tick;
   numeric = russian = false;
   body = "";
@@ -462,7 +494,7 @@ bool key(Keyboard_Class& keys, const Keyboard_Class::KeysState& state) {
     if (state.del) {
       page = Edit;
       offset = pageBefore(body.length());
-    } else if (single && c == 'r' && sameSession() && !sameTarget()) {
+    } else if (replyAgent < 0 && single && c == 'r' && sameSession() && !sameTarget()) {
       target = agents[selected].rows[agents[selected].index];
       offset = 0;
       page = Review;
@@ -473,7 +505,7 @@ bool key(Keyboard_Class& keys, const Keyboard_Class::KeysState& state) {
 
       if (next < int(body.length())) {
         offset = next;
-      } else if (!selected && body.startsWith("/")) {
+      } else if (!recipient() && body.startsWith("/")) {
         result("Slash unavailable via relay");
       } else {
         page = Confirm;
@@ -498,7 +530,7 @@ bool key(Keyboard_Class& keys, const Keyboard_Class::KeysState& state) {
     if (page == Menu && c == 'k') {
       page = Closed;
     } else if (linked && agents[selected].count && (page == Closed || sameTarget())) {
-      begin(c == 'k' ? Menu : c == 'e' ? Edit : Review);
+      begin(c == 'k' ? Menu : c == 'e' ? Edit : Review, agents[selected].rows[agents[selected].index]);
 
       if (c == 'v') {
         record();
@@ -539,9 +571,9 @@ void drawRecording() {
 }
 
 void draw() {
-  const uint16_t color = colors[selected];
+  const uint16_t color = colors[recipient()];
   const bool valid = sameTarget();
-  text(names[selected], 40, 18, color);
+  text(names[recipient()], 40, 18, color);
   caption(target.project, 155, 18, 17, 0, color);
   caption(target.title, 120, 30, 37, tick - started, TFT_WHITE);
   String hint = "Esc back";
@@ -566,7 +598,9 @@ void draw() {
 
     const int next = layoutPage(offset, true);
 
-    if (!valid && page != Edit) {
+    if (!valid && replyAgent >= 0) {
+      hint = page == Edit ? "Chat changed  Fn+Esc cancel" : "Chat changed  Del edit  Esc cancel";
+    } else if (!valid && page != Edit) {
       hint = sameSession() ? "Changed: R review again  Esc discard" : "Wait for session  Del edit  Esc discard";
     } else if (page == Edit) {
       hint = "TAB EN/RU  Enter next  Fn+Esc cancel";

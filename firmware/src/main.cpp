@@ -175,6 +175,7 @@ void pollMac() {
 }
 
 #include "control.h"
+#include "inbox.h"
 void draw();
 #include "ota.h"
 
@@ -207,11 +208,19 @@ void keyboard() {
 
   Agent& agent = agents[selected];
 
+  if (Inbox::page != Inbox::Closed && Control::page == Control::Closed) {
+    Inbox::key(keys, state);
+
+    return;
+  }
+
   if (Control::key(keys, state)) {
     return;
   }
 
-  if (keys.isPressed() == 1 && keys.isKeyPressed('u')) {
+  if (keys.isPressed() == 1 && keys.isKeyPressed('i')) {
+    Inbox::open();
+  } else if (keys.isPressed() == 1 && keys.isKeyPressed('u')) {
     Ota::open();
   } else if (state.tab && keys.isPressed() == 1) {
     leftAgent = 1 - leftAgent;
@@ -433,7 +442,13 @@ void draw() {
     WifiMenu::draw();
   } else if (Control::page != Control::Closed && Control::page != Control::Probe) {
     Control::draw();
+  } else if (Inbox::page != Inbox::Closed) {
+    Inbox::draw();
   } else {
+    const int unread = Inbox::unread();
+    const String badge = Inbox::changed() ? "I +" : Inbox::loaded ? String("I ") + unread : "I";
+    text(badge, 168, 4, Inbox::changed() || unread ? TFT_YELLOW : muted);
+
     for (int y = 16; y < 85; y++) {
       int t = y-16;
       box(0,y,240,1,screen.color565(25+t*3,25+t,65+t));
@@ -500,7 +515,7 @@ void draw() {
       text("U  UPDATE AVAILABLE", 120, 120, TFT_YELLOW);
     } else {
       text(!WiFi.isConnected() ? "W: Wi-Fi setup   2.4 GHz" : !linked ? Remote::hint() :
-         detail ? "ESC: back   SPACE: session" : "1/2 pick  K keys  E text  V voice",120,120,muted);
+         detail ? "ESC: back   SPACE: session" : "1/2 pick  I inbox  K keys  E/V reply",120,120,muted);
     }
   }
 
@@ -531,7 +546,9 @@ void loop() {
   WifiMenu::update();
   pollMac();
 
-  if (Ota::page == Ota::Closed) {
+  Inbox::update();
+
+  if (Ota::page == Ota::Closed && (Inbox::page == Inbox::Closed || Control::page != Control::Closed)) {
     Control::update();
   }
 

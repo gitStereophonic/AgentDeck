@@ -3,6 +3,7 @@
 #include <cmath>
 
 namespace Alerts {
+uint32_t updates;
 enum AgentId { Claude, Codex };
 enum State : uint8_t { Working = 0, NeedsInput = 2, Done = 3, Idle = 4 };
 
@@ -36,6 +37,11 @@ struct Watch {
         const bool finished = row.state == Done || (id == Claude && row.state == Idle);
         pending = (last.state != NeedsInput && row.state == NeedsInput) ||
                   (last.state == Working && finished);
+
+        if (pending) {
+          updates++;
+        }
+
         break;
       }
     }
