@@ -122,23 +122,21 @@ function claudeTranscript(root, id, cwd) {
   return { directory, path }
 }
 
-export async function claudeVersion(root, id, cwd) {
+export async function claudeFile(root, id, cwd) {
   const transcript = claudeTranscript(root, id, cwd)
 
-  if (!transcript) {
-    return null
-  }
+  return transcript && resolveTranscript(transcript.directory, transcript.path)
+}
 
+export function fileVersion(info) {
+  return info.isFile() ? [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join(':') : null
+}
+
+export async function claudeVersion(root, id, cwd) {
   try {
-    const file = await resolveTranscript(transcript.directory, transcript.path)
+    const file = await claudeFile(root, id, cwd)
 
-    if (!file) {
-      return null
-    }
-
-    const info = await stat(file, { bigint: true })
-
-    return info.isFile() ? [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join(':') : null
+    return file && fileVersion(await stat(file, { bigint: true }))
   } catch {
     return null
   }

@@ -9,6 +9,7 @@ import { promisify } from 'node:util'
 import { activity, claudeActivity, claudeVersion, retainActive } from './activity.mjs'
 import { address, deliver } from './delivery.mjs'
 import { startWhisper, transcribe } from './dictation.mjs'
+import { inbox } from './inbox.mjs'
 
 const run = promisify(execFile)
 const host = '127.0.0.1'
@@ -31,7 +32,7 @@ function session(id, cwd, label, pose, time, name, version) {
   const project = basename(cwd || '') || '—'
 
   return {
-    key, project, revision, [address]: { id, cwd },
+    key, project, revision, [address]: { id, cwd, version },
     sessionName: name?.replace(/\s+/g, ' ').trim() || project + ' #' + key.slice(0, 4),
     label, pose, time
   }
@@ -252,6 +253,18 @@ createServer(async (req, res) => {
       res.setHeader('Content-Type', 'application/json')
 
       return res.end(JSON.stringify(await sessions()))
+    }
+
+    if (req.url === '/inbox') {
+      const site = req.headers['sec-fetch-site']
+
+      if (req.headers['x-agentdeck'] !== '1' || (site && site !== 'same-origin')) {
+        return res.writeHead(403).end()
+      }
+
+      res.setHeader('Content-Type', 'application/json')
+
+      return res.end(JSON.stringify(await inbox(await sessions())))
     }
 
     const page = pages.get(req.url)
