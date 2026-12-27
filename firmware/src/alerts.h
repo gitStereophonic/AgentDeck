@@ -22,8 +22,10 @@ struct Watch {
       count = 0;
     }
 
-    // Match the session, not its position or the current animation
-    for (int i = 0; i < agent.count && !pending; i++) {
+    // Count new events even if a previous tone is waiting for the microphone
+    bool notify = false;
+
+    for (int i = 0; i < agent.count && !notify; i++) {
       const Row& row = agent.rows[i];
 
       for (int j = 0; j < count; j++) {
@@ -35,15 +37,16 @@ struct Watch {
 
         // Idle on Codex also means that no turn data is available
         const bool finished = row.state == Done || (id == Claude && row.state == Idle);
-        pending = (last.state != NeedsInput && row.state == NeedsInput) ||
-                  (last.state == Working && finished);
-
-        if (pending) {
-          updates++;
-        }
+        notify = (last.state != NeedsInput && row.state == NeedsInput) ||
+                 (last.state == Working && finished);
 
         break;
       }
+    }
+
+    if (notify) {
+      updates++;
+      pending = Settings::volume(id) > 0;
     }
 
     count = agent.count;
@@ -94,8 +97,10 @@ void update(bool online, bool quiet) {
   static bool playing;
   auto& speaker = M5Cardputer.Speaker;
 
-  if (!online) {
-    watches[Claude].pending = watches[Codex].pending = false;
+  for (AgentId id : {Claude, Codex}) {
+    if (!online || !Settings::volume(id)) {
+      watches[id].pending = false;
+    }
   }
 
   // Dictation takes ownership of the codec until the last samples have drained
@@ -114,14 +119,28 @@ void update(bool online, bool quiet) {
     playing = false;
   }
 
-  if (quiet || (!watches[Claude].pending && !watches[Codex].pending)) {
+  const bool test = Settings::preview >= 0;
+
+  if (quiet || (!test && !watches[Claude].pending && !watches[Codex].pending)) {
     return;
   }
 
-  const AgentId id = watches[Codex].pending ? Codex : Claude;
-  watches[id].pending = false;
+  const AgentId id = test ? AgentId(Settings::preview) : watches[Codex].pending ? Codex : Claude;
+
+  if (test) {
+    Settings::preview = -1;
+  } else {
+    watches[id].pending = false;
+  }
+
+  const auto volume = Settings::volume(id);
+
+  if (!volume) {
+    return;
+  }
+
   const int count = render(id, samples);
-  speaker.setVolume(48);
+  speaker.setVolume(volume);
 
   if (speaker.playRaw(samples, count, sampleRate)) {
     started = millis();

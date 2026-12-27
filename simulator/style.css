@@ -70,6 +70,18 @@ nav button { padding:4px 8px;font:14px monospace;color:white;border-radius:6px }
 #effects button[aria-pressed=true] { background:#143832 }
 nav span { display:flex;align-items:center;gap:6px;margin:0 6px }
 #step,#enterHint { margin:0 }
+#settingsButton:not([hidden]),#sleepButton:not([hidden]) {
+  display:flex;gap:7px;align-items:center;justify-content:center;
+  font:600 14px system-ui;padding:8px 12px;border-radius:8px
+}
+#settingsControls:not([hidden]),#wakeControls:not([hidden]) { display:flex;gap:8px }
+#settingsControls div { display:flex;gap:6px;align-items:center }
+#settingsControls button,#wakeControls button { min-width:44px;min-height:44px;font:600 14px system-ui;border-radius:9px }
+#settingsControls div button { font-size:19px }
+#settingValue { display:block;min-width:136px;font:600 14px/1.4 system-ui;text-align:center;letter-spacing:0;white-space:pre-line;color:#e6edf9 }
+#settingsControls button:disabled { opacity:.4;cursor:default }
+#settingsControls [data-key="Enter"],#wakeControls [data-key="z"] { color:#0e1728;background:#84f5cf;border-color:transparent }
+#settingsControls:not([hidden]) ~ output,#wakeControls:not([hidden]) ~ output { color:#c1cde5;line-height:1.5;min-height:3em }
 #sessionButton,#inboxButton,#inboxControls { display:flex;align-items:center;gap:8px }
 #sessionButton[hidden],#inboxButton[hidden],#inboxControls[hidden],#inboxControls button[hidden] { display:none }
 #sessionButton,#inboxButton,#inboxControls button,#sessionControls button { font:600 14px system-ui;padding:8px 12px;border-radius:8px }
@@ -112,6 +124,12 @@ nav span { display:flex;align-items:center;gap:6px;margin:0 6px }
 #composer #mic[aria-pressed=true] { color:#ffb1b9;background:#622a39 }
 output { display:block;text-align:center;margin:16px 0 0;color:#85e7c9;min-height:20px;font-size:14px }
 @media(max-width:620px) {
+  #settingsButton,#sleepButton { min-height:44px }
+  #settingsControls:not([hidden]) { max-width:380px;margin-inline:auto }
+  #settingsControls div { width:100% }
+  #settingValue { flex:1;min-width:0;font-size:13px }
+  #settingsControls>button { font-size:13px;flex:1;padding:8px 4px }
+  #settingsControls:not([hidden]) ~ output { font-size:13px }
   #sessionButton,#inboxButton { justify-content:center;min-height:44px }
   #sessionControls:not([hidden]) { display:grid;grid-template-columns:44px 44px minmax(0,1fr) auto;gap:8px;max-width:380px;margin-inline:auto }
   #sessionControls div { grid-column:1/-1 }
@@ -130,4 +148,10 @@ output { display:block;text-align:center;margin:16px 0 0;color:#85e7c9;min-heigh
   nav { display:grid;grid-template-columns:auto auto;margin-top:28px;gap:12px }
   nav button { padding:8px 10px }
   main { padding:18px 0 }
+}
+@media(max-width:380px) {
+  header { gap:7px;padding:0 3vw }
+  header strong { font-size:18px;gap:5px }
+  header strong svg { width:26px }
+  #mode { padding:8px 5px;white-space:nowrap }
 }
