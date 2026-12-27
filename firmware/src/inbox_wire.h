@@ -1,0 +1,132 @@
+#pragma once
+
+#include <memory>
+
+namespace Inbox {
+constexpr uint8_t listOp = 9, bodyOp = 10;
+constexpr int maxRows = 20, maxBody = 12032;
+
+struct Entry {
+  uint8_t id[12], key[8], revision[8], agent, flags;
+  uint32_t minutes;
+  char project[18], title[65], preview[38];
+} __attribute__((packed));
+
+static_assert(sizeof(Entry) == 155, "Inbox record size");
+
+// A short-lived worker keeps DNS, TLS and multi-frame reads off the keyboard loop
+struct Transfer {
+  IPAddress ip;
+  bool remote;
+  uint8_t request[13];
+  std::unique_ptr<uint8_t[]> data;
+  int size;
+  std::atomic<bool> busy{false};
+
+  bool receive(WiFiClient& client, mbedtls_gcm_context& ctx) {
+    uint8_t aad[32], frame[1054], clear[1024];
+    const bool list = request[0] == listOp;
+
+    if (!DeckWire::challenge(client, aad, 5000) ||
+        !DeckWire::send(client, ctx, aad, frame, request, list ? 1 : 13, 0)) {
+      return false;
+    }
+
+    const uint32_t start = millis();
+    int offset = 0;
+
+    do {
+      const int n = DeckWire::receive(client, ctx, aad, frame, clear, sizeof(clear), 7000, offset / 1024);
+
+      if (!n || millis() - start > 14000) {
+        return false;
+      }
+
+      if (!offset) {
+        if (n < 4 || clear[0] != request[0]) {
+          return false;
+        }
+
+        size = clear[1] | (int(clear[2]) << 8);
+
+        if (list) {
+          if (size < 4 || size > int(4 + maxRows * sizeof(Entry)) || (size - 4) % sizeof(Entry)) {
+            return false;
+          }
+        } else if (n < 16 || size <= 15 || size > 15 + maxBody || memcmp(clear + 3, request + 1, 12)) {
+          return false;
+        }
+
+        data.reset(new (std::nothrow) uint8_t[size]);
+
+        if (!data) {
+          return false;
+        }
+      }
+
+      if (n != min(1024, size - offset)) {
+        return false;
+      }
+
+      memcpy(data.get() + offset, clear, n);
+      offset += n;
+    } while (offset < size);
+
+    return true;
+  }
+
+  bool fetch() {
+    WiFiClient local;
+    WiFiClientSecure secure;
+
+    if (remote ? !Remote::connect(secure) : !local.connect(ip, 8765, 1800)) {
+      return false;
+    }
+
+    WiFiClient& client = remote ? static_cast<WiFiClient&>(secure) : local;
+    mbedtls_gcm_context ctx;
+    mbedtls_gcm_init(&ctx);
+    const bool ok = !mbedtls_gcm_setkey(&ctx, MBEDTLS_CIPHER_ID_AES, pairKey, 256) && receive(client, ctx);
+    mbedtls_gcm_free(&ctx);
+    client.stop();
+
+    return ok;
+  }
+
+  static void worker(void* arg) {
+    auto& job = *static_cast<Transfer*>(arg);
+
+    if (!job.fetch()) {
+      job.data.reset();
+    }
+
+    job.busy.store(false);
+    vTaskDelete(nullptr);
+  }
+
+  bool start(const uint8_t* id) {
+    if (busy.load() || !linked) {
+      return false;
+    }
+
+    data.reset();
+    ip = macIP;
+    remote = Remote::active;
+    request[0] = id ? bodyOp : listOp;
+
+    if (id) {
+      memcpy(request + 1, id, 12);
+    }
+
+    busy.store(true);
+
+    if (xTaskCreate(worker, "deck-inbox", 14336, this, 1, nullptr) != pdPASS) {
+      busy.store(false);
+
+      return false;
+    }
+
+    return true;
+  }
+} transfer;
+}

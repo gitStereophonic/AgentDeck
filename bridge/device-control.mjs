@@ -1,5 +1,6 @@
 import { createCipheriv, createDecipheriv, randomBytes, randomUUID } from 'node:crypto'
 import { createServer } from 'node:net'
+import { deviceIndex, deviceMessage } from './device-inbox.mjs'
 import { release } from './ota.mjs'
 
 const origin = 'http://127.0.0.1:8764'
@@ -20,6 +21,16 @@ function encode(text) {
   }
 
   return Buffer.from(bytes)
+}
+
+async function readLocal(path) {
+  const response = await fetch(origin + path, { headers, signal: AbortSignal.timeout(5000) })
+
+  if (!response.ok) {
+    throw new Error('Bridge unavailable')
+  }
+
+  return response.json()
 }
 
 export async function command(data, audio, post) {
@@ -46,6 +57,16 @@ export async function command(data, audio, post) {
     return bytes.length ? Buffer.concat([Buffer.from([4]), bytes]) : Buffer.from('no_voice')
   }
 
+  if (data[0] === 9 && data.length === 1) {
+    const [inbox, lists] = await Promise.all([readLocal('/inbox'), readLocal('/sessions')])
+
+    return deviceIndex(inbox, lists)
+  }
+
+  if (data[0] === 10 && data.length === 13) {
+    return deviceMessage(data.subarray(1))
+  }
+
   if (data[0] !== 1 || data.length < 19 || data.length > 786 || data[1] > 1) {
     return Buffer.from('invalid')
   }
@@ -62,8 +83,7 @@ export async function command(data, audio, post) {
 
   const key = data.toString('hex', 2, 10)
   const version = data.toString('hex', 10, 18)
-  const res = await fetch(origin + '/sessions', { headers, signal: AbortSignal.timeout(5000) })
-  const rows = (await res.json())[data[1]]
+  const rows = (await readLocal('/sessions'))[data[1]]
   const row = rows?.find(item => item.key === key && item.revision.startsWith(version))
 
   if (!row) {
@@ -224,6 +244,18 @@ export function controlServer(key, allowed, handle = command, snapshot = null) {
         }
 
         const payload = reply ?? Buffer.from('uncertain')
+
+        if (!audio.length && (data[0] === 9 || data[0] === 10)) {
+          for (let offset = 0; offset < payload.length; offset += 1024) {
+            const chunk = payload.subarray(offset, offset + 1024)
+            socket.write(encryptReply(key, aad, frame.subarray(0, 12), chunk, offset / 1024))
+          }
+
+          socket.end()
+
+          return
+        }
+
         const response = encryptReply(key, aad, frame.subarray(0, 12), payload)
 
         if (poll) {
