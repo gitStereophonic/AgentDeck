@@ -166,6 +166,28 @@ const arrows = { ',': '←', '.': '↓', '/': '→', ';': '↑' }
 const labels = { Escape: 'esc', Backspace: 'del', Shift: 'Aa', Control: 'ctrl', Enter: 'ok ↵', ' ': '␣' }
 const buttons = new Map()
 let selected, detail, audio
+const letterKeys = 'ygdcpbtmansx'
+const numberKeys = '34567890'
+const profiles = {
+  Claude: {
+    y: 'yes', g: 'go', d: 'done', c: 'commit', p: 'push', b: 'commit n push',
+    t: 'post', m: 'merge', a: 'go ahead', n: 'continue', s: '/context', x: '/compact',
+    3: '/exit', 4: '/effort', 5: '/model', 6: '/remote-control',
+    7: '/restart', 8: '/mcp', 9: '/clear', 0: '/resume'
+  },
+  Codex: {
+    y: 'Да', g: 'Го', d: 'Готово', c: 'Чек', p: 'Проверь', b: 'Готово, проверь коммит и го дальше',
+    t: 'Post', m: 'Отправляй Клоду', a: 'Согласен', n: 'Го дальше', s: 'Отправил', x: 'Давай'
+  }
+}
+const guarded = new Set(['commit', 'push', 'commit n push', 'post', 'merge', 'отправляй клоду',
+  '/exit', '/remote-control', '/restart', '/clear'])
+
+function needsCheck(command) {
+  return guarded.has(command.toLowerCase())
+}
+
+let preview = null
 let sound = false
 let tick = 0
 const reduced = matchMedia('(prefers-reduced-motion: reduce)')
@@ -190,6 +212,7 @@ function swapAgents() {
 }
 
 function reset() {
+  preview = null
   clearTimeout(wifi?.timer)
   wifi = null
   selected = leftAgent
@@ -212,7 +235,30 @@ function reset() {
 
 function report() {
   const agent = agents[selected]
-  effectsPanel.hidden = live || !!wifi
+
+  if (preview && (preview.agent !== selected || preview.target !== agent.key)) {
+    preview = null
+  }
+
+  effectsPanel.hidden = live || !!wifi || !!preview
+
+  const profile = profiles[agent.name]
+  const command = profile[preview?.key]
+  const menu = preview && !command
+  const hints = { draft: 'Демо', check: 'Подтвердить', done: 'Закрыть' }
+  $('#enterHint').textContent = command ? hints[preview.stage] : 'Детали'
+  $('#enterHint').parentElement.hidden = !!menu
+  $('#step').parentElement.hidden = !!preview && !(menu && !selected)
+  $('#step').textContent = menu && !selected ? 'Страница' : live ? 'Сессия' : 'Состояние'
+
+  for (const key of letterKeys + numberKeys) {
+    const button = buttons.get(key)
+    const bound = profile[key]
+    button.classList.toggle('shortcut', !!preview && !!bound)
+    button.classList.toggle('caution', !!preview && !!bound && needsCheck(bound))
+    button.classList.toggle('chosen', preview?.key === key)
+    button.title = wifi ? '' : bound || ''
+  }
 
   if (!effectsPanel.hidden) {
     Array.from(effectsPanel.children).forEach((button, index) => {
@@ -236,6 +282,18 @@ function report() {
 
   if (live) {
     showPicker()
+  }
+
+  if (preview) {
+    $('output').dataset.status = ''
+    $('output').dataset.activity = ''
+    const target = agent.name + ' · ' + (agent.sessionName || agent.project)
+    $('output').textContent = command
+      ? target + ' · ' + command + (preview.stage === 'done' ? ' · Ничего не отправлено' : ' · Только демо')
+      : target + ' · Выбери клавишу' + (selected ? '' : ' · Пробел меняет страницу')
+    draw()
+
+    return
   }
 
   $('output').dataset.status = agent.status || ''
@@ -466,6 +524,57 @@ function press(key) {
     return
   }
 
+  const agent = agents[selected]
+  const command = profiles[agent.name][key]
+  const testReply = !preview && !live && agent.state === 2 && ['y', 'n'].includes(key)
+
+  if (key === 'k' || (command && !testReply)) {
+    if (!live || agent.key) {
+      preview = key === 'k' && preview ? null : {
+        key, agent: selected, target: agent.key, numeric: numberKeys.includes(key), stage: 'draft'
+      }
+      report()
+    }
+
+    return
+  }
+
+  if (preview) {
+    if (key === 'Escape' || key === 'Backspace') {
+      preview = preview.key === 'k' ? null : { ...preview, key: 'k', stage: 'draft' }
+      report()
+
+      return
+    }
+
+    if (preview.key === 'k' && !selected && [' ', '.', ';'].includes(key)) {
+      preview.numeric = !preview.numeric
+      report()
+
+      return
+    }
+
+    if (key === 'Enter' && preview.key !== 'k') {
+      const draft = profiles[agent.name][preview.key]
+
+      if (preview.stage === 'done') {
+        preview = null
+      } else {
+        preview.stage = preview.stage === 'draft' && needsCheck(draft) ? 'check' : 'done'
+      }
+
+      report()
+
+      return
+    }
+
+    if (!['1', '2', ',', '/', 'Tab', 'w'].includes(key)) {
+      return
+    }
+
+    preview = null
+  }
+
   if (key === 'w') {
     wifiScreen('scan')
 
@@ -500,7 +609,7 @@ function press(key) {
     }
   } else if (key === ' ') {
     change((state + 1) % states.length)
-  } else if (state === 2 && ['y', 'n'].includes(key)) {
+  } else if (testReply) {
     change(key === 'y' ? 1 : 3)
   }
 
@@ -574,7 +683,7 @@ document.addEventListener('click', event => {
   }
 })
 canvas.onclick = event => {
-  if (wifi) {
+  if (wifi || preview) {
     return
   }
 
@@ -749,7 +858,61 @@ function sessionTitle(agent, x, y, width) {
   ctx.restore()
 }
 
+function drawShortcuts(agent) {
+  const profile = profiles[agent.name]
+  const item = profile[preview.key]
+  const warning = '#ff828a'
+  const color = item && needsCheck(item) ? warning : agent.color
+  const page = agent.name === 'Claude' ? (preview.numeric ? ' 2/2' : ' 1/2') : ''
+  const title = { draft: 'ЧЕРНОВИК', check: 'ПРОВЕРЬ АДРЕСАТА', done: 'БЕЗ ОТПРАВКИ' }
+  box(0, 0, 240, 135, '#10152b')
+  text(agent.name, 9, 13, agent.color, 11, 'left')
+  text(item ? title[preview.stage] : 'КОМАНДЫ' + page, 231, 13, color, 10, 'right')
+
+  if (agent.sessionName) {
+    sessionTitle(agent, 120, 30, 218)
+  } else {
+    text(agent.project, 120, 30, agent.color)
+  }
+
+  if (item) {
+    box(5, 39, 230, 72, color)
+    box(7, 41, 226, 68, '#222b46')
+    text(preview.key.toUpperCase() + ' · ' + (preview.stage === 'done' ? 'Демо завершено' : 'Только демо'), 120, 57, color)
+
+    if (item.length > 26) {
+      const split = item.lastIndexOf(' ', 22)
+      text(item.slice(0, split), 120, 79, '#fff', 12)
+      text(item.slice(split + 1), 120, 96, '#fff', 12)
+    } else {
+      text(item, 120, 88, '#fff', 14)
+    }
+
+    const back = preview.stage === 'done' ? 'назад' : 'отмена'
+    text('ENTER ' + $('#enterHint').textContent + '   ESC ' + back, 120, 129, '#b8bfe0')
+  } else {
+    const keys = preview.numeric ? numberKeys : letterKeys
+    const height = preview.numeric ? 20 : 14
+    Array.from(keys).forEach((key, i) => {
+      const x = 3 + i % 2 * 119
+      const y = 35 + Math.floor(i / 2) * height
+      const label = profile[key].length > 16 ? 'Проверь коммит…' : profile[key]
+      box(x, y, 115, height - 1, '#222b46')
+      box(x, y, 15, height - 1, needsCheck(profile[key]) ? warning : agent.color)
+      text(key.toUpperCase(), x + 7, y + height / 2 + 3, '#10152b', 10)
+      text(label, x + 19, y + height / 2 + 3, '#fff', 10, 'left')
+    })
+    text(page ? 'SPACE страница   ESC назад' : 'Без отправки   ESC назад', 120, 131, '#b8bfe0', 9)
+  }
+}
+
 function draw() {
+  if (preview) {
+    drawShortcuts(agents[selected])
+
+    return
+  }
+
   if (wifi) {
     drawWifi()
 
@@ -821,7 +984,7 @@ function draw() {
   }
 
   box(0, 117, 240, 18, '#222b46')
-  const hint = detail ? 'ESC назад   SPACE ' + (live ? 'сессия' : 'статус') : '1/2 выбор  TAB обмен  W Wi-Fi  ENTER'
+  const hint = detail ? 'ESC назад   SPACE ' + (live ? 'сессия' : 'статус') : '1/2 выбор  TAB обмен  K команды'
   text(!live && agent.state === 2 ? 'Тесты?   Y да    N нет' : hint, 120, 130, '#d3dbfb', 10)
 }
 
