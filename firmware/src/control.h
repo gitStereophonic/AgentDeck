@@ -634,6 +634,10 @@ bool key(Keyboard_Class& keys, const Keyboard_Class::KeysState& state) {
         offset = next;
       } else if (claudeSlash() && body != "/context" && body != "/compact") {
         result("Only /context and /compact");
+      } else if (recipient() == Alerts::Claude && target.inputMode == InputMode::ReadOnly) {
+        result("Read only - not sent");
+      } else if (recipient() == Alerts::Claude && target.inputMode == InputMode::Relay) {
+        result("unsupported");
       } else if (directInput() && (!body.length() || body.c_str()[0] == '!' ||
                  body.c_str()[0] == ' ' || body.c_str()[body.length() - 1] == ' ')) {
         result("No leading ! or edge spaces");
@@ -725,8 +729,14 @@ void drawRecording() {
 void draw() {
   const uint16_t color = colors[recipient()];
   const bool valid = sameTarget();
-  text(names[recipient()], 40, 18, color);
-  caption(target.project, 155, 18, 17, 0, color);
+  const bool showMode = valid && recipient() == Alerts::Claude && !closing;
+  text(names[recipient()], showMode ? 25 : 40, 18, color);
+
+  if (showMode) {
+    drawInputMode(target.inputMode, 80, 18);
+  }
+
+  caption(target.project, showMode ? 173 : 155, 18, 17, 0, color);
   caption(target.title, 120, 30, 37, tick - started, TFT_WHITE);
   String hint = "Esc back";
 
@@ -775,6 +785,12 @@ void draw() {
       hint = String(char(toupper(action))) + " approve  Del edit  Esc cancel";
     } else if (confirm) {
       hint = claudeSlash() ? "Y run  Del edit  Esc cancel" : "Y send  Del edit  Esc cancel";
+    } else if (showMode && target.inputMode == InputMode::ReadOnly) {
+      hint = "Read only - Esc discard";
+    } else if (showMode && target.inputMode == InputMode::Relay && (action || claudeSlash())) {
+      hint = "Needs DIRECT  Del edit  Esc cancel";
+    } else if (showMode && target.inputMode == InputMode::Relay && next >= int(body.length())) {
+      hint = "Enter relay options  Del edit  Esc";
     } else {
       hint = next < int(body.length()) ? "Enter more  Esc cancel" : "Enter confirm  Del edit  Esc cancel";
     }
@@ -806,6 +822,8 @@ void draw() {
       label = "Check text or update Mac";
     } else if (directInput() && notice == "delivered") {
       label = "Delivered to Claude";
+    } else if (directInput() && notice == "unsupported" && !actionKey()) {
+      label = "Relay only - no approvals";
     } else if ((directInput() || claudeSlash()) && notice == "unsupported") {
       label = "Use deck-claude on Mac";
     } else if ((directInput() || claudeSlash()) && notice == "unavailable") {
