@@ -1,5 +1,6 @@
 import { createCipheriv, createDecipheriv, randomBytes, randomUUID } from 'node:crypto'
 import { createServer } from 'node:net'
+import { release } from './ota.mjs'
 
 const origin = 'http://127.0.0.1:8764'
 const headers = { 'X-AgentDeck': '1' }
@@ -88,8 +89,46 @@ async function post(path, body) {
   return response.json()
 }
 
-// One authenticated transaction per connection, with a fresh server challenge
-export function controlServer(key, allowed, handle = command) {
+// Bind each reply to the challenge, the request nonce and its position in the stream
+function encryptReply(key, aad, requestIv, payload, index = 0) {
+  const iv = randomBytes(12)
+  const cipher = createCipheriv('aes-256-gcm', key, iv)
+  aad.writeUInt32LE(0xffffffff - index, 16)
+  cipher.setAAD(Buffer.concat([aad, requestIv]))
+  const size = Buffer.alloc(2)
+  size.writeUInt16LE(payload.length + 28)
+
+  return Buffer.concat([size, iv, cipher.update(payload), cipher.final(), cipher.getAuthTag()])
+}
+
+async function sendFirmware(socket, key, aad, iv, request) {
+  const build = release()
+
+  if (!build || build.version !== request.readUInt32LE(5) || build.version <= request.readUInt32LE(1)) {
+    socket.end(encryptReply(key, aad, iv, Buffer.from('unavailable')))
+
+    return
+  }
+
+  socket.write(encryptReply(key, aad, iv, build.manifest))
+
+  for (let offset = 0; offset < build.image.length; offset += 4096) {
+    if (socket.destroyed) {
+      return
+    }
+
+    const bytes = build.image.subarray(offset, offset + 4096)
+    const frame = encryptReply(key, aad, iv, bytes, 1 + offset / 4096)
+    await new Promise((resolve, reject) => {
+      socket.write(frame, error => error ? reject(error) : resolve())
+    })
+  }
+
+  socket.end()
+}
+
+// Remote status polls can reuse TLS, with a fresh challenge for every request
+export function controlServer(key, allowed, handle = command, snapshot = null) {
   const server = createServer(socket => {
     socket.on('error', () => socket.destroy())
 
@@ -101,12 +140,20 @@ export function controlServer(key, allowed, handle = command) {
 
     const aad = Buffer.alloc(20)
     aad.write('ADC1')
-    randomBytes(12).copy(aad, 4)
-    socket.write(aad.subarray(0, 16))
-    socket.setTimeout(5000, () => socket.destroy())
     const audio = []
     let buffer = Buffer.alloc(0)
     let finished = false
+    let lastPoll = -Infinity
+
+    function challenge() {
+      randomBytes(12).copy(aad, 4)
+      socket.write(aad.subarray(0, 16))
+      socket.setTimeout(5000)
+      finished = false
+    }
+
+    socket.on('timeout', () => socket.destroy())
+    challenge()
 
     socket.on('data', async chunk => {
       if (finished) {
@@ -151,14 +198,40 @@ export function controlServer(key, allowed, handle = command) {
 
         finished = true
         socket.setTimeout(45000)
-        const reply = await handle(data, audio, post).catch(() => Buffer.from('uncertain'))
-        const iv = randomBytes(12)
-        const cipher = createCipheriv('aes-256-gcm', key, iv)
-        aad.writeUInt32LE(0xffffffff, 16)
-        cipher.setAAD(Buffer.concat([aad, frame.subarray(0, 12)]))
-        const size = Buffer.alloc(2)
-        size.writeUInt16LE(reply.length + 28)
-        socket.end(Buffer.concat([size, iv, cipher.update(reply), cipher.final(), cipher.getAuthTag()]))
+
+        if (!audio.length && data.length === 9 && data[0] === 8) {
+          await sendFirmware(socket, key, aad, frame.subarray(0, 12), data).catch(() => socket.destroy())
+
+          return
+        }
+
+        const poll = snapshot && !audio.length && data.length === 1 && (data[0] === 6 || data[0] === 7)
+
+        if (poll && (buffer.length || performance.now() - lastPoll < 500)) {
+          socket.destroy()
+
+          return
+        }
+
+        lastPoll = performance.now()
+        const version = data[0] === 7 ? 'ADQ5' : 'ADQ4'
+        const reply = await (poll ? snapshot(version) : handle(data, audio, post)).catch(() => null)
+
+        if (socket.destroyed || (poll && !reply)) {
+          socket.destroy()
+
+          return
+        }
+
+        const payload = reply ?? Buffer.from('uncertain')
+        const response = encryptReply(key, aad, frame.subarray(0, 12), payload)
+
+        if (poll) {
+          socket.write(response)
+          challenge()
+        } else {
+          socket.end(response)
+        }
 
         return
       }

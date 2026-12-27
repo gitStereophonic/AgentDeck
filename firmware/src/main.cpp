@@ -9,9 +9,10 @@
 M5Canvas screen(&M5Cardputer.Display);
 WiFiUDP udp;
 mbedtls_gcm_context gcm;
-uint8_t request[32] = {'A','D','Q','4'};
+uint8_t request[32] = {'A','D','Q','5'};
 IPAddress macIP;
-uint8_t packet[1434], plain[1406];
+uint8_t packet[1438], plain[1410];
+uint32_t offeredVersion;
 uint32_t sent, received, lastDraw;
 bool listening, pending, linked, detail;
 int selected, tick;
@@ -69,14 +70,42 @@ void box(int x, int y, int w, int h, uint16_t color);
 void text(const String& label, int x, int y, uint16_t color);
 void caption(const char* value, int x, int y, int limit, int age, uint16_t color);
 #include "wifi_menu.h"
+#include "remote.h"
+
+bool loadSessions(const uint8_t* data, int length) {
+  if (length < 10 || data[0] != 'A' || data[1] != 'N') {
+    return false;
+  }
+
+  const int a = data[2] == 255 ? 0 : data[2];
+  const int b = data[3] == 255 ? 0 : data[3];
+  const int stride = data[4], projectSize = data[5];
+  const int titleSize = stride - 22 - projectSize;
+
+  if (a > 20 || b > 20 || projectSize > 17 || titleSize <= 0 || titleSize > 64 ||
+      length != 10 + (a + b) * stride) {
+    return false;
+  }
+
+  const uint8_t* next = data + 6;
+  agents[0].load(next, data[2], stride, projectSize);
+  agents[1].load(next, data[3], stride, projectSize);
+  memcpy(&offeredVersion, data + length - 4, 4);
+
+  return true;
+}
 
 void pollMac() {
   uint32_t now = millis();
+  static uint32_t localSince;
 
   if (!WiFi.isConnected()) {
+    Remote::enable(false);
+    linked = pending = false;
+
     if (listening) {
       udp.stop();
-      listening = linked = pending = false;
+      listening = false;
     }
 
     return;
@@ -85,6 +114,7 @@ void pollMac() {
   if (!listening) {
     listening = udp.begin(8766);
     sent = now - 5000;
+    localSince = now;
   }
 
   if (linked && now - received > 6500) {
@@ -101,28 +131,31 @@ void pollMac() {
 
     if (pending && n == size && n >= 34 && n <= sizeof(packet) &&
         !mbedtls_gcm_auth_decrypt(&gcm, n - 28, packet, 12, request, 32, packet + n - 16, 16,
-                                  packet + 12, plain) && plain[0] == 'A' && plain[1] == 'N') {
-      int a = plain[2] == 255 ? 0 : plain[2];
-      int b = plain[3] == 255 ? 0 : plain[3];
+                                  packet + 12, plain) && loadSessions(plain, n - 28)) {
+      pending = false;
+      macIP = source;
+      received = now;
 
-      int stride = plain[4], projectSize = plain[5];
-      int titleSize = stride - 22 - projectSize;
-
-      if (a <= 20 && b <= 20 && projectSize <= 17 && titleSize > 0 && titleSize <= 64 &&
-          n == 34 + (a + b) * stride) {
-        const uint8_t* next = plain + 6;
-        agents[0].load(next, plain[2], stride, projectSize);
-        agents[1].load(next, plain[3], stride, projectSize);
-        pending = false;
-        macIP = source;
-        received = now;
-
-        if (!linked) {
-          Serial.printf("DECK live %d %d\n", a, b);
-        }
-
-        linked = true;
+      if (!linked || Remote::active) {
+        Serial.println("DECK local");
       }
+
+      Remote::enable(false);
+      linked = true;
+    }
+  }
+
+  if ((!linked || Remote::active) && now - localSince >= 2500) {
+    Remote::enable(true);
+    static Remote::Snapshot snapshot;
+
+    if (Remote::take(snapshot) && loadSessions(snapshot.data, snapshot.size)) {
+      if (!linked) {
+        Serial.println("DECK remote");
+      }
+
+      received = snapshot.at;
+      Remote::active = linked = true;
     }
   }
 
@@ -140,6 +173,8 @@ void pollMac() {
 }
 
 #include "control.h"
+void draw();
+#include "ota.h"
 
 void keyboard() {
   auto& keys = M5Cardputer.Keyboard;
@@ -155,6 +190,12 @@ void keyboard() {
 
   auto state = keys.keysState();
 
+  if (Ota::page != Ota::Closed) {
+    Ota::key(keys.isKeyPressed('`'), keys.isPressed() == 1 && state.enter);
+
+    return;
+  }
+
   if (WifiMenu::page != WifiMenu::Closed) {
     char c = state.word.empty() ? 0 : state.word.back();
     WifiMenu::key(state, state.fn && keys.isKeyPressed('`') ? '`' : c);
@@ -168,7 +209,9 @@ void keyboard() {
     return;
   }
 
-  if (state.tab && keys.isPressed() == 1) {
+  if (keys.isPressed() == 1 && keys.isKeyPressed('u')) {
+    Ota::open();
+  } else if (state.tab && keys.isPressed() == 1) {
     leftAgent = 1 - leftAgent;
     layout.putBool("codexLeft", leftAgent == 1);
     detail = false;
@@ -378,10 +421,13 @@ void draw() {
   screen.fillScreen(0x1085);
   const auto muted = 0xb59c;
   text("AGENT DECK",39,4);
-  text(!WiFi.isConnected() ? "NO WIFI" : linked ? "LIVE" : "FIND MAC",121,4,linked ? colors[1] : TFT_YELLOW);
+  const char* status = !WiFi.isConnected() ? "NO WIFI" : !linked ? "FIND MAC" : Remote::active ? "REMOTE" : "LOCAL";
+  text(status, 121, 4, !linked ? TFT_YELLOW : Remote::active ? 0x67df : colors[1]);
   text(String(M5Cardputer.Power.getBatteryLevel())+"%",215,4,colors[1]);
 
-  if (WifiMenu::page != WifiMenu::Closed) {
+  if (Ota::page != Ota::Closed) {
+    Ota::render();
+  } else if (WifiMenu::page != WifiMenu::Closed) {
     WifiMenu::draw();
   } else if (Control::page != Control::Closed && Control::page != Control::Probe) {
     Control::draw();
@@ -447,8 +493,13 @@ void draw() {
     }
 
     box(0,113,240,22,0x2148);
-    text(!WiFi.isConnected() ? "W: Wi-Fi setup   2.4 GHz" : !linked ? "Start Mac bridge   W: Wi-Fi" :
+
+    if (Ota::available()) {
+      text("U  UPDATE AVAILABLE", 120, 120, TFT_YELLOW);
+    } else {
+      text(!WiFi.isConnected() ? "W: Wi-Fi setup   2.4 GHz" : !linked ? Remote::hint() :
          detail ? "ESC: back   SPACE: session" : "1/2 pick  K keys  E text  V voice",120,120,muted);
+    }
   }
 
   screen.pushSprite(0,0);
@@ -459,6 +510,7 @@ void setup() {
   auto config = M5.config();
   M5Cardputer.begin(config, true);
   Serial.begin(115200);
+  Serial.println(otaTag);
   layout.begin("agentdeck", false);
   leftAgent = layout.getBool("codexLeft", true) ? 1 : 0;
   selected = leftAgent;
@@ -476,13 +528,17 @@ void loop() {
   keyboard();
   WifiMenu::update();
   pollMac();
-  Control::update();
+
+  if (Ota::page == Ota::Closed) {
+    Control::update();
+  }
 
   const uint32_t frameMs = Control::page == Control::Recording ? 64 : 160;
 
   if (millis() - lastDraw >= frameMs) {
     lastDraw = millis();
     draw();
+    Ota::confirmBoot();
   }
 
   static uint32_t reported;

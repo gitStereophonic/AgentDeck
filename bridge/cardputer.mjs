@@ -1,8 +1,10 @@
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto'
 import { createSocket } from 'node:dgram'
+import { existsSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { networkInterfaces } from 'node:os'
 import { controlServer } from './device-control.mjs'
+import { offeredVersion } from './ota.mjs'
 
 const key = await readFile(new URL('../firmware/.agentdeck/key', import.meta.url))
 const address = process.argv[2]
@@ -39,7 +41,7 @@ function putLabel(packet, offset, length, value) {
 
 function pack(lists, version) {
   const count = lists.reduce((sum, list) => sum + Math.min(20, list?.length || 0), 0)
-  const header = version === 'ADQ4' ? 22 : 14
+  const header = version === 'ADQ4' || version === 'ADQ5' ? 22 : 14
   const stride = Math.min(header + 81, Math.floor(1400 / Math.max(1, count)))
   const projectSize = Math.min(17, Math.floor((stride - header) / 3))
   const packet = Buffer.alloc(6 + count * stride)
@@ -78,10 +80,31 @@ function localPeer(ip) {
     (ip.split('.')[i] & mask) === (address.split('.')[i] & mask))
 }
 
+async function sessions(version = 'ADQ4') {
+  const response = await fetch('http://127.0.0.1:8764/sessions', {
+    headers: { 'X-AgentDeck': '1' }, signal: AbortSignal.timeout(4200)
+  })
+
+  if (!response.ok) {
+    throw new Error('Local bridge unavailable')
+  }
+
+  const payload = pack(await response.json(), version)
+
+  if (version === 'ADQ5') {
+    const update = Buffer.alloc(4)
+    update.writeUInt32LE(offeredVersion())
+
+    return Buffer.concat([payload, update])
+  }
+
+  return payload
+}
+
 socket.on('message', async (request, peer) => {
   const version = request.toString('latin1', 0, 4)
 
-  if (request.length !== 32 || !['ADQ2', 'ADQ3', 'ADQ4'].includes(version) ||
+  if (request.length !== 32 || !['ADQ2', 'ADQ3', 'ADQ4', 'ADQ5'].includes(version) ||
       performance.now() - last < 500 || !localPeer(peer.address)) {
     return
   }
@@ -110,10 +133,7 @@ socket.on('message', async (request, peer) => {
   }
 
   try {
-    const response = await fetch('http://127.0.0.1:8764/sessions', {
-      headers: { 'X-AgentDeck': '1' }, signal: AbortSignal.timeout(4200)
-    })
-    const payload = pack(await response.json(), version)
+    const payload = await sessions(version)
     const iv = randomBytes(12)
     const cipher = createCipheriv(algorithm, key, iv)
     cipher.setAAD(request)
@@ -131,3 +151,9 @@ socket.on('message', async (request, peer) => {
 
 socket.bind(8765, '0.0.0.0', () => console.log('AgentDeck · listening for paired device on UDP 8765'))
 controlServer(key, localPeer).listen(8765, address)
+
+if (existsSync(new URL('../firmware/.agentdeck/funnel', import.meta.url))) {
+  const remote = controlServer(key, ip => ip === '127.0.0.1', undefined, sessions)
+  remote.on('error', () => console.warn('AgentDeck · remote listener unavailable'))
+  remote.listen(18765, '127.0.0.1')
+}

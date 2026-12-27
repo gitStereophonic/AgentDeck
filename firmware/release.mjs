@@ -1,0 +1,67 @@
+import { createPublicKey, generateKeyPairSync, sign } from 'node:crypto'
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { digest, folder, latest, releases, slotSize } from '../bridge/ota.mjs'
+
+const privateFile = new URL('ota-signing.pem', folder)
+const publicFile = new URL('ota-public.pem', folder)
+const options = { type: 'spki', format: 'pem' }
+const fresh = { mode: 0o600, flag: 'wx' }
+const action = process.argv[2]
+
+if (!['prepare', 'publish'].includes(action)) {
+  throw new Error('Expected prepare or publish')
+}
+
+mkdirSync(releases, { recursive: true, mode: 0o700 })
+const version = latest() + 1
+const tag = 'AgentDeck-ADV/' + String(version).padStart(9, '0')
+
+if (version > 999999999) {
+  throw new Error('OTA version limit reached')
+}
+
+if (action === 'prepare' && !existsSync(privateFile) && !existsSync(publicFile) && version === 1) {
+  const keys = generateKeyPairSync('ec', { namedCurve: 'prime256v1' })
+  writeFileSync(privateFile, keys.privateKey.export({ type: 'pkcs8', format: 'pem' }), fresh)
+  writeFileSync(publicFile, keys.publicKey.export(options), fresh)
+}
+
+const publicKey = readFileSync(publicFile, 'utf8')
+const privateKey = readFileSync(privateFile)
+
+if (createPublicKey(privateKey).export(options) !== publicKey) {
+  throw new Error('OTA signing key does not match the device public key')
+}
+
+if (action === 'prepare') {
+  process.stdout.write(JSON.stringify({ version, tag, publicKey }))
+} else {
+  const image = readFileSync(new URL('.pio/build/adv/firmware.bin', import.meta.url))
+  const host = readFileSync(new URL('funnel', folder), 'utf8').trim().toLowerCase().replace(/\.$/, '')
+  const pair = readFileSync(new URL('key', folder))
+
+  if (!host || pair.length !== 32 || image.length < 65536 || image.length > slotSize || image.length % 16 ||
+      image[0] !== 0xe9 || image.readUInt16LE(12) !== 9 || image[23] !== 1 ||
+      image.readUInt32LE(32) !== 0xabcd5432 || !image.includes(tag + '\0') ||
+      !image.includes(host + '\0') || !image.includes(publicKey) || !image.includes(pair) ||
+      !digest(image.subarray(0, -32)).equals(image.subarray(-32))) {
+    throw new Error('Rebuild AgentDeck ADV with the current host, version and keys before publishing')
+  }
+
+  const header = Buffer.alloc(44)
+  header.write('ADV1')
+  header.writeUInt32LE(version, 4)
+  header.writeUInt32LE(image.length, 8)
+  digest(image).copy(header, 12)
+  const signature = sign('sha256', header, privateKey)
+  const staging = new URL(version + '-' + process.pid + '.tmp', releases)
+  const target = new URL(version + '.adv', releases)
+  writeFileSync(staging, Buffer.concat([header, Buffer.from([signature.length]), signature, image]), fresh)
+
+  if (existsSync(target)) {
+    throw new Error('This OTA version is already published')
+  }
+
+  renameSync(staging, target)
+  console.log('Signed AgentDeck ADV v' + version, image.length, 'bytes')
+}

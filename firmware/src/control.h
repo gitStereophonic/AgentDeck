@@ -5,7 +5,9 @@ enum Page { Closed, Menu, Edit, Review, Confirm, Recording, Sending, Recognizing
 Page page = Closed;
 bool verified, probed;
 Row target;
-WiFiClient link;
+WiFiClient local;
+WiFiClientSecure secure;
+WiFiClient* link = &local;
 String body, notice;
 bool numeric, russian;
 enum class Capture { Live, Tail, Draining };
@@ -41,7 +43,7 @@ void closeLink() {
     M5Cardputer.Mic.end();
   }
 
-  link.stop();
+  link->stop();
 }
 
 void result(const String& value) {
@@ -63,36 +65,32 @@ void result(const String& value) {
   page = Result;
 }
 
-bool connectMac() {
-  link.stop();
+bool connectMac(bool requireTarget = true) {
+  link->stop();
 
-  if ((page != Probe && !sameTarget()) || !link.connect(macIP, 8765, 1800)) {
+  if (requireTarget && page != Probe && !sameTarget()) {
     return false;
   }
 
-  link.setNoDelay(true);
-  uint32_t begin = millis();
+  if (Remote::active) {
+    link = &secure;
 
-  while (link.available() < 16 && millis() - begin < 1800) {
-    delay(5);
+    return Remote::connect(secure) && DeckWire::challenge(secure, aad, 5000);
   }
 
-  return link.read(aad, 16) == 16 && memcmp(aad, "ADC1", 4) == 0;
+  link = &local;
+
+  if (!local.connect(macIP, 8765, 1800)) {
+    return false;
+  }
+
+  local.setNoDelay(true);
+
+  return DeckWire::challenge(local, aad, 1800);
 }
 
 bool transmit(int length, uint32_t seq) {
-  memcpy(aad + 16, &seq, 4);
-  uint16_t size = length + 28;
-  memcpy(frame, &size, 2);
-  esp_fill_random(frame + 2, 12);
-  memcpy(aad + 20, frame + 2, 12);
-
-  if (mbedtls_gcm_crypt_and_tag(&gcm, MBEDTLS_GCM_ENCRYPT, length, frame + 2, 12,
-                               aad, 20, clear, frame + 14, 16, frame + 14 + length)) {
-    return false;
-  }
-
-  return link.write(frame, size + 2) == size_t(size + 2);
+  return DeckWire::send(*link, gcm, aad, frame, clear, length, seq);
 }
 
 void sendText() {
@@ -198,7 +196,7 @@ void finishAudio() {
 void streamAudio() {
   auto& mic = M5Cardputer.Mic;
 
-  if (!link.connected() || !sameTarget()) {
+  if (!link->connected() || !sameTarget()) {
     result("Recording cancelled");
 
     return;
@@ -319,6 +317,10 @@ void scrollText(bool back) {
 void update() {
   if (!linked) {
     probed = verified = false;
+  } else if (Remote::active) {
+    // A remote status reply already verified the control protocol
+    verified = true;
+    probed = false;
   } else if (!probed && page == Closed && WifiMenu::page == WifiMenu::Closed) {
     probed = true;
     page = Probe;
@@ -343,38 +345,28 @@ void update() {
     return;
   }
 
-  if (int32_t(millis() - deadline) >= 0 || (!link.available() && !link.connected())) {
+  if (int32_t(millis() - deadline) >= 0 || (!link->available() && !link->connected())) {
     result(page == Sending ? "Unknown - check chat" : "Voice timeout");
 
     return;
   }
 
-  if (link.available() < 2) {
+  if (!link->available()) {
     return;
   }
 
-  uint16_t size = 0;
+  const int length = DeckWire::receive(*link, gcm, aad, frame, clear, 769, 3000);
 
-  if (link.read((uint8_t*)&size, 2) != 2 || size < 29 || size > 797 ||
-      link.readBytes(frame, size) != size) {
+  if (!length) {
     result("Bad reply - check chat");
 
     return;
   }
 
-  memset(aad + 16, 255, 4);
-
-  if (mbedtls_gcm_auth_decrypt(&gcm, size - 28, frame, 12, aad, 32, frame + size - 16, 16,
-                               frame + 12, clear)) {
-    result("Bad reply - check chat");
-
-    return;
-  }
-
-  clear[size - 28] = 0;
+  clear[length] = 0;
 
   if (page == Recognizing && clear[0] == 4) {
-    link.stop();
+    link->stop();
     body = (const char*)(clear + 1);
     offset = pageBefore(body.length());
     page = Edit;
