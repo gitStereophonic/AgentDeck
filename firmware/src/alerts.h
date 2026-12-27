@@ -1,0 +1,127 @@
+#pragma once
+
+#include <cmath>
+
+namespace Alerts {
+enum AgentId { Claude, Codex };
+enum State : uint8_t { Working = 0, NeedsInput = 2, Done = 3, Idle = 4 };
+
+struct Status {
+  uint8_t key[8], state;
+};
+
+struct Watch {
+  Status previous[20];
+  int count;
+  bool pending;
+
+  void observe(AgentId id, const Agent& agent, bool continuous) {
+    if (!continuous || !agent.count) {
+      pending = false;
+      count = 0;
+    }
+
+    // Match the session, not its position or the current animation
+    for (int i = 0; i < agent.count && !pending; i++) {
+      const Row& row = agent.rows[i];
+
+      for (int j = 0; j < count; j++) {
+        const Status& last = previous[j];
+
+        if (memcmp(last.key, row.key, sizeof(last.key))) {
+          continue;
+        }
+
+        // Idle on Codex also means that no turn data is available
+        const bool finished = row.state == Done || (id == Claude && row.state == Idle);
+        pending = (last.state != NeedsInput && row.state == NeedsInput) ||
+                  (last.state == Working && finished);
+        break;
+      }
+    }
+
+    count = agent.count;
+
+    for (int i = 0; i < count; i++) {
+      memcpy(previous[i].key, agent.rows[i].key, sizeof(previous[i].key));
+      previous[i].state = agent.rows[i].state;
+    }
+  }
+} watches[2];
+
+void observe(const Agent (&sessions)[2], bool continuous) {
+  for (AgentId id : {Claude, Codex}) {
+    watches[id].observe(id, sessions[id], continuous);
+  }
+}
+
+constexpr int sampleRate = 12000;
+constexpr int samplesPerMs = sampleRate / 1000;
+constexpr int pulse = 55 * samplesPerMs;
+constexpr int gap = 65 * samplesPerMs;
+constexpr int maxSamples = 2 * pulse + gap;
+
+int render(AgentId id, int16_t* samples) {
+  const bool claude = id == Claude;
+  const int length = claude ? pulse : 100 * samplesPerMs;
+  const int count = claude ? maxSamples : length;
+  const float step = 6.2831853f * (claude ? 840 : 1320) / sampleRate;
+  const float amplitude = claude ? 13000 : 26000;
+  constexpr int fade = 8 * samplesPerMs;
+
+  for (int i = 0; i < length; i++) {
+    const int edge = min(i, length - 1 - i);
+    samples[i] = int16_t(amplitude * min(edge, fade) / fade * sinf(step * i));
+  }
+
+  if (claude) {
+    memset(samples + pulse, 0, gap * sizeof(*samples));
+    memcpy(samples + pulse + gap, samples, pulse * sizeof(*samples));
+  }
+
+  return count;
+}
+
+void update(bool online, bool quiet) {
+  static int16_t samples[maxSamples];
+  static uint32_t started;
+  static bool playing;
+  auto& speaker = M5Cardputer.Speaker;
+
+  if (!online) {
+    watches[Claude].pending = watches[Codex].pending = false;
+  }
+
+  // Dictation takes ownership of the codec until the last samples have drained
+  if (M5Cardputer.Mic.isRunning()) {
+    playing = false;
+
+    return;
+  }
+
+  if (playing) {
+    if (millis() - started < 350 || speaker.isPlaying()) {
+      return;
+    }
+
+    speaker.end();
+    playing = false;
+  }
+
+  if (quiet || (!watches[Claude].pending && !watches[Codex].pending)) {
+    return;
+  }
+
+  const AgentId id = watches[Codex].pending ? Codex : Claude;
+  watches[id].pending = false;
+  const int count = render(id, samples);
+  speaker.setVolume(48);
+
+  if (speaker.playRaw(samples, count, sampleRate)) {
+    started = millis();
+    playing = true;
+  } else {
+    speaker.end();
+  }
+}
+}

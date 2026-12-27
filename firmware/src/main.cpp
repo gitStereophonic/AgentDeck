@@ -71,6 +71,7 @@ void text(const String& label, int x, int y, uint16_t color);
 void caption(const char* value, int x, int y, int limit, int age, uint16_t color);
 #include "wifi_menu.h"
 #include "remote.h"
+#include "alerts.h"
 
 bool loadSessions(const uint8_t* data, int length) {
   if (length < 10 || data[0] != 'A' || data[1] != 'N') {
@@ -90,6 +91,7 @@ bool loadSessions(const uint8_t* data, int length) {
   const uint8_t* next = data + 6;
   agents[0].load(next, data[2], stride, projectSize);
   agents[1].load(next, data[3], stride, projectSize);
+  Alerts::observe(agents, linked);
   memcpy(&offeredVersion, data + length - 4, 4);
 
   return true;
@@ -533,6 +535,7 @@ void loop() {
     Control::update();
   }
 
+  Alerts::update(linked, Control::page == Control::Recording || Ota::page != Ota::Closed);
   const uint32_t frameMs = Control::page == Control::Recording ? 64 : 160;
 
   if (millis() - lastDraw >= frameMs) {
