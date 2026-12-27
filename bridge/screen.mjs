@@ -44,6 +44,12 @@ async function processes(pids) {
   return entries
 }
 
+export async function foregroundClaude(pid) {
+  const child = (await processes([pid])).get(pid)
+
+  return child?.name === 'claude' && child.foreground && child.tty !== '??'
+}
+
 // Bind the live process tree, never a project name, tab position or focused window
 export async function screenTargets(agents) {
   const targets = new Map()

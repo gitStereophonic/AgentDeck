@@ -8,7 +8,8 @@ import { DatabaseSync } from 'node:sqlite'
 import { promisify } from 'node:util'
 import { activity, claudeActivity, claudeVersion, retainActive } from './activity.mjs'
 import { claudeContext, codexContext } from './context.mjs'
-import { address, deliver } from './delivery.mjs'
+import { verifyClose } from './close.mjs'
+import { address, closeClaude, deliver } from './delivery.mjs'
 import { startWhisper, transcribe } from './dictation.mjs'
 import { withGit } from './git.mjs'
 import { inbox } from './inbox.mjs'
@@ -29,9 +30,13 @@ const pages = new Map([
   ['/app.js', ['app.js', 'text/javascript']]
 ])
 
-function session(id, cwd, label, pose, time, name, version, screen = null) {
+function session(id, cwd, label, pose, time, name, version, screen = null, processInfo = null) {
   const key = createHmac('sha256', salt).update(id).digest('hex').slice(0, 16)
   const identity = [id, cwd, name, version]
+
+  if (processInfo) {
+    identity.push(processInfo)
+  }
 
   if (screen) {
     identity.push(screen)
@@ -41,7 +46,7 @@ function session(id, cwd, label, pose, time, name, version, screen = null) {
   const project = basename(cwd || '') || '—'
 
   return {
-    key, project, revision, [address]: { id, cwd, version, screen },
+    key, project, revision, [address]: { id, cwd, version, screen, processInfo },
     sessionName: name?.replace(/\s+/g, ' ').trim() || project + ' #' + key.slice(0, 4),
     label, pose, time
   }
@@ -79,12 +84,15 @@ async function claude(lookup = false) {
     const target = targets.get(item.pid)
     const screen = target ? { pid: item.pid, ...target } : null
     const canSend = version !== null && item.kind === 'interactive' && status === 'idle'
+    const processInfo = { kind: item.kind, pid: item.pid, job: item.id }
 
     return {
-      ...session(id, item.cwd, label, pose, item.startedAt, item.name, [item.startedAt, version], screen),
+      ...session(id, item.cwd, label, pose, item.startedAt, item.name, [item.startedAt, version], screen, processInfo),
       context: lookup ? null : await claudeContext(root, id, item.cwd),
       canSend,
       canSlash: canSend && Boolean(screen),
+      canClose: status === 'idle' && !item.waitingFor && version !== null &&
+        (item.kind === 'interactive' || (item.kind === 'background' && item.state === 'done')),
       status,
       activity: pose === 0 ? await active.get(id) : null
     }
@@ -228,7 +236,7 @@ createServer(async (req, res) => {
   }
 
   try {
-    if (req.method === 'POST' && ['/send', '/dictate'].includes(req.url)) {
+    if (req.method === 'POST' && ['/send', '/dictate', '/close'].includes(req.url)) {
       if (req.headers.origin !== origin || req.headers['sec-fetch-site'] !== 'same-origin' ||
           req.headers['x-agentdeck'] !== '1') {
         return res.writeHead(403).end()
@@ -261,7 +269,13 @@ createServer(async (req, res) => {
         return res.writeHead(400).end()
       }
 
-      const state = await deliver(body, agent => agent === 'Claude' ? claude(true) : codex(true))
+      if (req.url === '/close' && !await verifyClose(raw, req.headers['x-agentdeck-close'])) {
+        return res.writeHead(403).end()
+      }
+
+      const state = req.url === '/close'
+        ? await closeClaude(body, () => claude(true))
+        : await deliver(body, agent => agent === 'Claude' ? claude(true) : codex(true))
       res.setHeader('Content-Type', 'application/json')
 
       return res.end(JSON.stringify({ state }))

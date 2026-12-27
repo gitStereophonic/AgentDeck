@@ -1,5 +1,6 @@
 import { createCipheriv, createDecipheriv, randomBytes, randomUUID } from 'node:crypto'
 import { createServer } from 'node:net'
+import { closeProof } from './close.mjs'
 import { deviceIndex, deviceMessage } from './device-inbox.mjs'
 import { release } from './ota.mjs'
 
@@ -151,11 +152,32 @@ export async function command(data, audio, post) {
   return Buffer.from(state)
 }
 
-async function post(path, body) {
+async function requestClose(data, pairKey) {
+  if (data.length !== 18 || data[1] !== 0) {
+    return Buffer.from('invalid')
+  }
+
+  const key = data.toString('hex', 2, 10)
+  const version = data.toString('hex', 10)
+  const [claude] = await readLocal('/sessions')
+  const matches = claude?.filter(row => row.key === key)
+
+  if (matches?.length !== 1 || !matches[0].revision.startsWith(version)) {
+    return Buffer.from('stale')
+  }
+
+  const body = JSON.stringify({ key, revision: matches[0].revision, requestId: randomUUID(), at: Date.now() })
+  const result = await post('/close', body, closeProof(pairKey, body))
+
+  return Buffer.from(result.state)
+}
+
+async function post(path, body, proof) {
   const response = await fetch(origin + path, {
     method: 'POST', body, signal: AbortSignal.timeout(35000),
     headers: {
       ...headers, Origin: origin, 'Sec-Fetch-Site': 'same-origin',
+      ...(proof ? { 'X-AgentDeck-Close': proof } : {}),
       'Content-Type': typeof body === 'string' ? 'application/json' : 'application/octet-stream'
     }
   })
@@ -289,7 +311,9 @@ export function controlServer(key, allowed, handle = command, snapshot = null) {
 
         lastPoll = performance.now()
         const version = data[0] === 11 ? 'ADQ6' : data[0] === 7 ? 'ADQ5' : 'ADQ4'
-        const reply = await (poll ? snapshot(version) : handle(data, audio, post)).catch(() => null)
+        const close = !audio.length && data[0] === 13
+        const reply = await (close ? requestClose(data, key) : poll ? snapshot(version) : handle(data, audio, post))
+          .catch(() => null)
 
         if (socket.destroyed || (poll && !reply)) {
           socket.destroy()

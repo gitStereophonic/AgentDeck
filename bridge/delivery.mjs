@@ -7,6 +7,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { promisify } from 'node:util'
 import { claudeFile, fileVersion } from './activity.mjs'
+import { stopClaude } from './close.mjs'
 import { supportedSlash, typeSlash } from './screen.mjs'
 
 const run = promisify(execFile)
@@ -144,6 +145,58 @@ async function sendCodex({ id }, text) {
   }
 }
 
+export async function closeClaude(body, resolve) {
+  const { key, revision, requestId, at } = body || {}
+  const now = Date.now()
+
+  if (typeof key !== 'string' || !/^[a-f0-9]{16}$/.test(key) ||
+      typeof revision !== 'string' || !/^[a-f0-9]{64}$/.test(revision) ||
+      typeof requestId !== 'string' || !/^[a-f0-9-]{36}$/.test(requestId) ||
+      !Number.isSafeInteger(at) || Math.abs(now - at) > 15000) {
+    return 'invalid'
+  }
+
+  pruneRecent(now)
+
+  if (pending.has(key) || recent.has(requestId)) {
+    return 'duplicate'
+  }
+
+  pending.add(key)
+  recent.set(requestId, now + 300000)
+
+  try {
+    const lookup = async () => {
+      const matches = (await resolve()).filter(row => row.key === key)
+
+      return matches.length === 1 && matches[0].revision === revision ? matches[0] : null
+    }
+    const row = await lookup()
+
+    if (!row) {
+      return 'stale'
+    }
+
+    if (!row.canClose) {
+      return row.status === 'idle' ? 'unavailable' : 'busy'
+    }
+
+    return await stopClaude(row[address].processInfo, async () => (await lookup())?.canClose === true)
+  } catch {
+    return 'uncertain'
+  } finally {
+    pending.delete(key)
+  }
+}
+
+function pruneRecent(now) {
+  for (const [token, until] of recent) {
+    if (until <= now) {
+      recent.delete(token)
+    }
+  }
+}
+
 export async function deliver(body, resolve) {
   const { key, agent, text, revision, requestId } = body || {}
 
@@ -161,12 +214,7 @@ export async function deliver(body, resolve) {
 
   const now = Date.now()
   const hash = createHash('sha256').update(key + text).digest('hex')
-
-  for (const [token, until] of recent) {
-    if (until <= now) {
-      recent.delete(token)
-    }
-  }
+  pruneRecent(now)
 
   if (pending.has(key) || recent.has(requestId) || recent.has(hash)) {
     return 'duplicate'
