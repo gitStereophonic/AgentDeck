@@ -2,14 +2,16 @@ const $ = selector => document.querySelector(selector)
 const canvas = $('canvas')
 const ctx = canvas.getContext('2d')
 const demo = [
-  { name: 'Claude', color: '#ff995e', project: 'Player', branch: 'feat/controls' },
-  { name: 'Codex', color: '#64ffcf', project: 'AgentDeck', branch: 'main' }
+  { name: 'Claude', color: '#ff995e' },
+  { name: 'Codex', color: '#64ffcf' }
 ]
 let agents = demo
 const offlineDemo = document.documentElement.hasAttribute('data-offline')
 const localBridge = !offlineDemo && location.protocol === 'http:' && location.hostname === '127.0.0.1'
 let live = localBridge
 let lists = [[], []]
+let demoChats = []
+let sessionMenu = null
 const pinned = [null, null]
 const picker = $('select')
 const mode = $('#mode')
@@ -31,20 +33,30 @@ const operations = [
 ]
 const activityPoses = { thinking: 1, working: 0, edited: 7, searched: 8 }
 
-function duration(agent) {
-  const start = live ? agent.time : agent.since
-  const running = !live || agent.status === 'inProgress'
-  const ms = running && start != null ? Date.now() - start : agent.durationMs
+function demoTurnRunning(state) {
+  return state <= 2 || state >= 7
+}
+
+function duration(row, agent, compact = false) {
+  const start = live ? row.time : row.since
+  const running = !agent || (live ? row.status === 'inProgress' : demoTurnRunning(row.state))
+  const ms = running && start != null ? Date.now() - start : row.durationMs
 
   if (!Number.isFinite(ms)) {
-    return ''
+    return compact ? '—' : ''
   }
 
   const seconds = Math.max(0, Math.floor(ms / 1000))
   const minutes = Math.floor(seconds / 60)
+  const pair = n => String(n).padStart(2, '0')
+
+  if (compact && minutes >= 60) {
+    return minutes >= 60000 ? Math.floor(minutes / 1440) + 'д' : Math.floor(minutes / 60) + 'ч ' + pair(minutes % 60) + 'м'
+  }
+
   const fields = minutes >= 60 ? [Math.floor(minutes / 60), minutes % 60] : [minutes]
 
-  return [...fields, seconds % 60].map(n => String(n).padStart(2, '0')).join(':')
+  return [...fields, seconds % 60].map(pair).join(':')
 }
 
 function statusColor(agent, fallback) {
@@ -61,10 +73,6 @@ function refresh() {
     const item = list?.find(row => row.key === pinned[index]) || list?.[0]
 
     if (!item) {
-      if (list) {
-        pinned[index] = null
-      }
-
       return { name, color, state: 4, project: '—', label: list ? 'Нет сессий' : 'Недоступен' }
     }
 
@@ -76,6 +84,200 @@ function refresh() {
     return { name, color, ...item, state: item.pose, titleStart }
   })
   report()
+}
+
+function sampleChats() {
+  const now = Date.now()
+  const rows = [
+    [
+      ['Player', 'Управление плеером', 0, 222],
+      ['AgentDeck', 'Выбор звука оповещений', 2, 535],
+      ['Notes', 'Экспорт в Markdown', 3, 987],
+      ['Player', 'Новый экран библиотеки', 4, 1921],
+      ['Weather', 'Сборка виджета', 6, 4107]
+    ],
+    [
+      ['AgentDeck', 'Входящие на ADV', 1, 87],
+      ['Garden', 'Полив по расписанию', 0, 164],
+      ['AgentDeck', 'Сборка прошивки и проверка обновлений по Wi-Fi', 3, 371],
+      ['Web', 'Мобильная вёрстка', 3, 48],
+      ['Player', 'Ревью интерфейса', 5, 29]
+    ]
+  ]
+
+  return rows.map((list, agent) => list.map(([project, sessionName, state, seconds], i) => ({
+    ...demo[agent], project, sessionName, state, key: 'sample-' + agent + '-' + i,
+    since: now - seconds * 1000, durationMs: seconds * 1000, titleStart: tick
+  })))
+}
+
+function sessionRows(agent) {
+  return live ? lists[agent] : demoChats[agent]
+}
+
+function sessionView() {
+  const { agent, keys } = sessionMenu
+  const rows = sessionRows(agent)
+  const index = rows?.findIndex(row => row.key === keys[agent]) ?? -1
+  const first = Math.max(0, Math.min(index - 1, (rows?.length || 0) - 3))
+  const missing = !rows ? 'Нет связи' : !rows.length ? 'Нет сессий' : index < 0 ? 'Чат недоступен' : ''
+
+  return { agent, rows, index, first, missing }
+}
+
+function selectChat(agent, row) {
+  sessionMenu = null
+  selected = agent
+  beep()
+
+  if (live) {
+    pinned[agent] = row.key
+    refresh()
+  } else {
+    row.titleStart = tick
+    agents[agent] = row
+    report()
+  }
+}
+
+function sessionKey(key) {
+  if (!sessionMenu) {
+    sessionMenu = { agent: selected, keys: agents.map(agent => agent.key), start: tick }
+  } else if (['l', 'Escape', 'Backspace'].includes(key)) {
+    sessionMenu = null
+  } else if (['1', '2', ',', '/'].includes(key)) {
+    sessionMenu.agent = key === '1' ? leftAgent : key === '2' ? 1 - leftAgent : 1 - sessionMenu.agent
+    sessionMenu.start = tick
+  } else {
+    const { agent, rows, index } = sessionView()
+
+    if (key === 'Enter' && index >= 0) {
+      selectChat(agent, rows[index])
+
+      return
+    }
+
+    if (!rows?.length || ![';', '.', ' '].includes(key)) {
+      return
+    }
+
+    let next = 0
+
+    if (key === ';') {
+      next = index > 0 ? index - 1 : rows.length - 1
+    } else if (index >= 0 && index < rows.length - 1) {
+      next = Math.min(index + (key === ' ' ? 3 : 1), rows.length - 1)
+    }
+
+    sessionMenu.keys[agent] = rows[next].key
+    sessionMenu.start = tick
+  }
+
+  report()
+}
+
+function reportSessionMenu() {
+  const controls = $('#sessionControls')
+  const agent = sessionMenu.agent
+
+  if (!sessionMenu.keys[agent]) {
+    sessionMenu.keys[agent] = agents[agent].key
+  }
+
+  const { rows, index, missing } = sessionView()
+  const row = rows?.[index]
+  controls.style.setProperty('--accent', demo[agent].color)
+
+  for (const [pos, id] of [leftAgent, 1 - leftAgent].entries()) {
+    const tab = controls.querySelector('[data-key="' + (pos + 1) + '"]')
+    const label = demo[id].name + ' · ' + (sessionRows(id)?.length ?? '—')
+
+    if (tab.textContent !== label) {
+      tab.textContent = label
+    }
+
+    tab.setAttribute('aria-pressed', String(id === agent))
+  }
+
+  for (const button of controls.querySelectorAll('[data-key^="Arrow"]')) {
+    button.disabled = !rows?.length || (rows.length === 1 && index === 0)
+  }
+
+  controls.querySelector('[data-key="Enter"]').disabled = !row
+  caption.textContent = 'СЕССИИ · ' + (live ? 'LIVE' : 'ДЕМО')
+  const output = $('output')
+  output.dataset.status = ''
+  output.dataset.activity = ''
+  const label = row ? [row.key === agents[agent].key ? '✓ Выбрано' : null, row.project, row.sessionName].filter(Boolean).join(' · ')
+    : (missing + (rows?.length ? ' · Выбери другую сессию стрелками' : ''))
+
+  if (output.textContent !== label) {
+    output.textContent = label
+  }
+}
+
+function drawSessionMenu() {
+  const { agent, rows, index, first, missing } = sessionView()
+  const focused = rows?.[index]
+  const meta = $('#sessionMeta')
+  const clockLabel = agent ? 'Время хода' : 'Время сессии'
+  const info = focused ? displayState(focused) + ' · ' + clockLabel + ' ' + duration(focused, agent, true) : ''
+
+  if (meta.textContent !== info) {
+    meta.textContent = info
+  }
+
+  const muted = '#b2bfdc'
+  const accent = demo[agent].color
+  box(0, 0, 240, 135, '#0d1325')
+  box(0, 0, 240, 19, '#1e2943')
+
+  for (const [pos, id] of [leftAgent, 1 - leftAgent].entries()) {
+    const x = pos * 94
+
+    if (id === agent) {
+      box(x, 0, 94, 19, '#2c3e55')
+      box(x + 4, 17, 86, 2, accent)
+    }
+
+    text(demo[id].name, x + 47, 13, id === agent ? accent : muted, 11)
+  }
+
+  text(index >= 0 ? (index + 1) + '/' + rows.length : '—', 214, 13, muted)
+  box(0, 117, 240, 18, '#1e2943')
+
+  if (!rows?.length) {
+    text(missing, 120, 70, muted, 11)
+    text('← → агент   ESC назад', 120, 130, muted)
+
+    return
+  }
+
+  for (const [i, row] of rows.slice(first, first + 3).entries()) {
+    const y = 20 + i * 32
+    const focus = first + i === index
+    const current = row.key === agents[agent].key
+    const state = live ? row.pose : row.state
+    const ink = state === 6 ? '#ff8989' : state === 2 || state === 5 ? '#ffda79'
+      : state === 3 ? '#87edc4' : state === 4 ? muted : '#8cc7ff'
+
+    if (focus) {
+      box(0, y, 240, 31, '#253956')
+      box(0, y, 3, 31, accent)
+    }
+
+    if (current) {
+      text('✓', 12, y + 13, accent, 12)
+    }
+
+    const title = { sessionName: row.sessionName, titleStart: focus ? sessionMenu.start : tick, color: '#f2f6ff' }
+    sessionTitle(title, 123, y + 13, 204, true)
+    text(fitLabel(row.project, 84), 21, y + 26, muted, 10, 'left')
+    text(fitLabel(displayState(row), 76), 109, y + 26, ink, 10, 'left')
+    text(duration(row, agent, true), 234, y + 26, muted, 10, 'right')
+  }
+
+  text(missing ? 'Выбери чат заново   ↑ ↓' : 'ESC назад   ↑↓ чат   Enter выбрать', 120, 130, missing ? '#ffda79' : muted)
 }
 
 function showPicker() {
@@ -208,7 +410,7 @@ function openComposer(text = '', agent = agents[selected]) {
     stage: text ? 'confirm' : 'edit'
   }
   composer.style.setProperty('--accent', agent.color)
-  $('#route').textContent = [live ? 'LIVE' : 'ДЕМО', agent.name, agent.project, agent.key?.slice(0, 6)].filter(Boolean).join(' · ')
+  $('#route').textContent = [live ? 'LIVE' : 'ДЕМО', agent.name, agent.project, live && agent.key?.slice(0, 6)].filter(Boolean).join(' · ')
   $('#recipient').textContent = agent.sessionName || agent.project
   $('#channel').textContent = !live ? 'Тренировка без отправки' : draft.codex
     ? 'Codex получит текст через очередь. Занятая сессия может прочитать его позже.'
@@ -346,6 +548,7 @@ function swapAgents() {
 
 function reset() {
   preview = null
+  sessionMenu = null
   inbox = null
   inboxRequest?.abort()
   inboxRequest = null
@@ -365,11 +568,8 @@ function reset() {
     return
   }
 
-  const start = Date.now()
-  agents.forEach((agent, index) => {
-    agent.state = index
-    agent.since = start - (index ? 87 : 222) * 1000
-  })
+  demoChats = sampleChats()
+  agents = demoChats.map(rows => rows[0])
   report()
 }
 
@@ -384,11 +584,13 @@ function report() {
     preview = null
   }
 
-  effectsPanel.hidden = live || !!wifi || !!preview || !!inbox
-  $('#controls').hidden = !!inbox
+  effectsPanel.hidden = live || !!wifi || !!preview || !!inbox || !!sessionMenu
+  $('#controls').hidden = !!inbox || !!sessionMenu
+  $('#sessionControls').hidden = !sessionMenu
+  $('#sessionButton').hidden = !!wifi || !!preview
   $('#inboxControls').hidden = !inbox
   $('#inboxButton').hidden = !!wifi
-  $('#sessions').hidden = !live || !!wifi || !!inbox
+  $('#sessions').hidden = !live || !!wifi || !!inbox || !!sessionMenu
   $('#inboxButton b').textContent = unreadCount() || ''
   $('#controls [data-key="v"]').parentElement.hidden = !localBridge
 
@@ -407,7 +609,14 @@ function report() {
     button.classList.toggle('shortcut', !!preview && !!bound)
     button.classList.toggle('caution', !!preview && !!bound && needsCheck(bound))
     button.classList.toggle('chosen', preview?.key === key)
-    button.title = wifi || inbox ? '' : bound || ''
+    button.title = wifi || inbox || sessionMenu ? '' : bound || ''
+  }
+
+  if (sessionMenu) {
+    reportSessionMenu()
+    draw()
+
+    return
   }
 
   if (inbox) {
@@ -489,8 +698,15 @@ function change(state) {
     notices.length = Math.min(notices.length, 20)
   }
 
+  if (selected && demoTurnRunning(agent.state) !== demoTurnRunning(state)) {
+    if (demoTurnRunning(state)) {
+      agent.since = Date.now()
+    } else {
+      agent.durationMs = Date.now() - agent.since
+    }
+  }
+
   agent.state = state
-  agent.since = Date.now()
 }
 
 let notices = []
@@ -731,7 +947,7 @@ function reportInbox() {
   }
 }
 
-function fitInbox(value, width, size = 10) {
+function fitLabel(value, width, size = 10) {
   ctx.font = 'bold ' + size + 'px monospace'
   let line = ''
 
@@ -755,7 +971,7 @@ function drawInbox() {
   if (inbox.pages) {
     const item = notices[inbox.index]
     const agent = demo[item.agent]
-    text(fitInbox('‹ ' + agent.name + ' / ' + item.project, 168, 11), 6, 13, agent.color, 11, 'left')
+    text(fitLabel('‹ ' + agent.name + ' / ' + item.project, 168, 11), 6, 13, agent.color, 11, 'left')
     text((inbox.page + 1) + '/' + inbox.pages.length, 232, 13, muted, 10, 'right')
 
     for (const [index, line] of inbox.pages[inbox.page].entries()) {
@@ -800,14 +1016,14 @@ function drawInbox() {
     }
 
     text(agent.name, 21, y + 12, agent.color, 10, 'left')
-    text(fitInbox(item.project, item.question ? 60 : 115), 67, y + 12, muted, 10, 'left')
+    text(fitLabel(item.project, item.question ? 60 : 115), 67, y + 12, muted, 10, 'left')
 
     if (item.question) {
       text('ВОПРОС', 150, y + 12, '#ffe574', 9)
     }
 
     text(age, 233, y + 12, muted, 9, 'right')
-    text(fitInbox(item.title, 213, 11), 21, y + 26, item.read ? muted : '#fff', 11, 'left')
+    text(fitLabel(item.title, 213, 11), 21, y + 26, item.read ? muted : '#fff', 11, 'left')
   }
 
   text('↑↓ выбор   Enter читать   Esc выход', 120, 130, muted)
@@ -1010,6 +1226,12 @@ function press(key) {
     return
   }
 
+  if (sessionMenu || (key === 'l' && !preview && !inbox)) {
+    sessionKey(key)
+
+    return
+  }
+
   if (inbox || key === 'i') {
     inboxKey(key)
 
@@ -1096,7 +1318,7 @@ function press(key) {
 
   if (key === 'Tab') {
     swapAgents()
-  } else if (key in arrows) {
+  } else if (key === ',' || key === '/') {
     selected = 1 - selected
   } else if (key === '1' || key === '2') {
     selected = key === '1' ? leftAgent : 1 - leftAgent
@@ -1104,14 +1326,13 @@ function press(key) {
     detail = !detail
   } else if (key === 'Escape' || key === 'Backspace') {
     detail = false
-  } else if (live) {
-    const list = lists[selected]
+  } else if (key === ';' || key === '.' || (key === ' ' && live)) {
+    const list = sessionRows(selected)
 
-    if (key === ' ' && list?.length) {
-      const current = list.findIndex(item => item.key === pinned[selected])
-      pinned[selected] = list[(current + 1) % list.length].key
-      beep()
-      refresh()
+    if (list?.length) {
+      const current = list.findIndex(row => row.key === agent.key)
+      const step = key === ';' ? -1 : 1
+      selectChat(selected, list[(current + step + list.length) % list.length])
 
       return
     }
@@ -1195,6 +1416,32 @@ document.addEventListener('click', event => {
   }
 })
 canvas.onclick = event => {
+  if (sessionMenu) {
+    const x = event.offsetX * canvas.width / canvas.clientWidth
+    const y = event.offsetY * canvas.height / canvas.clientHeight
+
+    if (y < 20) {
+      if (x < 188) {
+        press(x < 94 ? '1' : '2')
+      }
+    } else if (y < 116) {
+      const { rows, first } = sessionView()
+      const row = rows?.[first + Math.floor((y - 20) / 32)]
+
+      if (row) {
+        sessionMenu.keys[sessionMenu.agent] = row.key
+        sessionMenu.start = tick
+        report()
+      }
+    } else {
+      if (x < 72 || x > 140) {
+        press(x < 72 ? 'Escape' : 'Enter')
+      }
+    }
+
+    return
+  }
+
   if (inbox) {
     const x = event.offsetX * canvas.width / canvas.clientWidth
     const y = event.offsetY * canvas.height / canvas.clientHeight
@@ -1377,7 +1624,7 @@ function character(index, x, y) {
   text('>_', x, y + 31, '#fff', 8)
 }
 
-function sessionTitle(agent, x, y, width) {
+function sessionTitle(agent, x, y, width, left = false) {
   const title = agent.sessionName
 
   if (!title) {
@@ -1392,7 +1639,7 @@ function sessionTitle(agent, x, y, width) {
   const overflow = Math.max(0, Math.ceil(ctx.measureText(title).width) - width)
   const phase = (reduced.matches ? 0 : (tick - agent.titleStart) * 2) % (overflow + 32)
   const shift = Math.max(0, Math.min(overflow, phase - 16))
-  text(title, overflow ? x - width / 2 - shift : x, y, agent.color, 10, overflow ? 'left' : 'center')
+  text(title, left || overflow ? x - width / 2 - shift : x, y, agent.color, 10, left || overflow ? 'left' : 'center')
   ctx.restore()
 }
 
@@ -1445,6 +1692,12 @@ function drawShortcuts(agent) {
 }
 
 function draw() {
+  if (sessionMenu) {
+    drawSessionMenu()
+
+    return
+  }
+
   if (inbox) {
     drawInbox()
 
@@ -1511,18 +1764,19 @@ function draw() {
     text(agent.name, 36, 35, agent.color, 12)
     box(69, 21, 166, 62, '#151832')
     const title = agent.project.length > 20 ? agent.project.slice(0, 19) + '…' : agent.project
-    const count = lists[selected]?.length || 0
-    const number = (lists[selected]?.findIndex(row => row.key === agent.key) ?? -1) + 1
+    const list = sessionRows(selected) || []
+    const number = list.findIndex(row => row.key === agent.key) + 1
     const time = agent.time ? new Date(agent.time).toTimeString().slice(0, 8) : '—'
+
     if (agent.sessionName) {
       sessionTitle(agent, 152, 35, 150)
     } else {
       text(title, 76, 36, agent.color, 12, 'left')
     }
 
-    text(live ? number + '/' + count + ' ' + title : agent.branch, 76, 50, '#b4b7e0', 10, 'left')
+    text(list.length ? number + '/' + list.length + ' ' + title : '—', 76, 50, '#b4b7e0', 10, 'left')
     text(live ? (selected ? 'Начало ' : 'Запуск ') + time : actions[agent.state], 76, 70, '#fff', 11, 'left')
-    const timer = duration(agent)
+    const timer = duration(agent, selected)
     text([displayState(agent), timer].filter(Boolean).join('   '), 120, 106, statusColor(agent, agent.color), 12)
   } else {
     agents.forEach(({ name, color, state }, index) => {
@@ -1531,17 +1785,17 @@ function draw() {
       text(name, x, 33, color, 12)
       character(index, x, 49)
       sessionTitle(agents[index], x, 99, 112)
-      text(displayState(agents[index]), x, live ? 111 : 104, statusColor(agents[index], '#fff'), 11)
+      text(displayState(agents[index]), x, 111, statusColor(agents[index], '#fff'), 11)
 
       if (active) {
-        box(x - 49, live ? 114 : 110, 98, 2, color)
+        box(x - 49, 114, 98, 2, color)
         text('▶', x - 33, 32, color, 8)
       }
     })
   }
 
   box(0, 117, 240, 18, '#222b46')
-  const hint = detail ? 'ESC назад   SPACE ' + (live ? 'сессия' : 'статус') : '1/2 выбор  TAB обмен  K команды'
+  const hint = detail ? 'ESC назад   L сессии' : '1/2 выбор  L сессии  K команды'
   text(!live && agent.state === 2 ? 'Тесты?   Y да    N нет' : hint, 120, 130, '#d3dbfb', 10)
 }
 
@@ -1553,7 +1807,7 @@ mode.onclick = () => {
 setMode()
 
 if (offlineDemo) {
-  press('i')
+  press(document.documentElement.dataset.offline === 'sessions' ? 'l' : 'i')
 }
 
 if (live) {

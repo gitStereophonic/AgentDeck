@@ -44,6 +44,11 @@ struct Agent {
     memcpy(key, rows[index].key, 8);
     unavailable = n == 255;
     count = unavailable ? 0 : n;
+
+    if (!count) {
+      return;
+    }
+
     index = 0;
     const int titleSize = stride - 22 - projectSize;
 
@@ -176,6 +181,7 @@ void pollMac() {
 
 #include "control.h"
 #include "inbox.h"
+#include "session_picker.h"
 void draw();
 #include "ota.h"
 
@@ -206,6 +212,12 @@ void keyboard() {
     return;
   }
 
+  if (SessionPicker::active) {
+    SessionPicker::key(keys, state);
+
+    return;
+  }
+
   Agent& agent = agents[selected];
 
   if (Inbox::page != Inbox::Closed && Control::page == Control::Closed) {
@@ -218,7 +230,9 @@ void keyboard() {
     return;
   }
 
-  if (keys.isPressed() == 1 && keys.isKeyPressed('i')) {
+  if (keys.isPressed() == 1 && keys.isKeyPressed('l')) {
+    SessionPicker::open();
+  } else if (keys.isPressed() == 1 && keys.isKeyPressed('i')) {
     Inbox::open();
   } else if (keys.isPressed() == 1 && keys.isKeyPressed('u')) {
     Ota::open();
@@ -444,6 +458,8 @@ void draw() {
     Control::draw();
   } else if (Inbox::page != Inbox::Closed) {
     Inbox::draw();
+  } else if (SessionPicker::active) {
+    SessionPicker::draw();
   } else {
     const int unread = Inbox::unread();
     const String badge = Inbox::changed() ? "I +" : Inbox::loaded ? String("I ") + unread : "I";
@@ -515,7 +531,7 @@ void draw() {
       text("U  UPDATE AVAILABLE", 120, 120, TFT_YELLOW);
     } else {
       text(!WiFi.isConnected() ? "W: Wi-Fi setup   2.4 GHz" : !linked ? Remote::hint() :
-         detail ? "ESC: back   SPACE: session" : "1/2 pick  I inbox  K keys  E/V reply",120,120,muted);
+         detail ? "ESC back   L list   SPACE session" : "1/2 pick  L list  I inbox  K keys  E/V",120,120,muted);
     }
   }
 
@@ -548,7 +564,8 @@ void loop() {
 
   Inbox::update();
 
-  if (Ota::page == Ota::Closed && (Inbox::page == Inbox::Closed || Control::page != Control::Closed)) {
+  if (Ota::page == Ota::Closed && !SessionPicker::active &&
+      (Inbox::page == Inbox::Closed || Control::page != Control::Closed)) {
     Control::update();
   }
 

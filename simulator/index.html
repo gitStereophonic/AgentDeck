@@ -23,6 +23,7 @@
       <div id="keys" aria-label="Клавиатура"></div>
     </article>
     <nav id="controls">
+      <button id="sessionButton" data-key="l"><kbd>L</kbd> Сессии</button>
       <button id="inboxButton" data-key="i" hidden><kbd>I</kbd> Входящие <b></b></button>
       <span><button data-key="ArrowLeft">←</button><button data-key="ArrowRight">→</button> Агент</span>
       <span><button data-key="Enter">Enter</button> <span id="enterHint">Детали</span></span>
@@ -32,6 +33,16 @@
       <span><button data-key=" ">Space</button> <span id="step">Состояние</span></span>
       <span><button data-key="Escape">Esc</button> Назад</span>
     </nav>
+    <nav id="sessionControls" aria-label="Выбор сессии" hidden>
+      <div>
+        <button data-key="1"></button>
+        <button data-key="2"></button>
+      </div>
+      <button data-key="ArrowUp" aria-label="Предыдущая сессия">↑</button>
+      <button data-key="ArrowDown" aria-label="Следующая сессия">↓</button>
+      <button data-key="Enter">Выбрать</button>
+      <button data-key="Escape">Назад</button>
+    </nav>
     <nav id="inboxControls" aria-label="Входящие" hidden>
       <button data-key="ArrowUp" aria-label="Назад по списку">↑</button>
       <button data-key="ArrowDown" aria-label="Вперёд по списку">↓</button>
@@ -40,6 +51,7 @@
       <button data-key="Escape">Закрыть</button>
     </nav>
     <output aria-live="polite"></output>
+    <small id="sessionMeta"></small>
     <nav id="effects" aria-label="Предпросмотр анимаций" hidden></nav>
     <div id="sessions" hidden>
       <select aria-label="Сессия"></select>
