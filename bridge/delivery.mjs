@@ -8,6 +8,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { promisify } from 'node:util'
 import { claudeFile, fileVersion } from './activity.mjs'
 import { stopClaude } from './close.mjs'
+import { typeAttachedInput } from './attach.mjs'
 import { supportedInput, supportedSlash, typeInput } from './screen.mjs'
 
 const run = promisify(execFile)
@@ -31,21 +32,25 @@ async function sendClaude({ id, cwd }, text) {
   return last?.state === 'not_sent' || !rows.length && !child.child.pid ? 'rejected' : 'uncertain'
 }
 
-async function inputReceipt(file, path, initial, id, text, direct) {
-  const deadline = Date.now() + 16000
+async function inputReceipt(file, path, initial, id, text, direct, since = 0, deadline = Date.now() + 16000) {
   const buffer = Buffer.alloc(2 * 1024 * 1024)
+  // The first file can include a large copy of the source chat
+  const tail = BigInt(buffer.length / 2)
+  const base = since ? initial.size - (initial.size < tail ? initial.size : tail) : initial.size
   let offset = 0
   let start = 0
+  let partial = since > 0 && base > 0n
   let context = false
 
   while (Date.now() < deadline && offset < buffer.length) {
     const info = await stat(path, { bigint: true })
 
-    if (info.dev !== initial.dev || info.ino !== initial.ino || info.size < initial.size + BigInt(offset)) {
+    if (info.dev !== initial.dev || info.ino !== initial.ino || info.size < initial.size ||
+        info.size < base + BigInt(offset)) {
       return 'uncertain'
     }
 
-    const { bytesRead } = await file.read(buffer, offset, buffer.length - offset, Number(initial.size) + offset)
+    const { bytesRead } = await file.read(buffer, offset, buffer.length - offset, Number(base) + offset)
 
     if (!bytesRead) {
       await sleep(250)
@@ -57,10 +62,16 @@ async function inputReceipt(file, path, initial, id, text, direct) {
     let end
 
     while ((end = bytes.indexOf(10, start)) !== -1) {
+      if (partial) {
+        partial = false
+        start = end + 1
+        continue
+      }
+
       const row = JSON.parse(bytes.toString('utf8', start, end))
       start = end + 1
 
-      if (row.sessionId !== id || row.isSidechain) {
+      if (row.sessionId !== id || row.isSidechain || (since && !(Date.parse(row.timestamp) >= since))) {
         continue
       }
 
@@ -93,8 +104,54 @@ async function inputReceipt(file, path, initial, id, text, direct) {
   return 'uncertain'
 }
 
-async function sendInput({ id, cwd, version, screen }, text, recheck, direct) {
+async function firstReceipt(root, id, cwd, text, direct, since) {
+  const deadline = Date.now() + 16000
+
+  while (Date.now() < deadline) {
+    const path = await claudeFile(root, id, cwd).catch(error => {
+      if (error.code !== 'ENOENT') {
+        throw error
+      }
+    })
+
+    if (!path) {
+      await sleep(250)
+      continue
+    }
+
+    const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+
+    try {
+      const info = await file.stat({ bigint: true })
+
+      if (!info.isFile()) {
+        return 'uncertain'
+      }
+
+      return await inputReceipt(file, path, info, id, text, direct, since, deadline)
+    } finally {
+      await file.close()
+    }
+  }
+
+  return 'uncertain'
+}
+
+async function sendInput({ id, cwd, version, screen, processInfo }, text, recheck, direct) {
   const root = process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude')
+
+  if (processInfo?.attach && version[1] === '') {
+    let since
+    const result = await typeAttachedInput(id, text, async () => {
+      const valid = await recheck()
+      since = Date.now()
+
+      return valid
+    }, direct)
+
+    return result === 'submitted' ? firstReceipt(root, id, cwd, text, direct, since) : result
+  }
+
   const path = await claudeFile(root, id, cwd)
   const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW)
 
@@ -105,7 +162,8 @@ async function sendInput({ id, cwd, version, screen }, text, recheck, direct) {
       return 'stale'
     }
 
-    const result = await typeInput(screen, text, recheck, direct)
+    const result = processInfo?.attach ? await typeAttachedInput(id, text, recheck, direct) :
+      await typeInput(screen, text, recheck, direct)
 
     if (result !== 'submitted') {
       return result
@@ -253,18 +311,19 @@ export async function deliver(body, resolve, direct = false) {
       return 'stale'
     }
 
-    if ((direct || slash) && !target[address]?.screen) {
+    if ((direct || slash) && !target[address]?.screen && !target[address]?.processInfo?.attach) {
       return 'unsupported'
     }
 
-    if (!target.canSend || (slash && !target.canSlash) || (direct && !target.canDirect)) {
+    const capability = direct ? 'canDirect' : slash ? 'canSlash' : 'canSend'
+
+    if (!target[capability]) {
       return 'unavailable'
     }
 
     recent.set(hash, Date.now() + 30000)
 
     if (direct || slash) {
-      const capability = direct ? 'canDirect' : 'canSlash'
       const recheck = async () => (await lookup())?.[capability] === true
       const result = await sendInput(target[address], text, recheck, direct)
 

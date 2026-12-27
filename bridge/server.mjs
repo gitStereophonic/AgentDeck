@@ -14,6 +14,7 @@ import { startWhisper, transcribe } from './dictation.mjs'
 import { withGit } from './git.mjs'
 import { inbox } from './inbox.mjs'
 import { screenTargets } from './screen.mjs'
+import { attachable } from './attach.mjs'
 
 const run = promisify(execFile)
 const host = '127.0.0.1'
@@ -80,21 +81,24 @@ async function claude(lookup = false) {
       active.set(id, claudeActivity(root, id, item.cwd))
     }
 
-    const version = await claudeVersion(root, id, item.cwd)
+    const background = attachable(item, agents)
+    const version = await claudeVersion(root, id, item.cwd, background)
     const target = targets.get(item.pid)
-    const screen = target ? { pid: item.pid, ...target } : null
+    const screen = target && item.kind === 'interactive' ? { pid: item.pid, ...target } : null
     const canSend = version !== null && item.kind === 'interactive' && status === 'idle'
-    const processInfo = { kind: item.kind, pid: item.pid, job: item.id }
+    const attach = background && version !== null
+    const ready = attach && item.status === 'idle' && !item.waitingFor
+    const processInfo = { kind: item.kind, pid: item.pid, job: item.id, attach }
 
     return {
       ...session(id, item.cwd, label, pose, item.startedAt, item.name, [item.startedAt, version], screen, processInfo),
       context: lookup ? null : await claudeContext(root, id, item.cwd),
       // The input route is independent of whether Claude is ready for a new turn
-      inputMode: screen ? 'direct' : item.kind === 'interactive' ? 'relay' : 'readOnly',
+      inputMode: screen || attach ? 'direct' : item.kind === 'interactive' ? 'relay' : 'readOnly',
       canSend,
-      canSlash: canSend && Boolean(screen),
-      canDirect: canSend && Boolean(screen) && !item.waitingFor,
-      canClose: status === 'idle' && !item.waitingFor && version !== null &&
+      canSlash: ready || (canSend && Boolean(screen)),
+      canDirect: ready || (canSend && Boolean(screen) && !item.waitingFor),
+      canClose: status === 'idle' && !item.waitingFor && Boolean(version) &&
         (item.kind === 'interactive' || (item.kind === 'background' && item.state === 'done')),
       status,
       activity: pose === 0 ? await active.get(id) : null
