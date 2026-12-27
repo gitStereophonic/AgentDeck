@@ -9,7 +9,7 @@
 M5Canvas screen(&M5Cardputer.Display);
 WiFiUDP udp;
 mbedtls_gcm_context gcm;
-uint8_t request[32] = {'A','D','Q','5'};
+uint8_t request[32] = {'A','D','Q','6'};
 IPAddress macIP;
 uint8_t packet[1438], plain[1410];
 uint32_t offeredVersion;
@@ -23,15 +23,52 @@ const char* names[] = {"Claude", "Codex"};
 const char* poses[] = {"Working", "Thinking", "Needs input", "Done", "Idle", "Stopped", "Error", "Edited", "Search",
                        "Commit", "Push", "PR / MR", "Post", "Send", "Release", "Commit + Push"};
 
+struct ContextUsage {
+  uint8_t code, tokens[3];
+  uint16_t limitK;
+
+  int percent() const {
+    const int value = code & 127;
+
+    return value <= 100 && used() ? value : -1;
+  }
+
+  uint32_t used() const {
+    return tokens[0] | (tokens[1] << 8) | (tokens[2] << 16);
+  }
+
+  uint16_t color() const {
+    const int value = percent();
+
+    return value < 0 ? 0xb59c : value > 80 ? 0xfc30 : value >= 60 ? 0xfecf : 0x77d8;
+  }
+
+  String label() const {
+    if (percent() < 0) {
+      return used() ? shortTokens() : "--";
+    }
+
+    return String(code & 128 ? "~" : "") + String(percent()) + "%";
+  }
+
+  String shortTokens() const {
+    const uint32_t count = used();
+
+    return count < 1000 ? String(count) : String((count + 500) / 1000) + "k";
+  }
+} __attribute__((packed));
+
 struct Row {
   uint8_t key[8], state, pose;
   uint32_t seconds;
   uint8_t revision[8];
+  ContextUsage context;
   char project[18];
   char title[65];
 } __attribute__((packed));
 
-static_assert(offsetof(Row, project) == 22, "wire header size");
+constexpr int rowHeader = offsetof(Row, project);
+static_assert(rowHeader == 28, "ADQ6 wire header size");
 
 struct Agent {
   Row rows[20];
@@ -50,13 +87,13 @@ struct Agent {
     }
 
     index = 0;
-    const int titleSize = stride - 22 - projectSize;
+    const int titleSize = stride - rowHeader - projectSize;
 
     for (int i = 0; i < count; i++) {
       Row& row = rows[i];
-      memcpy(&row, next, 22 + projectSize);
+      memcpy(&row, next, rowHeader + projectSize);
       row.project[projectSize] = 0;
-      memcpy(row.title, next + 22 + projectSize, titleSize);
+      memcpy(row.title, next + rowHeader + projectSize, titleSize);
       row.title[titleSize] = 0;
       next += stride;
 
@@ -80,14 +117,14 @@ void caption(const char* value, int x, int y, int limit, int age, uint16_t color
 #include "alerts.h"
 
 bool loadSessions(const uint8_t* data, int length) {
-  if (length < 10 || data[0] != 'A' || data[1] != 'N') {
+  if (length < 10 || data[0] != 'A' || data[1] != 'C') {
     return false;
   }
 
   const int a = data[2] == 255 ? 0 : data[2];
   const int b = data[3] == 255 ? 0 : data[3];
   const int stride = data[4], projectSize = data[5];
-  const int titleSize = stride - 22 - projectSize;
+  const int titleSize = stride - rowHeader - projectSize;
 
   if (a > 20 || b > 20 || projectSize > 17 || titleSize <= 0 || titleSize > 64 ||
       length != 10 + (a + b) * stride) {
@@ -472,6 +509,58 @@ void character(int i, int x, int pose) {
 }
 
 
+// Track the selected chat by key so a change of selection never looks like compaction
+struct ContextBar {
+  uint8_t key[8] = {};
+  int previous = -1, from = -1;
+  uint32_t start = 0;
+
+  void draw(const Row& row, bool valid, int x) {
+    const ContextUsage usage = valid ? row.context : ContextUsage{};
+    const int percent = usage.percent();
+    const uint32_t now = millis();
+
+    if (!valid || memcmp(key, row.key, sizeof(key))) {
+      memcpy(key, row.key, sizeof(key));
+      previous = from = -1;
+    }
+
+    if (percent >= 0) {
+      if (previous >= percent + 10) {
+        from = previous;
+        start = now;
+      }
+
+      previous = percent;
+    }
+
+    const uint32_t elapsed = now - start;
+    int fill = max(0, percent);
+
+    if (from > percent && percent >= 0 && elapsed < 900) {
+      fill += (from - percent) * int(900 - elapsed) / 900;
+    } else {
+      from = -1;
+    }
+
+    const auto ink = usage.color();
+    box(x - 51, 28, 102, 11, 0x10c7);
+
+    for (int i = 0; i < 10; i++) {
+      const int left = x - 46 + i * 6;
+      const int width = constrain((fill - 10 * i + 1) / 2, 0, 5);
+      box(left, 31, 5, 5, 0x424d);
+
+      if (width) {
+        box(left, 31, width, 5, ink);
+      }
+    }
+
+    const String label = usage.label();
+    text(label, x + 46 - int(label.length()) * 3, 30, ink);
+  }
+} contextBars[2];
+
 void draw() {
   screen.fillScreen(0x1085);
   const auto muted = 0xb59c;
@@ -530,7 +619,12 @@ void draw() {
       int x = detail ? 36 : (i == leftAgent ? 60 : 180);
       bool valid = linked && a.count && row.pose < sizeof(poses) / sizeof(poses[0]);
       int pose = valid ? row.pose : 4;
-      text(names[i],x,23,colors[i]);
+      text(names[i], x, detail ? 23 : 18, colors[i]);
+
+      if (!detail) {
+        contextBars[i].draw(row, valid, x);
+      }
+
       character(i,x,pose);
       const char* label = !linked ? "Offline" : a.unavailable ? "Unavailable" : valid ? poses[pose] : "No session";
       text(label,detail ? 120 : x,valid && !detail ? 102 : 93,
@@ -547,6 +641,20 @@ void draw() {
           caption(row.project,152,40,26,0,muted);
           text(line,152,54);
           text(row.state <= 8 ? poses[row.state] : "-",152,68,muted);
+          const auto& usage = row.context;
+          String info = "CTX ";
+
+          if (usage.percent() >= 0) {
+            info += usage.label() + "   ";
+          }
+
+          info += usage.used() ? String(usage.used()) + " tokens" : String("--");
+
+          if (usage.limitK) {
+            info += String(" / ") + String(usage.limitK) + "k";
+          }
+
+          text(info, 120, 103, usage.color());
         }
       } else {
         if (valid) {
@@ -555,7 +663,7 @@ void draw() {
 
         if (i == selected) {
           box(x-45,111,90,2,colors[i]);
-          screen.fillTriangle(x-30,23,x-30,30,x-26,26,colors[i]);
+          screen.fillTriangle(x-30,18,x-30,25,x-26,21,colors[i]);
         }
       }
     }

@@ -225,7 +225,7 @@ export function controlServer(key, allowed, handle = command, snapshot = null) {
           return
         }
 
-        const poll = snapshot && !audio.length && data.length === 1 && (data[0] === 6 || data[0] === 7)
+        const poll = snapshot && !audio.length && data.length === 1 && [6, 7, 11].includes(data[0])
 
         if (poll && (buffer.length || performance.now() - lastPoll < 500)) {
           socket.destroy()
@@ -234,7 +234,7 @@ export function controlServer(key, allowed, handle = command, snapshot = null) {
         }
 
         lastPoll = performance.now()
-        const version = data[0] === 7 ? 'ADQ5' : 'ADQ4'
+        const version = data[0] === 11 ? 'ADQ6' : data[0] === 7 ? 'ADQ5' : 'ADQ4'
         const reply = await (poll ? snapshot(version) : handle(data, audio, post)).catch(() => null)
 
         if (socket.destroyed || (poll && !reply)) {
