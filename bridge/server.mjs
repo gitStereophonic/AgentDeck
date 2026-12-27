@@ -21,6 +21,7 @@ const pages = new Map([
   ['/style.css', ['style.css', 'text/css']],
   ['/voice.js', ['voice.js', 'text/javascript']],
   ['/pcm.js', ['pcm.js', 'text/javascript']],
+  ['/shortcuts.js', ['shortcuts.js', 'text/javascript']],
   ['/app.js', ['app.js', 'text/javascript']]
 ])
 

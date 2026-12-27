@@ -2,6 +2,7 @@ import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto'
 import { createSocket } from 'node:dgram'
 import { readFile } from 'node:fs/promises'
 import { networkInterfaces } from 'node:os'
+import { controlServer } from './device-control.mjs'
 
 const key = await readFile(new URL('../firmware/.agentdeck/key', import.meta.url))
 const address = process.argv[2]
@@ -38,8 +39,9 @@ function putLabel(packet, offset, length, value) {
 
 function pack(lists, version) {
   const count = lists.reduce((sum, list) => sum + Math.min(20, list?.length || 0), 0)
-  const stride = Math.min(95, Math.floor(1400 / Math.max(1, count)))
-  const projectSize = Math.min(17, Math.floor((stride - 14) / 3))
+  const header = version === 'ADQ4' ? 22 : 14
+  const stride = Math.min(header + 81, Math.floor(1400 / Math.max(1, count)))
+  const projectSize = Math.min(17, Math.floor((stride - header) / 3))
   const packet = Buffer.alloc(6 + count * stride)
   let offset = 6
   packet.write('AN')
@@ -53,12 +55,17 @@ function pack(lists, version) {
     for (const row of rows) {
       packet.write(row.key, offset, 8, 'hex')
       packet[offset + 8] = row.pose
-      const operation = version === 'ADQ3' ? operationPoses[row.activity] : undefined
+      const operation = version === 'ADQ2' ? undefined : operationPoses[row.activity]
       packet[offset + 9] = operation ?? poses[row.activity] ?? row.pose
       const ms = row.durationMs ?? (row.time ? Date.now() - row.time : 0)
       packet.writeUInt32LE(Math.max(0, Math.min(0xffffffff, Math.floor(ms / 1000))), offset + 10)
-      putLabel(packet, offset + 14, projectSize, row.project)
-      putLabel(packet, offset + 14 + projectSize, stride - 14 - projectSize, row.sessionName || row.project)
+
+      if (header === 22) {
+        packet.write(row.revision, offset + 14, 8, 'hex')
+      }
+
+      putLabel(packet, offset + header, projectSize, row.project)
+      putLabel(packet, offset + header + projectSize, stride - header - projectSize, row.sessionName || row.project)
       offset += stride
     }
   }
@@ -66,12 +73,16 @@ function pack(lists, version) {
   return packet.subarray(0, offset)
 }
 
+function localPeer(ip) {
+  return lan.netmask.split('.').every((mask, i) =>
+    (ip.split('.')[i] & mask) === (address.split('.')[i] & mask))
+}
+
 socket.on('message', async (request, peer) => {
   const version = request.toString('latin1', 0, 4)
 
-  if (request.length !== 32 || !['ADQ2', 'ADQ3'].includes(version) ||
-      performance.now() - last < 500 || !lan.netmask.split('.').every((mask, i) =>
-        (peer.address.split('.')[i] & mask) === (address.split('.')[i] & mask))) {
+  if (request.length !== 32 || !['ADQ2', 'ADQ3', 'ADQ4'].includes(version) ||
+      performance.now() - last < 500 || !localPeer(peer.address)) {
     return
   }
 
@@ -119,3 +130,4 @@ socket.on('message', async (request, peer) => {
 })
 
 socket.bind(8765, '0.0.0.0', () => console.log('AgentDeck · listening for paired device on UDP 8765'))
+controlServer(key, localPeer).listen(8765, address)

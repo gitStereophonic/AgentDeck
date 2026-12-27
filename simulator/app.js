@@ -168,18 +168,6 @@ const buttons = new Map()
 let selected, detail, audio
 const letterKeys = 'ygdcpbtmansx'
 const numberKeys = '34567890'
-const profiles = {
-  Claude: {
-    y: 'yes', g: 'go', d: 'done', c: 'commit', p: 'push', b: 'commit n push',
-    t: 'post', m: 'merge', a: 'go ahead', n: 'continue', s: '/context', x: '/compact',
-    3: '/exit', 4: '/effort', 5: '/model', 6: '/remote-control',
-    7: '/restart', 8: '/mcp', 9: '/clear', 0: '/resume'
-  },
-  Codex: {
-    y: 'Да', g: 'Го', d: 'Готово', c: 'Чек', p: 'Проверь', b: 'Готово, проверь коммит и го дальше',
-    t: 'Post', m: 'Отправляй Клоду', a: 'Согласен', n: 'Го дальше', s: 'Отправил', x: 'Давай'
-  }
-}
 const guarded = new Set(['commit', 'push', 'commit n push', 'post', 'merge', 'отправляй клоду',
   '/exit', '/remote-control', '/restart', '/clear'])
 

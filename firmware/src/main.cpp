@@ -4,11 +4,13 @@
 #include <WiFiUdp.h>
 #include <mbedtls/gcm.h>
 #include <pair.h>
+#include <shortcuts.h>
 
 M5Canvas screen(&M5Cardputer.Display);
 WiFiUDP udp;
 mbedtls_gcm_context gcm;
-uint8_t request[32] = {'A','D','Q','3'};
+uint8_t request[32] = {'A','D','Q','4'};
+IPAddress macIP;
 uint8_t packet[1434], plain[1406];
 uint32_t sent, received, lastDraw;
 bool listening, pending, linked, detail;
@@ -23,11 +25,12 @@ const char* poses[] = {"Working", "Thinking", "Needs input", "Done", "Idle", "St
 struct Row {
   uint8_t key[8], state, pose;
   uint32_t seconds;
+  uint8_t revision[8];
   char project[18];
   char title[65];
 } __attribute__((packed));
 
-static_assert(offsetof(Row, project) == 14, "wire header size");
+static_assert(offsetof(Row, project) == 22, "wire header size");
 
 struct Agent {
   Row rows[20];
@@ -41,13 +44,13 @@ struct Agent {
     unavailable = n == 255;
     count = unavailable ? 0 : n;
     index = 0;
-    const int titleSize = stride - 14 - projectSize;
+    const int titleSize = stride - 22 - projectSize;
 
     for (int i = 0; i < count; i++) {
       Row& row = rows[i];
-      memcpy(&row, next, 14 + projectSize);
+      memcpy(&row, next, 22 + projectSize);
       row.project[projectSize] = 0;
-      memcpy(row.title, next + 14 + projectSize, titleSize);
+      memcpy(row.title, next + 22 + projectSize, titleSize);
       row.title[titleSize] = 0;
       next += stride;
 
@@ -92,6 +95,7 @@ void pollMac() {
   int size = udp.parsePacket();
 
   if (size) {
+    IPAddress source = udp.remoteIP();
     int n = udp.read(packet, sizeof(packet));
     udp.flush();
 
@@ -102,7 +106,7 @@ void pollMac() {
       int b = plain[3] == 255 ? 0 : plain[3];
 
       int stride = plain[4], projectSize = plain[5];
-      int titleSize = stride - 14 - projectSize;
+      int titleSize = stride - 22 - projectSize;
 
       if (a <= 20 && b <= 20 && projectSize <= 17 && titleSize > 0 && titleSize <= 64 &&
           n == 34 + (a + b) * stride) {
@@ -110,6 +114,7 @@ void pollMac() {
         agents[0].load(next, plain[2], stride, projectSize);
         agents[1].load(next, plain[3], stride, projectSize);
         pending = false;
+        macIP = source;
         received = now;
 
         if (!linked) {
@@ -134,10 +139,17 @@ void pollMac() {
   }
 }
 
+#include "control.h"
+
 void keyboard() {
   auto& keys = M5Cardputer.Keyboard;
 
-  if (!keys.isChange() || !keys.isPressed()) {
+  static int previous;
+  int count = keys.isPressed();
+  bool pressed = count > previous;
+  previous = count;
+
+  if (!pressed) {
     return;
   }
 
@@ -151,6 +163,10 @@ void keyboard() {
   }
 
   Agent& agent = agents[selected];
+
+  if (Control::key(keys, state)) {
+    return;
+  }
 
   if (state.tab && keys.isPressed() == 1) {
     leftAgent = 1 - leftAgent;
@@ -236,6 +252,12 @@ void caption(const char* value, int x, int y, int limit, int age, uint16_t color
 
   for (int i = 0; i < width; i++, x += 6) {
     uint8_t code = value[start + i];
+
+    if (code == 192 || code == 193) {
+      code = 133;
+      screen.drawPixel(x+1, y-1, color);
+      screen.drawPixel(x+3, y-1, color);
+    }
 
     if (code >= 128 && code <= 191) {
       for (int line = 0; line < 7; line++) {
@@ -351,6 +373,7 @@ void character(int i, int x, int pose) {
   text(">_",x,71);
 }
 
+
 void draw() {
   screen.fillScreen(0x1085);
   const auto muted = 0xb59c;
@@ -360,6 +383,8 @@ void draw() {
 
   if (WifiMenu::page != WifiMenu::Closed) {
     WifiMenu::draw();
+  } else if (Control::page != Control::Closed && Control::page != Control::Probe) {
+    Control::draw();
   } else {
     for (int y = 16; y < 85; y++) {
       int t = y-16;
@@ -423,7 +448,7 @@ void draw() {
 
     box(0,113,240,22,0x2148);
     text(!WiFi.isConnected() ? "W: Wi-Fi setup   2.4 GHz" : !linked ? "Start Mac bridge   W: Wi-Fi" :
-         detail ? "ESC: back   SPACE: session" : "1/2: pick  TAB: swap  SPACE: next",120,120,muted);
+         detail ? "ESC: back   SPACE: session" : "1/2 pick  K keys  E text  V voice",120,120,muted);
   }
 
   screen.pushSprite(0,0);
@@ -451,6 +476,7 @@ void loop() {
   keyboard();
   WifiMenu::update();
   pollMac();
+  Control::update();
 
   if (millis() - lastDraw >= 160) {
     lastDraw = millis();
@@ -461,7 +487,8 @@ void loop() {
 
   if (millis() - reported > 4000) {
     reported = millis();
-    Serial.printf("DECK wifi=%d live=%d rows=%d,%d named=%d,%d heap=%u\n",WiFi.isConnected(),linked,
+    Serial.printf("DECK wifi=%d live=%d control=%d mic=%d rows=%d,%d named=%d,%d heap=%u\n",
+                  WiFi.isConnected(), linked, Control::verified, M5Cardputer.Mic.isEnabled(),
                   agents[0].count,agents[1].count,!!agents[0].rows[agents[0].index].title[0],
                   !!agents[1].rows[agents[1].index].title[0],ESP.getFreeHeap());
   }
