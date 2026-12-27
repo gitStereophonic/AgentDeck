@@ -1,26 +1,9 @@
 import { execFile } from 'node:child_process'
-import { createHmac, timingSafeEqual } from 'node:crypto'
-import { readFile } from 'node:fs/promises'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { promisify } from 'node:util'
 import { foregroundClaude } from './screen.mjs'
 
 const run = promisify(execFile)
-
-// Only the paired device service may request a close, even on loopback
-export function closeProof(pairKey, body) {
-  return createHmac('sha256', pairKey).update('AgentDeck/close/v1\n').update(body).digest('hex')
-}
-
-export async function verifyClose(body, proof) {
-  if (typeof proof !== 'string' || !/^[a-f0-9]{64}$/.test(proof)) {
-    return false
-  }
-
-  const key = await readFile(new URL('../firmware/.agentdeck/key', import.meta.url)).catch(() => null)
-
-  return key?.length === 32 && timingSafeEqual(Buffer.from(closeProof(key, body)), Buffer.from(proof))
-}
 
 export async function stopClaude({ kind, pid, job }, recheck) {
   if (!Number.isSafeInteger(pid) || pid <= 1 || pid === process.pid) {

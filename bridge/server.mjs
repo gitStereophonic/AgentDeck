@@ -8,7 +8,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { promisify } from 'node:util'
 import { activity, claudeActivity, claudeVersion, retainActive } from './activity.mjs'
 import { claudeContext, codexContext } from './context.mjs'
-import { verifyClose } from './close.mjs'
+import { verifyDevice } from './paired.mjs'
 import { address, closeClaude, deliver } from './delivery.mjs'
 import { startWhisper, transcribe } from './dictation.mjs'
 import { withGit } from './git.mjs'
@@ -91,6 +91,7 @@ async function claude(lookup = false) {
       context: lookup ? null : await claudeContext(root, id, item.cwd),
       canSend,
       canSlash: canSend && Boolean(screen),
+      canDirect: canSend && Boolean(screen) && !item.waitingFor,
       canClose: status === 'idle' && !item.waitingFor && version !== null &&
         (item.kind === 'interactive' || (item.kind === 'background' && item.state === 'done')),
       status,
@@ -236,7 +237,7 @@ createServer(async (req, res) => {
   }
 
   try {
-    if (req.method === 'POST' && ['/send', '/dictate', '/close'].includes(req.url)) {
+    if (req.method === 'POST' && ['/send', '/dictate', '/close', '/direct'].includes(req.url)) {
       if (req.headers.origin !== origin || req.headers['sec-fetch-site'] !== 'same-origin' ||
           req.headers['x-agentdeck'] !== '1') {
         return res.writeHead(403).end()
@@ -269,13 +270,19 @@ createServer(async (req, res) => {
         return res.writeHead(400).end()
       }
 
-      if (req.url === '/close' && !await verifyClose(raw, req.headers['x-agentdeck-close'])) {
-        return res.writeHead(403).end()
+      const direct = req.url === '/direct'
+
+      if (direct || req.url === '/close') {
+        const header = direct ? 'x-agentdeck-direct' : 'x-agentdeck-close'
+
+        if (!await verifyDevice(req.url, raw, req.headers[header])) {
+          return res.writeHead(403).end()
+        }
       }
 
       const state = req.url === '/close'
         ? await closeClaude(body, () => claude(true))
-        : await deliver(body, agent => agent === 'Claude' ? claude(true) : codex(true))
+        : await deliver(body, agent => agent === 'Claude' ? claude(true) : codex(true), direct)
       res.setHeader('Content-Type', 'application/json')
 
       return res.end(JSON.stringify({ state }))

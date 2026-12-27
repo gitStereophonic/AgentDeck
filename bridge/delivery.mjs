@@ -8,7 +8,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { promisify } from 'node:util'
 import { claudeFile, fileVersion } from './activity.mjs'
 import { stopClaude } from './close.mjs'
-import { supportedSlash, typeSlash } from './screen.mjs'
+import { supportedInput, supportedSlash, typeInput } from './screen.mjs'
 
 const run = promisify(execFile)
 const relay = join(homedir(), '.codex/skills/claude-relay/scripts/relay.mjs')
@@ -31,7 +31,7 @@ async function sendClaude({ id, cwd }, text) {
   return last?.state === 'not_sent' || !rows.length && !child.child.pid ? 'rejected' : 'uncertain'
 }
 
-async function slashReceipt(file, path, initial, id, text) {
+async function inputReceipt(file, path, initial, id, text, direct) {
   const deadline = Date.now() + 16000
   const buffer = Buffer.alloc(2 * 1024 * 1024)
   let offset = 0
@@ -60,7 +60,19 @@ async function slashReceipt(file, path, initial, id, text) {
       const row = JSON.parse(bytes.toString('utf8', start, end))
       start = end + 1
 
-      if (row.sessionId !== id || row.isSidechain || row.type !== 'system') {
+      if (row.sessionId !== id || row.isSidechain) {
+        continue
+      }
+
+      if (direct) {
+        if (row.type === 'user' && !row.isMeta && row.message?.role === 'user') {
+          return row.message.content === text ? 'delivered' : 'uncertain'
+        }
+
+        continue
+      }
+
+      if (row.type !== 'system') {
         continue
       }
 
@@ -81,7 +93,7 @@ async function slashReceipt(file, path, initial, id, text) {
   return 'uncertain'
 }
 
-async function sendSlash({ id, cwd, version, screen }, text, recheck) {
+async function sendInput({ id, cwd, version, screen }, text, recheck, direct) {
   const root = process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude')
   const path = await claudeFile(root, id, cwd)
   const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW)
@@ -93,13 +105,13 @@ async function sendSlash({ id, cwd, version, screen }, text, recheck) {
       return 'stale'
     }
 
-    const result = await typeSlash(screen, text, recheck)
+    const result = await typeInput(screen, text, recheck, direct)
 
     if (result !== 'submitted') {
       return result
     }
 
-    return await slashReceipt(file, path, initial, id, text)
+    return await inputReceipt(file, path, initial, id, text, direct)
   } finally {
     await file.close()
   }
@@ -197,7 +209,7 @@ function pruneRecent(now) {
   }
 }
 
-export async function deliver(body, resolve) {
+export async function deliver(body, resolve, direct = false) {
   const { key, agent, text, revision, requestId } = body || {}
 
   if (!['Claude', 'Codex'].includes(agent) || typeof key !== 'string' || !/^[a-f0-9]{16}$/.test(key) ||
@@ -207,6 +219,11 @@ export async function deliver(body, resolve) {
   }
 
   const slash = agent === 'Claude' && text.trimStart().startsWith('/')
+
+  if (direct && (agent !== 'Claude' || !supportedInput(text) || !/^[a-f0-9]{64}$/.test(revision) ||
+      !Number.isSafeInteger(body.at) || Math.abs(Date.now() - body.at) > 15000)) {
+    return 'invalid'
+  }
 
   if (slash && !supportedSlash(text)) {
     return 'unsupported'
@@ -226,7 +243,7 @@ export async function deliver(body, resolve) {
   try {
     const lookup = async () => {
       const rows = await resolve(agent)
-      const matches = rows.filter(row => row.key === key && (slash || row.revision === revision))
+      const matches = rows.filter(row => row.key === key && (direct || slash || row.revision === revision))
 
       return matches.length === 1 && matches[0].revision === revision ? matches[0] : null
     }
@@ -236,18 +253,20 @@ export async function deliver(body, resolve) {
       return 'stale'
     }
 
-    if (slash && !target[address]?.screen) {
+    if ((direct || slash) && !target[address]?.screen) {
       return 'unsupported'
     }
 
-    if (!target.canSend || (slash && !target.canSlash)) {
+    if (!target.canSend || (slash && !target.canSlash) || (direct && !target.canDirect)) {
       return 'unavailable'
     }
 
     recent.set(hash, Date.now() + 30000)
 
-    if (slash) {
-      const result = await sendSlash(target[address], text, async () => (await lookup())?.canSlash === true)
+    if (direct || slash) {
+      const capability = direct ? 'canDirect' : 'canSlash'
+      const recheck = async () => (await lookup())?.[capability] === true
+      const result = await sendInput(target[address], text, recheck, direct)
 
       if (result === 'unavailable' || result === 'stale') {
         recent.delete(hash)

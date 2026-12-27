@@ -115,6 +115,11 @@ export function supportedSlash(text) {
   return text === '/compact' || text === '/context'
 }
 
+export function supportedInput(text) {
+  return typeof text === 'string' && /^[ -~А-Яа-яЁё]{1,768}$/u.test(text) &&
+    text === text.trim() && !/^[!/]/.test(text)
+}
+
 // Older macOS Screen writes the low byte of each Unicode cell in a hardcopy
 function matchesPrompt(bytes, expected) {
   const utf8 = bytes.includes('❯')
@@ -123,16 +128,43 @@ function matchesPrompt(bytes, expected) {
   const last = lines.findLastIndex(line => border.test(line))
 
   // A named Claude session puts its title into the top divider
-  const top = lines[last - 2]
   const bottom = lines[last]
+  const prompt = utf8 ? /^❯[ \xa0]/ : /^o[ \xa0]/
+  let first = last - 1
+
+  while (first > 0 && lines[first].startsWith('  ')) {
+    first--
+  }
+
+  const top = lines[first - 1]
 
   if (!top || top.length !== bottom.length || !top.startsWith(bottom.slice(0, 3)) || !top.endsWith(bottom[0])) {
     return false
   }
 
-  const prompt = utf8 ? /^❯[ \xa0]/ : /^o[ \xa0]/
+  if (!prompt.test(lines[first])) {
+    return false
+  }
 
-  return prompt.test(lines[last - 1]) && lines[last - 1].slice(2) === expected
+  const wanted = utf8 ? expected : Buffer.from(expected, 'latin1').toString('latin1')
+  let pos = 0
+
+  for (let i = first; i < last; i++) {
+    const part = lines[i].slice(2)
+
+    // A soft wrap can consume the space between two words
+    if (i !== first && wanted[pos] === ' ' && !wanted.startsWith(part, pos)) {
+      pos++
+    }
+
+    if ((!part && last - first > 1) || !wanted.startsWith(part, pos)) {
+      return false
+    }
+
+    pos += part.length
+  }
+
+  return pos === wanted.length
 }
 
 async function checkPrompt(send, expected) {
@@ -176,8 +208,8 @@ async function checkPrompt(send, expected) {
   }
 }
 
-export async function typeSlash({ slot }, text, recheck) {
-  if (!supportedSlash(text) || !/^\d+\.deck-[a-f0-9]{20}$/.test(slot)) {
+export async function typeInput({ slot }, text, recheck, direct = false) {
+  if (!(direct ? supportedInput(text) : supportedSlash(text)) || !/^\d+\.deck-[a-f0-9]{20}$/.test(slot)) {
     return 'unsupported'
   }
 
@@ -189,7 +221,17 @@ export async function typeSlash({ slot }, text, recheck) {
     return 'unavailable'
   }
 
-  await send('stuff', text)
+  if (direct) {
+    // Keep every Screen command small, with one bracketed paste around the entire draft
+    for (let i = 0; i < text.length; i += 120) {
+      const start = i === 0 ? '\x1b[200~' : ''
+      const end = i + 120 >= text.length ? '\x1b[201~' : ''
+      await send('stuff', start + text.slice(i, i + 120) + end)
+    }
+  } else {
+    await send('stuff', text)
+  }
+
   await sleep(400)
 
   if (!await recheck() || !await checkPrompt(send, text)) {
