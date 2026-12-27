@@ -13,11 +13,16 @@ uint32_t deadline;
 uint8_t aad[32], frame[1055], clear[1025];
 int16_t samples[2][512];
 
+bool sameSession() {
+  const Agent& a = agents[selected];
+
+  return linked && a.count && !memcmp(target.key, a.rows[a.index].key, 8);
+}
+
 bool sameTarget() {
   const Agent& a = agents[selected];
 
-  return linked && a.count && !memcmp(target.key, a.rows[a.index].key, 8) &&
-    !memcmp(target.revision, a.rows[a.index].revision, 8);
+  return sameSession() && !memcmp(target.revision, a.rows[a.index].revision, 8);
 }
 
 void closeLink() {
@@ -39,6 +44,11 @@ void result(const String& value) {
   }
 
   notice = value;
+
+  if (notice == "delivered" || notice == "queued") {
+    body = "";
+  }
+
   page = Result;
 }
 
@@ -289,6 +299,15 @@ bool key(Keyboard_Class& keys, const Keyboard_Class::KeysState& state) {
     return true;
   }
 
+  if (page == Result && body.length() && !back) {
+    if (single && state.del) {
+      page = Edit;
+      offset = max(0, int(body.length()) - 144);
+    }
+
+    return true;
+  }
+
   if (page != Closed && (back || page == Result)) {
     closeLink();
     page = Closed;
@@ -315,6 +334,10 @@ bool key(Keyboard_Class& keys, const Keyboard_Class::KeysState& state) {
     if (state.del) {
       page = Edit;
       offset = max(0, int(body.length()) - 144);
+    } else if (single && c == 'r' && sameSession() && !sameTarget()) {
+      target = agents[selected].rows[agents[selected].index];
+      offset = 0;
+      page = Review;
     } else if (page == Review && (c == ';' || c == '.' || state.space)) {
       offset = constrain(offset + (c == ';' ? -144 : 144), 0, max(0, int(body.length()) - 144));
     } else if (single && state.enter && page == Review && sameTarget()) {
@@ -392,8 +415,8 @@ void draw() {
       caption(line.c_str(), 120, 60 + i * 12, 36, 0, TFT_WHITE);
     }
 
-    if (!valid) {
-      hint = "Session changed - Esc";
+    if (!valid && page != Edit) {
+      hint = sameSession() ? "Changed: R review again  Esc discard" : "Wait for session  Del edit  Esc discard";
     } else if (page == Edit) {
       hint = "TAB EN/RU  Enter next  Fn+Esc cancel";
     } else if (confirm) {
@@ -407,7 +430,13 @@ void draw() {
     hint = "V / Enter stop   Esc discard";
   } else if (page == Result) {
     text(notice, 120, 72, notice == "delivered" ? color : TFT_YELLOW);
-    hint = "Any key closes - check chat";
+
+    if (body.length() && (notice == "uncertain" || notice == "duplicate" || notice.startsWith("Unknown") ||
+                          notice.startsWith("Bad reply"))) {
+      text("Check chat before retrying", 120, 90, TFT_YELLOW);
+    }
+
+    hint = body.length() ? "Del edit  Esc discard" : "Any key closes - check chat";
   } else {
     text(page == Recognizing ? "Transcribing on Mac..." : "Sending once...", 120, 70, color);
   }
