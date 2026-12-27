@@ -250,11 +250,12 @@ function renderComposer() {
     problem = results.unsupported
   }
 
-  message.readOnly = !editing
+  $('#voice').hidden = !editing
+  message.readOnly = !editing || !!recording
   cancel.textContent = done ? 'Закрыть' : 'Отмена'
   cancel.disabled = sending
   submit.hidden = done
-  submit.disabled = sending || done || !!problem || !message.value.trim() || !!draft.arming
+  submit.disabled = sending || done || !!recording || !!problem || !message.value.trim() || !!draft.arming
   submit.textContent = sending ? 'Отправляю…' : editing ? 'Проверить' : draft.live ? 'Отправить' : 'Имитировать'
   composer.dataset.warning = String(done ? !['delivered', 'demo'].includes(draft.result) : !!problem || guardedText)
   const check = guardedText ? 'Проверь действие и адресата перед подтверждением' : 'Проверь текст и адресата'
@@ -275,6 +276,7 @@ composer.oncancel = event => {
 }
 composer.onclose = () => {
   draft = null
+  cancelVoice()
   preview = null
   message.value = ''
   report()
@@ -670,8 +672,12 @@ function press(key) {
   const command = profiles[agent.name][key]
   const testReply = !preview && !live && agent.state === 2 && ['y', 'n'].includes(key)
 
-  if (key === 'e') {
+  if (key === 'e' || key === 'v') {
     openComposer()
+
+    if (key === 'v') {
+      startVoice()
+    }
 
     return
   }

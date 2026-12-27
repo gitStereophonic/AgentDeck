@@ -6,6 +6,7 @@ import { homedir } from 'node:os'
 import { basename, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { promisify } from 'node:util'
+import { fileURLToPath } from 'node:url'
 import { activity, claudeActivity, retainActive } from './activity.mjs'
 import { address, deliver } from './delivery.mjs'
 
@@ -18,6 +19,8 @@ const pages = new Map([
   ['/', ['index.html', 'text/html']],
   ['/index.html', ['index.html', 'text/html']],
   ['/style.css', ['style.css', 'text/css']],
+  ['/voice.js', ['voice.js', 'text/javascript']],
+  ['/pcm.js', ['pcm.js', 'text/javascript']],
   ['/app.js', ['app.js', 'text/javascript']]
 ])
 
@@ -150,6 +153,48 @@ function sessions() {
   return snapshot
 }
 
+let dictating = false
+
+async function dictate(req, res) {
+  const bytes = Number(req.headers['content-length'])
+
+  if (req.headers['content-type'] !== 'application/octet-stream' ||
+      !Number.isInteger(bytes) || bytes < 3200 || bytes > 960000 || bytes % 2) {
+    return res.writeHead(400).end()
+  }
+
+  if (dictating) {
+    return res.writeHead(429).end()
+  }
+
+  const chunks = []
+
+  for await (const chunk of req) {
+    chunks.push(chunk)
+  }
+
+  if (dictating) {
+    return res.writeHead(429).end()
+  }
+
+  dictating = true
+
+  try {
+    const script = fileURLToPath(new URL('./dictate.swift', import.meta.url))
+    const task = run('/usr/bin/swift', [script], { timeout: 30000 })
+    task.child.stdin.on('error', () => {})
+    task.child.stdin.end(Buffer.concat(chunks))
+    const { stdout } = await task
+    res.setHeader('Content-Type', 'application/json')
+
+    return res.end(JSON.stringify({ text: stdout.trim() }))
+  } catch {
+    return res.writeHead(503).end()
+  } finally {
+    dictating = false
+  }
+}
+
 createServer(async (req, res) => {
   res.setHeader('Cache-Control', 'no-store')
   res.setHeader('Content-Security-Policy', "default-src 'self'; frame-ancestors 'none'; base-uri 'none'")
@@ -161,10 +206,18 @@ createServer(async (req, res) => {
   }
 
   try {
-    if (req.method === 'POST' && req.url === '/send') {
+    if (req.method === 'POST' && ['/send', '/dictate'].includes(req.url)) {
       if (req.headers.origin !== origin || req.headers['sec-fetch-site'] !== 'same-origin' ||
-          req.headers['x-agentdeck'] !== '1' || req.headers['content-type'] !== 'application/json') {
+          req.headers['x-agentdeck'] !== '1') {
         return res.writeHead(403).end()
+      }
+
+      if (req.url === '/dictate') {
+        return await dictate(req, res)
+      }
+
+      if (req.headers['content-type'] !== 'application/json') {
+        return res.writeHead(415).end()
       }
 
       if (!(Number(req.headers['content-length']) <= 26000)) {

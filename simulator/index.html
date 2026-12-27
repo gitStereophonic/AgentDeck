@@ -27,6 +27,7 @@
       <span><button data-key="Enter">Enter</button> <span id="enterHint">Детали</span></span>
       <span><button data-key="k">K</button> Команды</span>
       <span><button data-key="e">E</button> Текст</span>
+      <span><button data-key="v">V</button> Голос</span>
       <span><button data-key=" ">Space</button> <span id="step">Состояние</span></span>
       <span><button data-key="Escape">Esc</button> Назад</span>
     </nav>
@@ -43,6 +44,10 @@
   <h2 id="recipient"></h2>
   <label for="message">Сообщение</label>
   <textarea id="message" maxlength="4000" rows="5" placeholder="Напиши сообщение…" autofocus></textarea>
+  <div id="voice" hidden>
+    <button id="mic" aria-pressed="false">Диктовать</button>
+    <span id="voiceStatus" role="status"></span>
+  </div>
   <p id="channel"></p>
   <p id="delivery" role="status"></p>
   <footer>
@@ -50,5 +55,6 @@
     <button id="submit">Проверить</button>
   </footer>
 </dialog>
+<script defer src="voice.js"></script>
 <script src="app.js"></script>
 </html>

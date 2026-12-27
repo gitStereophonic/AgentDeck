@@ -84,6 +84,10 @@ nav span { display:flex;align-items:center;gap:6px;margin:0 6px }
 #delivery { color:var(--accent);font-size:14px;line-height:1.4 }
 #composer[data-warning=true] { border-color:#ff828a }
 #composer[data-warning=true] #delivery { color:#ffa7ae }
+#voice:not([hidden]) { display:flex;gap:12px;align-items:center;margin:10px 0 }
+#voiceStatus { font-size:13px;color:#bac5db }
+#composer #mic { color:var(--accent);font-size:14px;padding:8px 12px }
+#composer #mic[aria-pressed=true] { color:#ffb1b9;background:#622a39 }
 output { display:block;text-align:center;margin:16px 0 0;color:#85e7c9;min-height:20px;font-size:14px }
 @media(max-width:620px) {
   header span { display:none }
