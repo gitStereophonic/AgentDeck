@@ -114,7 +114,9 @@ void drawRow(const Row& row, int y, bool focus, bool current) {
   }
 
   const int age = focus ? tick - started : 0;
-  label(row.title, 18, y + 3, 36, age, TFT_WHITE);
+  const String usage = row.context.label();
+  label(row.title, 18, y + 3, 29, age, TFT_WHITE);
+  text(usage, 235 - int(usage.length()) * 3, y + 3, row.context.color());
   label(row.project, 18, y + 18, 14, age, 0xb59c);
   const bool unknown = agent == 1 && row.state == 4;
   const uint8_t state = row.state == 0 && row.pose == 1 ? 1 : row.state;

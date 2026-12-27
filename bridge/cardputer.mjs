@@ -28,7 +28,9 @@ let announced = false
 function putLabel(packet, offset, length, value) {
   const chars = Array.from(value.replace(/[–—]/g, '-').replace(/ё/g, 'е').replace(/Ё/g, 'Е'))
 
-  if (chars.length > length) {
+  if (chars.length > length && length <= 5) {
+    chars.length = length
+  } else if (chars.length > length) {
     chars.splice(length - 5, chars.length - length + 1, '~')
   }
 
@@ -39,14 +41,35 @@ function putLabel(packet, offset, length, value) {
   }
 }
 
+// ADQ6 adds a percentage, an exact 24-bit token count and the Codex limit in thousands
+function putContext(packet, offset, context) {
+  packet[offset] = 255
+
+  if (!Number.isSafeInteger(context?.used) || context.used <= 0 || context.used > 0xffffff) {
+    return
+  }
+
+  packet.writeUIntLE(context.used, offset + 1, 3)
+
+  if (Number.isFinite(context.percent) && context.percent >= 0 && context.percent <= 100) {
+    packet[offset] = Math.round(context.percent) | (context.source === 'estimate' ? 128 : 0)
+  }
+
+  if (context.source === 'codex' && Number.isSafeInteger(context.limit) &&
+      context.limit >= 1000 && context.limit <= 65535000) {
+    packet.writeUInt16LE(Math.round(context.limit / 1000), offset + 4)
+  }
+}
+
 function pack(lists, version) {
   const count = lists.reduce((sum, list) => sum + Math.min(20, list?.length || 0), 0)
-  const header = version === 'ADQ4' || version === 'ADQ5' ? 22 : 14
+  const context = version === 'ADQ6'
+  const header = context ? 28 : version === 'ADQ4' || version === 'ADQ5' ? 22 : 14
   const stride = Math.min(header + 81, Math.floor(1400 / Math.max(1, count)))
   const projectSize = Math.min(17, Math.floor((stride - header) / 3))
   const packet = Buffer.alloc(6 + count * stride)
   let offset = 6
-  packet.write('AN')
+  packet.write(context ? 'AC' : 'AN')
   packet[4] = stride
   packet[5] = projectSize
 
@@ -62,8 +85,12 @@ function pack(lists, version) {
       const ms = row.durationMs ?? (row.time ? Date.now() - row.time : 0)
       packet.writeUInt32LE(Math.max(0, Math.min(0xffffffff, Math.floor(ms / 1000))), offset + 10)
 
-      if (header === 22) {
+      if (header >= 22) {
         packet.write(row.revision, offset + 14, 8, 'hex')
+      }
+
+      if (context) {
+        putContext(packet, offset + 22, row.context)
       }
 
       putLabel(packet, offset + header, projectSize, row.project)
@@ -91,7 +118,7 @@ async function sessions(version = 'ADQ4') {
 
   const payload = pack(await response.json(), version)
 
-  if (version === 'ADQ5') {
+  if (version === 'ADQ5' || version === 'ADQ6') {
     const update = Buffer.alloc(4)
     update.writeUInt32LE(offeredVersion())
 
@@ -104,7 +131,7 @@ async function sessions(version = 'ADQ4') {
 socket.on('message', async (request, peer) => {
   const version = request.toString('latin1', 0, 4)
 
-  if (request.length !== 32 || !['ADQ2', 'ADQ3', 'ADQ4', 'ADQ5'].includes(version) ||
+  if (request.length !== 32 || !['ADQ2', 'ADQ3', 'ADQ4', 'ADQ5', 'ADQ6'].includes(version) ||
       performance.now() - last < 500 || !localPeer(peer.address)) {
     return
   }
