@@ -8,12 +8,21 @@ Row target;
 WiFiClient link;
 String body, notice;
 bool numeric, russian;
-bool drainingAudio;
-constexpr int maxAudioBlocks = 937;
+enum class Capture { Live, Tail, Draining };
+Capture capture;
+constexpr int tailMs = 300;
+constexpr int recordingMs = 30000;
+constexpr int sampleRate = 16000;
+constexpr int blockSamples = 512;
+constexpr int blockMs = blockSamples * 1000 / sampleRate;
+constexpr int maxAudioBlocks = recordingMs / blockMs;
+int sampleLimit;
+constexpr int meterFloor = -72;
+int levelDb, peakDb, peakHold;
 int started, offset, queued, sentBlocks;
 uint32_t deadline;
 uint8_t aad[32], frame[1055], clear[1025];
-int16_t samples[2][512];
+int16_t samples[2][blockSamples];
 
 bool sameSession() {
   const Agent& a = agents[selected];
@@ -109,6 +118,29 @@ void sendText() {
   deadline = millis() + 43000;
 }
 
+void measureMic(const int16_t* block) {
+  int peak = 0;
+
+  for (int i = 0; i < blockSamples; i++) {
+    peak = max(peak, abs(int(block[i])));
+  }
+
+  const int db = peak ? max(meterFloor, min(-1, int(lroundf(20 * log10f(peak / 32768.0f))))) : meterFloor;
+  levelDb = max(db, levelDb - 2);
+
+  // M5Unified clamps 16-bit samples 16 counts below full scale
+  const int mark = peak >= 32751 ? 0 : db;
+
+  if (mark >= peakDb) {
+    peakDb = mark;
+    peakHold = 16;
+  } else if (peakHold > 0) {
+    peakHold--;
+  } else {
+    peakDb = max(levelDb, peakDb - 2);
+  }
+}
+
 void record() {
   if (!connectMac()) {
     result("Mac unavailable");
@@ -118,7 +150,10 @@ void record() {
 
   M5Cardputer.Speaker.end();
   page = Recording;
-  drainingAudio = false;
+  capture = Capture::Live;
+  sampleLimit = maxAudioBlocks * blockSamples;
+  levelDb = peakDb = meterFloor;
+  peakHold = 0;
   queued = sentBlocks = 0;
 
   if (!M5Cardputer.Mic.begin() || !M5Cardputer.Mic.isEnabled()) {
@@ -127,13 +162,22 @@ void record() {
     return;
   }
 
-  deadline = millis() + 30000;
+  deadline = millis() + recordingMs;
 }
 
 void stopRecording() {
-  if (!drainingAudio) {
-    drainingAudio = true;
-    deadline = millis() + 1000;
+  if (capture != Capture::Live) {
+    return;
+  }
+
+  capture = Capture::Tail;
+  const uint32_t now = millis();
+  const int remaining = int32_t(deadline - now);
+
+  if (remaining > tailMs) {
+    const int endMs = recordingMs - remaining + tailMs;
+    sampleLimit = min(sampleLimit, endMs * (sampleRate / 1000));
+    deadline = now + tailMs;
   }
 }
 
@@ -154,10 +198,6 @@ void finishAudio() {
 void streamAudio() {
   auto& mic = M5Cardputer.Mic;
 
-  if (!drainingAudio && (queued >= maxAudioBlocks || int32_t(millis() - deadline) >= 0)) {
-    stopRecording();
-  }
-
   if (!link.connected() || !sameTarget()) {
     result("Recording cancelled");
 
@@ -165,8 +205,10 @@ void streamAudio() {
   }
 
   if (queued - sentBlocks > int(mic.isRecording())) {
+    const int16_t* block = samples[sentBlocks % 2];
+    measureMic(block);
     clear[0] = 2;
-    memcpy(clear + 1, samples[sentBlocks % 2], 1024);
+    memcpy(clear + 1, block, 1024);
 
     if (!transmit(1025, sentBlocks)) {
       result("Audio interrupted");
@@ -177,8 +219,16 @@ void streamAudio() {
     sentBlocks++;
   }
 
+  const uint32_t now = millis();
+  const int left = sampleLimit - queued * blockSamples;
+
+  if (capture != Capture::Draining && (left <= 0 || int32_t(now - deadline) >= 0)) {
+    capture = Capture::Draining;
+    deadline = now + 1000;
+  }
+
   // Mic.end() drops pending requests, so wait for both buffers before closing
-  if (drainingAudio) {
+  if (capture == Capture::Draining) {
     if (sentBlocks == queued) {
       finishAudio();
     } else if (int32_t(millis() - deadline) >= 0 && mic.isRecording()) {
@@ -189,7 +239,15 @@ void streamAudio() {
   }
 
   if (queued - sentBlocks < 2) {
-    if (!mic.record(samples[queued % 2], 512, 16000)) {
+    int16_t* block = samples[queued % 2];
+    const int count = min(left, blockSamples);
+
+    // The Bridge expects fixed-size packets even if Stop falls between block boundaries
+    if (count < blockSamples) {
+      memset(block + count, 0, (blockSamples - count) * sizeof(int16_t));
+    }
+
+    if (!mic.record(block, count, sampleRate)) {
       result("Mic error");
 
       return;
@@ -463,6 +521,31 @@ bool key(Keyboard_Class& keys, const Keyboard_Class::KeysState& state) {
   return page != Closed;
 }
 
+void drawRecording() {
+  const bool live = capture == Capture::Live;
+  const bool clipped = peakDb == 0;
+  const int tenths = sentBlocks * blockMs / 100;
+  const String time = String(tenths / 10) + "." + String(tenths % 10) + " / 30 s";
+  text(live ? "REC" : "FINISHING", 45, 48, live ? TFT_RED : TFT_YELLOW);
+  text(time, 179, 48, TFT_WHITE);
+
+  for (int i = 0; i < 24; i++) {
+    const int threshold = meterFloor + 3 * i;
+    const int x = 13 + i * 9;
+    const uint16_t color = threshold >= -6 ? TFT_RED : threshold >= -15 ? TFT_YELLOW : 0x47d0;
+    box(x, 68, 7, 13, levelDb > threshold ? color : 0x31cb);
+
+    if (peakDb > threshold && peakDb <= threshold + 3) {
+      box(x, 63, 7, 3, clipped ? TFT_RED : TFT_WHITE);
+    }
+  }
+
+  String label = levelDb == meterFloor ? "MIC  --" : "MIC  " + String(levelDb) + " dBFS";
+  text(clipped ? "MIC  CLIP" : label, 120, 87, clipped ? TFT_RED : TFT_WHITE);
+  box(13, 104, 214, 3, 0x31cb);
+  box(13, 104, sentBlocks * 214 / maxAudioBlocks, 3, TFT_RED);
+}
+
 void draw() {
   const uint16_t color = colors[selected];
   const bool valid = sameTarget();
@@ -501,9 +584,8 @@ void draw() {
       hint = next < int(body.length()) ? "Enter more  Esc cancel" : "Enter confirm  Del edit  Esc cancel";
     }
   } else if (page == Recording) {
-    text("REC  " + String(sentBlocks * 32 / 1000) + " / 30 s", 120, 67, TFT_RED);
-    box(18, 87, sentBlocks * 204 / maxAudioBlocks, 4, TFT_RED);
-    hint = "V / Enter stop   Esc discard";
+    drawRecording();
+    hint = capture == Capture::Live ? "V / Enter stop   Esc discard" : "Esc discard";
   } else if (page == Result) {
     text(notice, 120, 72, notice == "delivered" ? color : TFT_YELLOW);
 

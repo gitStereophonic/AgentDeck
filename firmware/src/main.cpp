@@ -478,7 +478,9 @@ void loop() {
   pollMac();
   Control::update();
 
-  if (millis() - lastDraw >= 160) {
+  const uint32_t frameMs = Control::page == Control::Recording ? 64 : 160;
+
+  if (millis() - lastDraw >= frameMs) {
     lastDraw = millis();
     draw();
   }
