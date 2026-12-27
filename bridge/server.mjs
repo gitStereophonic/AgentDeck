@@ -10,6 +10,7 @@ import { activity, claudeActivity, claudeVersion, retainActive } from './activit
 import { claudeContext, codexContext } from './context.mjs'
 import { address, deliver } from './delivery.mjs'
 import { startWhisper, transcribe } from './dictation.mjs'
+import { withGit } from './git.mjs'
 import { inbox } from './inbox.mjs'
 import { screenTargets } from './screen.mjs'
 
@@ -165,7 +166,7 @@ function sessions() {
     expires = Date.now() + 1000
     snapshot = Promise.allSettled([claude(), codex()]).then(results =>
       results.map(result => result.status === 'fulfilled' ? result.value : null)
-    ).finally(() => {
+    ).then(withGit).finally(() => {
       reading = false
     })
   }
