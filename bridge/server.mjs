@@ -7,6 +7,7 @@ import { basename, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { promisify } from 'node:util'
 import { activity, claudeActivity, retainActive } from './activity.mjs'
+import { address, deliver } from './delivery.mjs'
 
 const run = promisify(execFile)
 const host = '127.0.0.1'
@@ -20,18 +21,19 @@ const pages = new Map([
   ['/app.js', ['app.js', 'text/javascript']]
 ])
 
-function session(id, cwd, label, pose, time, name) {
+function session(id, cwd, label, pose, time, name, version) {
   const key = createHmac('sha256', salt).update(id).digest('hex').slice(0, 16)
+  const revision = createHmac('sha256', salt).update(JSON.stringify([id, cwd, name, version])).digest('hex')
   const project = basename(cwd || '') || '—'
 
   return {
-    key, project,
+    key, project, revision, [address]: { id, cwd },
     sessionName: name?.replace(/\s+/g, ' ').trim() || project + ' #' + key.slice(0, 4),
     label, pose, time
   }
 }
 
-async function claude() {
+async function claude(lookup = false) {
   const { stdout } = await run('claude', ['agents', '--json'], { timeout: 4000 })
   const labels = new Map([
     ['busy', ['Работает', 0]], ['running', ['Работает', 0]],
@@ -48,17 +50,21 @@ async function claude() {
     const [label, pose] = labels.get(status) || ['Открыта', 1]
     const id = item.sessionId || item.id
 
-    if (pose === 0 && !active.has(id)) {
+    if (!lookup && pose === 0 && !active.has(id)) {
       active.set(id, claudeActivity(root, id, item.cwd))
     }
 
     return {
-      ...session(id, item.cwd, label, pose, item.startedAt, item.name),
+      ...session(id, item.cwd, label, pose, item.startedAt, item.name, item.startedAt),
+      canSend: item.kind === 'interactive' && status === 'idle',
       status,
       activity: pose === 0 ? await active.get(id) : null
     }
   }))
-  retainActive(active, 'claude')
+
+  if (!lookup) {
+    retainActive(active, 'claude')
+  }
 
   return rows.sort((a, b) => Number(b.pose === 2) - Number(a.pose === 2) || b.time - a.time)
 }
@@ -70,7 +76,7 @@ const turnStates = new Map([
   ['failed', ['Ошибка', 6]]
 ])
 
-async function codex() {
+async function codex(lookup = false) {
   const root = process.env.CODEX_HOME || join(homedir(), '.codex')
   const db = new DatabaseSync(join(root, 'state_5.sqlite'), { readOnly: true })
   let history
@@ -99,19 +105,23 @@ async function codex() {
       const elapsed = time != null && turn?.end != null ? turn.end - time : null
       let animation = null
 
-      if (status === 'inProgress') {
+      if (!lookup && status === 'inProgress') {
         active.add(id)
         animation = await activity(root, id, rollout_path, turn)
       }
 
       return {
-        ...session(id, cwd, label, pose, time, name),
+        ...session(id, cwd, label, pose, time, name, turn?.turn_id),
+        canSend: status !== 'unknown',
         status,
         activity: animation,
         durationMs: turn?.duration_ms ?? elapsed
       }
     })
-    retainActive(active)
+
+    if (!lookup) {
+      retainActive(active)
+    }
 
     return Promise.all(items).then(list =>
       list.sort((a, b) => Number(b.status === 'inProgress') - Number(a.status === 'inProgress'))
@@ -145,12 +155,47 @@ createServer(async (req, res) => {
   res.setHeader('Content-Security-Policy', "default-src 'self'; frame-ancestors 'none'; base-uri 'none'")
   res.setHeader('X-Content-Type-Options', 'nosniff')
 
-  if (req.method !== 'GET' || req.headers.host !== `${host}:${port}` ||
+  if (req.headers.host !== `${host}:${port}` ||
       (req.headers.origin && req.headers.origin !== origin)) {
     return res.writeHead(403).end()
   }
 
   try {
+    if (req.method === 'POST' && req.url === '/send') {
+      if (req.headers.origin !== origin || req.headers['sec-fetch-site'] !== 'same-origin' ||
+          req.headers['x-agentdeck'] !== '1' || req.headers['content-type'] !== 'application/json') {
+        return res.writeHead(403).end()
+      }
+
+      if (!(Number(req.headers['content-length']) <= 26000)) {
+        return res.writeHead(413).end()
+      }
+
+      let raw = ''
+      req.setEncoding('utf8')
+
+      for await (const chunk of req) {
+        raw += chunk
+      }
+
+      let body
+
+      try {
+        body = JSON.parse(raw)
+      } catch {
+        return res.writeHead(400).end()
+      }
+
+      const state = await deliver(body, agent => agent === 'Claude' ? claude(true) : codex(true))
+      res.setHeader('Content-Type', 'application/json')
+
+      return res.end(JSON.stringify({ state }))
+    }
+
+    if (req.method !== 'GET') {
+      return res.writeHead(405).end()
+    }
+
     if (req.url === '/sessions' && req.headers['x-agentdeck'] === '1') {
       res.setHeader('Content-Type', 'application/json')
 

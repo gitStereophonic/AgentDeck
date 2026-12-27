@@ -188,6 +188,144 @@ function needsCheck(command) {
 }
 
 let preview = null
+const composer = $('#composer')
+const message = $('#message')
+const submit = $('#submit')
+const cancel = $('#cancel')
+const results = {
+  delivered: 'Доставлено · текст найден в истории сессии',
+  queued: 'Принято в очередь Codex · доставка пока не подтверждена. Не дублируй сообщение',
+  duplicate: 'Повтор заблокирован · проверь историю сессии',
+  stale: 'Сессия изменилась · ничего не отправлено',
+  unavailable: 'Адресат недоступен · ничего не отправлено',
+  unsupported: 'Claude Relay не выполняет slash-команды',
+  rejected: 'Не отправлено · проверь доступность CLI и состояние сессии',
+  invalid: 'Не отправлено · проверь текст сообщения',
+  uncertain: 'Не удалось подтвердить доставку · проверь чат перед повтором',
+  demo: 'Демо завершено · ничего не отправлено'
+}
+let draft = null
+
+function openComposer(text = '') {
+  const agent = agents[selected]
+
+  if (live && !agent.key) {
+    return
+  }
+
+  draft = {
+    live, agent: agent.name, key: agent.key, revision: agent.revision,
+    stage: text ? 'confirm' : 'edit'
+  }
+  composer.style.setProperty('--accent', agent.color)
+  $('#route').textContent = [live ? 'LIVE' : 'ДЕМО', agent.name, agent.project, agent.key?.slice(0, 6)].filter(Boolean).join(' · ')
+  $('#recipient').textContent = agent.sessionName || agent.project
+  $('#channel').textContent = !live ? 'Тренировка без отправки' : selected
+    ? 'Codex получит текст через очередь. Занятая сессия может прочитать его позже.'
+    : 'Claude получит сообщение от другого агента. Оно не даёт разрешений и не запускает slash-команды.'
+  message.value = text
+  renderComposer()
+  composer.showModal()
+
+  if (text) {
+    cancel.focus()
+  } else {
+    message.focus()
+  }
+}
+
+function renderComposer() {
+  const agent = agents[selected]
+  const editing = draft.stage === 'edit'
+  const sending = draft.stage === 'sending'
+  const done = draft.stage === 'done'
+  const guardedText = needsCheck(message.value.trim())
+  let problem = ''
+
+  if (draft.live && (draft.agent !== agent.name || draft.key !== agent.key || draft.revision !== agent.revision)) {
+    problem = 'Адресат или ход изменился. Скопируй текст и заново выбери сессию'
+  } else if (draft.live && !agent.canSend) {
+    problem = selected ? 'Состояние чата неизвестно' : 'Нужна свободная интерактивная сессия Claude'
+  } else if (draft.live && !selected && message.value.trimStart().startsWith('/')) {
+    problem = results.unsupported
+  }
+
+  message.readOnly = !editing
+  cancel.textContent = done ? 'Закрыть' : 'Отмена'
+  cancel.disabled = sending
+  submit.hidden = done
+  submit.disabled = sending || done || !!problem || !message.value.trim() || !!draft.arming
+  submit.textContent = sending ? 'Отправляю…' : editing ? 'Проверить' : draft.live ? 'Отправить' : 'Имитировать'
+  composer.dataset.warning = String(done ? !['delivered', 'demo'].includes(draft.result) : !!problem || guardedText)
+  const check = guardedText ? 'Проверь действие и адресата перед подтверждением' : 'Проверь текст и адресата'
+  const status = done ? results[draft.result] : sending ? 'Жду подтверждения доставки…' :
+    problem || (editing ? 'Enter добавляет строку · Esc отменяет' : check)
+
+  if ($('#delivery').textContent !== status) {
+    $('#delivery').textContent = status
+  }
+}
+
+message.oninput = renderComposer
+cancel.onclick = () => composer.close()
+composer.oncancel = event => {
+  if (draft?.stage === 'sending') {
+    event.preventDefault()
+  }
+}
+composer.onclose = () => {
+  draft = null
+  preview = null
+  message.value = ''
+  report()
+}
+submit.onclick = async () => {
+  if (!draft || submit.disabled || !['edit', 'confirm'].includes(draft.stage)) {
+    return
+  }
+
+  if (draft.stage === 'edit') {
+    draft.stage = 'confirm'
+    draft.arming = true
+    const current = draft
+    setTimeout(() => {
+      if (draft === current) {
+        draft.arming = false
+        renderComposer()
+      }
+    }, 600)
+    renderComposer()
+    cancel.focus()
+
+    return
+  }
+
+  draft.stage = 'sending'
+  renderComposer()
+  let result = 'demo'
+
+  if (draft.live) {
+    const { key, agent, revision } = draft
+
+    try {
+      const response = await fetch('/send', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-AgentDeck': '1' },
+        body: JSON.stringify({ agent, key, revision, text: message.value, requestId: crypto.randomUUID() }),
+        signal: AbortSignal.timeout(32000)
+      })
+      const { state } = await response.json()
+      result = Object.hasOwn(results, state) ? state : 'uncertain'
+    } catch {
+      result = 'uncertain'
+    }
+  }
+
+  draft.result = result
+  draft.stage = 'done'
+  renderComposer()
+  cancel.focus()
+}
 let sound = false
 let tick = 0
 const reduced = matchMedia('(prefers-reduced-motion: reduce)')
@@ -236,7 +374,11 @@ function reset() {
 function report() {
   const agent = agents[selected]
 
-  if (preview && (preview.agent !== selected || preview.target !== agent.key)) {
+  if (draft) {
+    renderComposer()
+  }
+
+  if (preview && (preview.agent !== selected || preview.target !== agent.key || preview.revision !== agent.revision)) {
     preview = null
   }
 
@@ -245,7 +387,7 @@ function report() {
   const profile = profiles[agent.name]
   const command = profile[preview?.key]
   const menu = preview && !command
-  const hints = { draft: 'Демо', check: 'Подтвердить', done: 'Закрыть' }
+  const hints = { draft: live ? 'Проверить' : 'Демо', check: 'Подтвердить', done: 'Закрыть' }
   $('#enterHint').textContent = command ? hints[preview.stage] : 'Детали'
   $('#enterHint').parentElement.hidden = !!menu
   $('#step').parentElement.hidden = !!preview && !(menu && !selected)
@@ -289,7 +431,7 @@ function report() {
     $('output').dataset.activity = ''
     const target = agent.name + ' · ' + (agent.sessionName || agent.project)
     $('output').textContent = command
-      ? target + ' · ' + command + (preview.stage === 'done' ? ' · Ничего не отправлено' : ' · Только демо')
+      ? target + ' · ' + command + (live ? ' · Черновик' : preview.stage === 'done' ? ' · Ничего не отправлено' : ' · Только демо')
       : target + ' · Выбери клавишу' + (selected ? '' : ' · Пробел меняет страницу')
     draw()
 
@@ -528,10 +670,16 @@ function press(key) {
   const command = profiles[agent.name][key]
   const testReply = !preview && !live && agent.state === 2 && ['y', 'n'].includes(key)
 
+  if (key === 'e') {
+    openComposer()
+
+    return
+  }
+
   if (key === 'k' || (command && !testReply)) {
     if (!live || agent.key) {
       preview = key === 'k' && preview ? null : {
-        key, agent: selected, target: agent.key, numeric: numberKeys.includes(key), stage: 'draft'
+        key, agent: selected, target: agent.key, revision: agent.revision, numeric: numberKeys.includes(key), stage: 'draft'
       }
       report()
     }
@@ -555,12 +703,18 @@ function press(key) {
     }
 
     if (key === 'Enter' && preview.key !== 'k') {
-      const draft = profiles[agent.name][preview.key]
+      const commandText = profiles[agent.name][preview.key]
+
+      if (live) {
+        openComposer(commandText)
+
+        return
+      }
 
       if (preview.stage === 'done') {
         preview = null
       } else {
-        preview.stage = preview.stage === 'draft' && needsCheck(draft) ? 'check' : 'done'
+        preview.stage = preview.stage === 'draft' && needsCheck(commandText) ? 'check' : 'done'
       }
 
       report()
@@ -651,6 +805,10 @@ document.querySelectorAll('nav button[data-key]').forEach(button => {
   button.onclick = () => press(aliases[button.dataset.key] || button.dataset.key)
 })
 document.addEventListener('keydown', event => {
+  if (composer.open) {
+    return
+  }
+
   if (event.target === picker || event.metaKey || event.ctrlKey || event.altKey ||
       (event.key === 'Tab' && (event.shiftKey || event.target !== document.body))) {
     return
@@ -878,7 +1036,7 @@ function drawShortcuts(agent) {
   if (item) {
     box(5, 39, 230, 72, color)
     box(7, 41, 226, 68, '#222b46')
-    text(preview.key.toUpperCase() + ' · ' + (preview.stage === 'done' ? 'Демо завершено' : 'Только демо'), 120, 57, color)
+    text(preview.key.toUpperCase() + ' · ' + (live ? 'LIVE' : preview.stage === 'done' ? 'Демо завершено' : 'Только демо'), 120, 57, color)
 
     if (item.length > 26) {
       const split = item.lastIndexOf(' ', 22)
@@ -902,7 +1060,7 @@ function drawShortcuts(agent) {
       text(key.toUpperCase(), x + 7, y + height / 2 + 3, '#10152b', 10)
       text(label, x + 19, y + height / 2 + 3, '#fff', 10, 'left')
     })
-    text(page ? 'SPACE страница   ESC назад' : 'Без отправки   ESC назад', 120, 131, '#b8bfe0', 9)
+    text(page ? 'SPACE страница   ESC назад' : 'E текст   ESC назад', 120, 131, '#b8bfe0', 9)
   }
 }
 
