@@ -34,7 +34,11 @@ export async function command(data, audio, post) {
     const { text } = await post('/dictate', Buffer.concat(audio))
     const bytes = encode(text)
 
-    if (!bytes || bytes.length > 768) {
+    if (bytes === null) {
+      return Buffer.from('unsupported_character')
+    }
+
+    if (bytes.length > 768) {
       return Buffer.from('too_long')
     }
 
