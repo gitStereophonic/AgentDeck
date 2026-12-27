@@ -6,9 +6,9 @@ import { homedir } from 'node:os'
 import { basename, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { promisify } from 'node:util'
-import { fileURLToPath } from 'node:url'
 import { activity, claudeActivity, claudeVersion, retainActive } from './activity.mjs'
 import { address, deliver } from './delivery.mjs'
+import { startWhisper, transcribe } from './dictation.mjs'
 
 const run = promisify(execFile)
 const host = '127.0.0.1'
@@ -183,14 +183,10 @@ async function dictate(req, res) {
   dictating = true
 
   try {
-    const script = fileURLToPath(new URL('./dictate.swift', import.meta.url))
-    const task = run('/usr/bin/swift', [script], { timeout: 30000 })
-    task.child.stdin.on('error', () => {})
-    task.child.stdin.end(Buffer.concat(chunks))
-    const { stdout } = await task
+    const result = await transcribe(Buffer.concat(chunks))
     res.setHeader('Content-Type', 'application/json')
 
-    return res.end(JSON.stringify({ text: stdout.trim() }))
+    return res.end(JSON.stringify(result))
   } catch {
     return res.writeHead(503).end()
   } finally {
@@ -271,4 +267,7 @@ createServer(async (req, res) => {
   } catch {
     res.writeHead(500).end()
   }
-}).listen(port, host, () => console.log('AgentDeck · ' + origin))
+}).listen(port, host, () => {
+  startWhisper()
+  console.log('AgentDeck · ' + origin)
+})
