@@ -623,7 +623,7 @@ let selected, detail, audio
 const letterKeys = 'ygdcpbtmansx'
 const numberKeys = '34567890'
 const guarded = new Set(['commit', 'push', 'commit n push', 'post', 'merge', 'отправляй клоду',
-  '/exit', '/remote-control', '/restart', '/clear'])
+  '/exit', '/remote-control', '/restart', '/clear', '/compact'])
 
 function needsCheck(command) {
   return guarded.has(command.toLowerCase())
@@ -636,11 +636,13 @@ const submit = $('#submit')
 const cancel = $('#cancel')
 const results = {
   delivered: 'Доставлено · текст найден в истории сессии',
+  compacted: 'Claude подтвердил сжатие контекста',
+  context_shown: 'Расход контекста показан в терминале Claude на Mac',
   queued: 'Принято в очередь Codex · доставка пока не подтверждена. Не дублируй сообщение',
   duplicate: 'Повтор заблокирован · проверь историю сессии',
   stale: 'Сессия изменилась · ничего не отправлено',
   unavailable: 'Адресат недоступен · ничего не отправлено',
-  unsupported: 'Claude Relay не выполняет slash-команды',
+  unsupported: 'Закрой чат в Claude и открой его через deck-claude --resume на Mac',
   rejected: 'Не отправлено · проверь доступность CLI и состояние сессии',
   invalid: 'Не отправлено · проверь текст сообщения',
   uncertain: 'Не удалось подтвердить доставку · проверь чат перед повтором',
@@ -661,9 +663,6 @@ function openComposer(text = '', agent = agents[selected]) {
   composer.style.setProperty('--accent', agent.color)
   $('#route').textContent = [live ? 'LIVE' : 'ДЕМО', agent.name, agent.project, live && agent.key?.slice(0, 6)].filter(Boolean).join(' · ')
   $('#recipient').textContent = agent.sessionName || agent.project
-  $('#channel').textContent = !live ? 'Тренировка без отправки' : draft.codex
-    ? 'Codex получит текст через очередь. Занятая сессия может прочитать его позже.'
-    : 'Claude получит сообщение от другого агента. Оно не даёт разрешений и не запускает slash-команды.'
   message.value = text
   renderComposer()
   composer.showModal()
@@ -675,6 +674,34 @@ function openComposer(text = '', agent = agents[selected]) {
   }
 }
 
+function deliveryChannel(slash, problem) {
+  if (!draft.live) {
+    return 'Тренировка без отправки'
+  }
+
+  if (draft.codex) {
+    return 'Codex получит текст через очередь. Занятая сессия может прочитать его позже.'
+  }
+
+  if (!slash) {
+    return 'Claude получит сообщение от другого агента. Оно не даёт разрешений.'
+  }
+
+  if (draft.stage === 'done') {
+    return 'Команда для Claude в GNU Screen'
+  }
+
+  if (problem && draft.stage !== 'sending') {
+    return 'Слеш-команды доступны в свободной сессии deck-claude на Mac.'
+  }
+
+  if (message.value === '/compact') {
+    return 'После подтверждения Claude сожмёт историю этого чата. Оставь строку ввода в терминале пустой.'
+  }
+
+  return 'Расход контекста появится в терминале Claude на Mac. Оставь строку ввода пустой.'
+}
+
 function renderComposer() {
   const agent = draft.live && draft.fromInbox
     ? lists[draft.codex ? 1 : 0]?.find(row => row.key === draft.key)
@@ -682,6 +709,7 @@ function renderComposer() {
   const editing = draft.stage === 'edit'
   const sending = draft.stage === 'sending'
   const done = draft.stage === 'done'
+  const slash = draft.live && !draft.codex && message.value.trimStart().startsWith('/')
   const guardedText = needsCheck(message.value.trim())
   let problem = ''
 
@@ -690,8 +718,16 @@ function renderComposer() {
     problem = 'Адресат или ход изменился. Скопируй текст и заново выбери сессию'
   } else if (draft.live && !agent.canSend) {
     problem = draft.codex ? 'Состояние чата неизвестно' : 'Нужна свободная интерактивная сессия Claude'
-  } else if (draft.live && !draft.codex && message.value.trimStart().startsWith('/')) {
+  } else if (slash && !['/compact', '/context'].includes(message.value)) {
+    problem = 'Доступны только /context и /compact без пробелов и аргументов'
+  } else if (slash && !agent.canSlash) {
     problem = results.unsupported
+  }
+
+  const channel = deliveryChannel(slash, problem)
+
+  if ($('#channel').textContent !== channel) {
+    $('#channel').textContent = channel
   }
 
   $('#voice').hidden = !editing || !localBridge
@@ -700,10 +736,15 @@ function renderComposer() {
   cancel.disabled = sending
   submit.hidden = done
   submit.disabled = sending || done || !!recording || !!problem || !message.value.trim() || !!draft.arming
-  submit.textContent = sending ? 'Отправляю…' : editing ? 'Проверить' : draft.live ? 'Отправить' : 'Имитировать'
-  composer.dataset.warning = String(done ? !['delivered', 'demo'].includes(draft.result) : !!problem || guardedText)
+  const action = slash ? 'Выполнить' : draft.live ? 'Отправить' : 'Имитировать'
+  submit.textContent = sending ? 'Отправляю…' : editing ? 'Проверить' : action
+  const success = ['delivered', 'compacted', 'context_shown', 'demo'].includes(draft.result)
+  composer.dataset.warning = String(done ? !success : !!problem || guardedText)
   const check = guardedText ? 'Проверь действие и адресата перед подтверждением' : 'Проверь текст и адресата'
-  const status = done ? results[draft.result] : sending ? 'Жду подтверждения доставки…' :
+  const result = slash && draft.result === 'unavailable'
+    ? 'Проверь, что Claude свободен и строка ввода пуста' : results[draft.result]
+  const progress = slash ? 'Жду подтверждения от Claude…' : 'Жду подтверждения доставки…'
+  const status = done ? result : sending ? progress :
     problem || (editing ? 'Enter добавляет строку · Esc отменяет' : check)
 
   if ($('#delivery').textContent !== status) {
