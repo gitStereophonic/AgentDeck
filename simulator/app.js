@@ -6,7 +6,9 @@ const demo = [
   { name: 'Codex', color: '#64ffcf', project: 'AgentDeck', branch: 'main' }
 ]
 let agents = demo
-let live = location.protocol === 'http:' && location.hostname === '127.0.0.1'
+const offlineDemo = document.documentElement.hasAttribute('data-offline')
+const localBridge = !offlineDemo && location.protocol === 'http:' && location.hostname === '127.0.0.1'
+let live = localBridge
 let lists = [[], []]
 const pinned = [null, null]
 const picker = $('select')
@@ -194,9 +196,7 @@ const results = {
 }
 let draft = null
 
-function openComposer(text = '') {
-  const agent = agents[selected]
-
+function openComposer(text = '', agent = agents[selected]) {
   if (live && !agent.key) {
     return
   }
@@ -238,7 +238,7 @@ function renderComposer() {
     problem = results.unsupported
   }
 
-  $('#voice').hidden = !editing
+  $('#voice').hidden = !editing || !localBridge
   message.readOnly = !editing || !!recording
   cancel.textContent = done ? 'Закрыть' : 'Отмена'
   cancel.disabled = sending
@@ -341,6 +341,8 @@ function swapAgents() {
 
 function reset() {
   preview = null
+  inbox = null
+  notices = live ? [] : demoNotices()
   clearTimeout(wifi?.timer)
   wifi = null
   selected = leftAgent
@@ -372,7 +374,12 @@ function report() {
     preview = null
   }
 
-  effectsPanel.hidden = live || !!wifi || !!preview
+  effectsPanel.hidden = live || !!wifi || !!preview || !!inbox
+  $('#controls').hidden = !!inbox
+  $('#inboxControls').hidden = !inbox
+  $('#inboxButton').hidden = live || !!wifi
+  $('#inboxButton b').textContent = unreadCount() || ''
+  $('#controls [data-key="v"]').parentElement.hidden = !localBridge
 
   const profile = profiles[agent.name]
   const command = profile[preview?.key]
@@ -389,7 +396,14 @@ function report() {
     button.classList.toggle('shortcut', !!preview && !!bound)
     button.classList.toggle('caution', !!preview && !!bound && needsCheck(bound))
     button.classList.toggle('chosen', preview?.key === key)
-    button.title = wifi ? '' : bound || ''
+    button.title = wifi || inbox ? '' : bound || ''
+  }
+
+  if (inbox) {
+    reportInbox()
+    draw()
+
+    return
   }
 
   if (!effectsPanel.hidden) {
@@ -455,8 +469,215 @@ function beep() {
 
 function change(state) {
   const agent = agents[selected]
+
+  if (!live && agent.state !== state && (state === 2 || state === 3)) {
+    notices.unshift({
+      agent: selected, project: agent.project, time: Date.now(), question: state === 2,
+      title: actions[state], body: state === 2
+        ? 'Изменения готовы. Запустить тесты сейчас или сначала показать тебе список изменённых файлов?'
+        : 'Работа завершена. Могу показать, какие файлы изменились и что стоит проверить вручную.'
+    })
+    notices.length = Math.min(notices.length, 20)
+  }
+
   agent.state = state
   agent.since = Date.now()
+}
+
+let notices = []
+let inbox = null
+
+function demoNotices() {
+  const now = Date.now()
+
+  return [
+    {
+      agent: 1, project: 'AgentDeck', time: now - 60000, title: 'Сборка v2 готова',
+      body: 'Собрал прошивку со звуками. Codex подаёт один сигнал, Claude — два тихих.\n\nПроверил 40 сессий. Сигналы двух агентов звучат по очереди.\n\nОсталось послушать динамик ADV и проверить, что сигнал не попадает в запись голоса.'
+    },
+    {
+      agent: 0, project: 'Player', time: now - 240000, title: 'Как поступить с паузой?', question: true,
+      body: 'После паузы оставить кнопки плеера на экране или скрыть их через три секунды?'
+    },
+    {
+      agent: 1, project: 'Web', time: now - 480000, title: 'Проверил мобильную версию',
+      body: 'На узком экране длинное название проекта перекрывало время. Исправил перенос и проверил оба варианта ориентации экрана.'
+    },
+    {
+      agent: 0, project: 'Player', time: now - 840000, title: 'Тесты плеера прошли', read: true,
+      body: 'Проверил паузу, перемотку и возобновление просмотра. Все 12 тестов прошли.'
+    }
+  ]
+}
+
+function unreadCount() {
+  return notices.filter(item => !item.read).length
+}
+
+function firstVisible() {
+  return Math.max(0, inbox.index - 2)
+}
+
+function messagePages(body) {
+  const lines = []
+  ctx.font = 'bold 11px monospace'
+
+  for (let line of body.split('\n')) {
+    while (ctx.measureText(line).width > 218) {
+      let end = 1
+
+      while (end < line.length && ctx.measureText(line.slice(0, end + 1)).width <= 218) {
+        end++
+      }
+
+      const split = line.lastIndexOf(' ', end)
+      end = split > 0 ? split : end
+      lines.push(line.slice(0, end))
+      line = line.slice(end).trimStart()
+    }
+
+    lines.push(line)
+  }
+
+  const pages = []
+
+  while (lines.length) {
+    pages.push(lines.splice(0, 7))
+
+    if (lines[0] === '') {
+      lines.shift()
+    }
+  }
+
+  return pages
+}
+
+function inboxKey(key) {
+  if (!inbox) {
+    preview = null
+    const index = notices.findIndex(item => !item.read)
+    inbox = { index: Math.max(0, index), pages: null, page: 0 }
+  } else if (key === 'i') {
+    inbox = null
+  } else if (key === 'Escape' || key === 'Backspace') {
+    if (inbox.pages) {
+      inbox.pages = null
+    } else {
+      inbox = null
+    }
+  } else if (key === 'Enter' && !inbox.pages) {
+    const item = notices[inbox.index]
+    item.read = true
+    inbox.pages = messagePages(item.body)
+    inbox.page = 0
+  } else if (key === 'e' && inbox.pages) {
+    const item = notices[inbox.index]
+    openComposer('', { ...demo[item.agent], project: item.project, sessionName: item.title })
+
+    return
+  } else {
+    const back = key === ';' || key === ','
+    const next = key === '.' || key === '/' || key === ' ' || key === 'Enter'
+
+    if (!back && !next) {
+      return
+    }
+
+    const field = inbox.pages ? 'page' : 'index'
+    const count = (inbox.pages || notices).length
+
+    if (key === 'Enter' && inbox.page === count - 1) {
+      inbox.pages = null
+    } else {
+      inbox[field] = Math.max(0, Math.min(count - 1, inbox[field] + (back ? -1 : 1)))
+    }
+  }
+
+  report()
+}
+
+function reportInbox() {
+  const item = notices[inbox.index]
+  const reading = !!inbox.pages
+  const up = $('#inboxControls [data-key="ArrowUp"]')
+  const down = $('#inboxControls [data-key="ArrowDown"]')
+  up.textContent = reading ? '←' : '↑'
+  down.textContent = reading ? '→' : '↓'
+  up.setAttribute('aria-label', reading ? 'Предыдущая страница' : 'Предыдущее сообщение')
+  down.setAttribute('aria-label', reading ? 'Следующая страница' : 'Следующее сообщение')
+  up.disabled = reading ? inbox.page === 0 : inbox.index === 0
+  down.disabled = reading ? inbox.page === inbox.pages.length - 1 : inbox.index === notices.length - 1
+  $('#inboxControls [data-key="Enter"]').hidden = reading
+  $('#inboxControls [data-key="e"]').hidden = !reading
+  $('#inboxControls [data-key="Escape"]').textContent = reading ? 'К списку' : 'Закрыть'
+  caption.textContent = 'ВХОДЯЩИЕ · ДЕМО'
+  const output = $('output')
+  output.dataset.status = ''
+  output.dataset.activity = ''
+  output.textContent = [demo[item.agent].name, item.project, item.title].join(' · ')
+
+  if (reading) {
+    const body = document.createElement('span')
+    body.className = 'sr-only'
+    body.textContent = ' · ' + inbox.pages[inbox.page].join(' ')
+    output.append(body)
+  }
+}
+
+function drawInbox() {
+  box(0, 0, 240, 135, '#0d1325')
+  box(0, 0, 240, 19, '#1e2943')
+  box(0, 117, 240, 18, '#1e2943')
+  const muted = '#b2c0df'
+
+  if (inbox.pages) {
+    const item = notices[inbox.index]
+    const agent = demo[item.agent]
+    text('‹ ' + agent.name + ' / ' + item.project, 6, 13, agent.color, 11, 'left')
+    text((inbox.page + 1) + '/' + inbox.pages.length, 232, 13, muted, 10, 'right')
+
+    for (const [index, line] of inbox.pages[inbox.page].entries()) {
+      text(line, 8, 31 + index * 13, '#f2f5ff', 11, 'left')
+    }
+
+    text('ESC список   E ответить' + (inbox.pages.length > 1 ? '   ← →' : ''), 120, 130, muted)
+
+    return
+  }
+
+  const unread = unreadCount()
+  text('‹ Входящие', 6, 13, '#fff', 11, 'left')
+  text(unread ? 'Новых ' + unread : 'Прочитано', 117, 13, '#83f6cd')
+  text((inbox.index + 1) + '/' + notices.length, 232, 13, muted, 10, 'right')
+  const first = firstVisible()
+
+  for (const [row, item] of notices.slice(first, first + 3).entries()) {
+    const y = 20 + row * 32
+    const active = first + row === inbox.index
+    const agent = demo[item.agent]
+    const minutes = Math.floor((Date.now() - item.time) / 60000)
+
+    if (active) {
+      box(0, y, 240, 31, '#293859')
+      box(0, y, 3, 31, agent.color)
+    }
+
+    if (!item.read) {
+      box(9, y + 7, 5, 5, agent.color)
+    }
+
+    text(agent.name, 21, y + 12, agent.color, 10, 'left')
+    text(item.project, 67, y + 12, muted, 10, 'left')
+
+    if (item.question) {
+      text('ВОПРОС', 150, y + 12, '#ffe574', 9)
+    }
+
+    text(minutes ? minutes + ' мин' : 'сейчас', 233, y + 12, muted, 9, 'right')
+    text(item.title, 21, y + 26, item.read ? muted : '#fff', 11, 'left')
+  }
+
+  text('↑↓ выбор   Enter читать   Esc выход', 120, 130, muted)
 }
 
 const nearby = ['Studio', 'Workshop', 'Guest', 'Pixel Lab', 'Garden', 'Pocket']
@@ -656,6 +877,12 @@ function press(key) {
     return
   }
 
+  if (!live && (inbox || key === 'i')) {
+    inboxKey(key)
+
+    return
+  }
+
   const agent = agents[selected]
   const command = profiles[agent.name][key]
   const testReply = !preview && !live && agent.state === 2 && ['y', 'n'].includes(key)
@@ -663,7 +890,7 @@ function press(key) {
   if (key === 'e' || key === 'v') {
     openComposer()
 
-    if (key === 'v') {
+    if (key === 'v' && localBridge) {
       startVoice()
     }
 
@@ -835,7 +1062,29 @@ document.addEventListener('click', event => {
   }
 })
 canvas.onclick = event => {
+  if (inbox) {
+    const x = event.offsetX * canvas.width / canvas.clientWidth
+    const y = event.offsetY * canvas.height / canvas.clientHeight
+
+    if (y < 20) {
+      press('Escape')
+    } else if (inbox.pages) {
+      press(x < 80 ? ';' : 'Enter')
+    } else if (y < 116) {
+      inbox.index = firstVisible() + Math.floor((y - 20) / 32)
+      press('Enter')
+    }
+
+    return
+  }
+
   if (wifi || preview) {
+    return
+  }
+
+  if (!live && event.offsetY < canvas.clientHeight * 16 / 135) {
+    press('i')
+
     return
   }
 
@@ -1059,6 +1308,12 @@ function drawShortcuts(agent) {
 }
 
 function draw() {
+  if (inbox) {
+    drawInbox()
+
+    return
+  }
+
   if (preview) {
     drawShortcuts(agents[selected])
 
@@ -1095,6 +1350,20 @@ function draw() {
   box(0, 0, 240, 16, '#0c1124')
   text('AGENT DECK', 6, 12, '#fff', 10, 'left')
   text(live ? (lists[selected] ? 'LIVE' : 'OFF') : 'DEMO', 94, 12, '#959ccc', 9)
+
+  if (!live) {
+    const color = unreadCount() ? '#85f3cc' : '#959ccc'
+    box(125, 4, 12, 8, color)
+    box(126, 5, 10, 6, '#0c1124')
+
+    for (let offset = 0; offset < 5; offset++) {
+      box(126 + offset, 5 + offset, 1, 1, color)
+      box(135 - offset, 5 + offset, 1, 1, color)
+    }
+
+    text(unreadCount(), 142, 12, color, 10, 'left')
+  }
+
   text(new Date().toTimeString().slice(0, 5), 198, 12)
   box(220, 5, 14, 7, '#66edc4')
   box(234, 7, 2, 3, '#66edc4')
@@ -1146,6 +1415,10 @@ mode.onclick = () => {
   setMode()
 }
 setMode()
+
+if (offlineDemo) {
+  press('i')
+}
 
 if (live) {
   poll()

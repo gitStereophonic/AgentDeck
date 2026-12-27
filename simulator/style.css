@@ -70,6 +70,18 @@ nav button { padding:4px 8px;font:14px monospace;color:white;border-radius:6px }
 #effects button[aria-pressed=true] { background:#143832 }
 nav span { display:flex;align-items:center;gap:6px;margin:0 6px }
 #step,#enterHint { margin:0 }
+#inboxButton,#inboxControls { display:flex;align-items:center;gap:8px }
+#inboxButton[hidden],#inboxControls[hidden],#inboxControls button[hidden] { display:none }
+#inboxButton,#inboxControls button { font:600 14px system-ui;padding:8px 12px;border-radius:8px }
+#inboxButton,#inboxControls button[data-key="Enter"],#inboxControls button[data-key="e"] {
+  color:#8af5d6;background:#153331;border-color:#316459
+}
+#inboxButton b { background:#89f4d1;color:#101c22;border-radius:12px;padding:0 6px }
+#inboxButton b:empty { display:none }
+#inboxControls button { height:42px;min-width:44px }
+#inboxControls button:disabled { opacity:.4;cursor:default }
+#inboxControls:not([hidden]) + output { min-height:3em;line-height:1.5 }
+.sr-only { position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%) }
 #composer { width:min(92vw,480px);padding:22px;background:#151b2a;border:1px solid #40516b;color:#eef2fe;border-radius:17px;box-shadow:0 20px 70px #0009 }
 #composer::backdrop { background:#060912ba;backdrop-filter:blur(4px) }
 #composer h2 { font-size:19px;overflow-wrap:anywhere;margin:8px 0 18px;max-height:21vh;overflow:auto }
@@ -90,6 +102,9 @@ nav span { display:flex;align-items:center;gap:6px;margin:0 6px }
 #composer #mic[aria-pressed=true] { color:#ffb1b9;background:#622a39 }
 output { display:block;text-align:center;margin:16px 0 0;color:#85e7c9;min-height:20px;font-size:14px }
 @media(max-width:620px) {
+  #inboxButton { grid-column:1/-1;justify-content:center;min-height:44px }
+  #inboxControls { gap:6px }
+  #inboxControls button { padding:8px 10px;height:44px }
   header span { display:none }
   .badge,.chip,.top:before,.top:after { display:none }
   .screen { width:100%;padding:2cqw }
