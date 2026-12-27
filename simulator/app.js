@@ -193,8 +193,26 @@ function sampleChats() {
       { used: 62400, limit: 260000, percent: 24, source: 'codex' }]
   ]
 
+  const clean = {
+    state: 'ready', source: 'cwd', branch: 'main', head: 'ab12cd34', upstream: true, ahead: 0, behind: 0,
+    changed: 0, staged: 0, unstaged: 0, untracked: 0, conflicts: 0
+  }
+  const inboxWork = { ...clean, branch: 'feat/inbox', ahead: 2, changed: 5, staged: 2, unstaged: 3, untracked: 1 }
+  const git = [
+    [
+      { ...clean, branch: 'feat/controls', behind: 3, changed: 2, unstaged: 1, conflicts: 1 },
+      inboxWork, { state: 'none' }, { ...clean, worktree: 'library', branch: 'feat/library', upstream: false },
+      { state: 'unavailable' }
+    ],
+    [
+      inboxWork, clean, { ...clean, branch: null, worktree: 'build', upstream: false },
+      { ...clean, branch: 'fix/layout', source: 'activity', ahead: 2, behind: 1 }, { state: 'ambiguous' }
+    ]
+  ]
+
   return rows.map((list, agent) => list.map(([project, sessionName, state, seconds], i) => ({
     ...demo[agent], project, sessionName, state, key: 'sample-' + agent + '-' + i,
+    git: { repository: project, ...git[agent][i] },
     context: samples[agent][i] ?? null,
     since: now - seconds * 1000, durationMs: seconds * 1000, titleStart: tick
   })))
@@ -368,6 +386,105 @@ function drawSessionMenu() {
   }
 
   text(missing ? 'Выбери чат заново   ↑ ↓' : 'ESC назад   ↑↓ чат   Enter выбрать', 120, 130, missing ? '#ffda79' : muted)
+}
+
+function gitInfo(agent) {
+  const git = agent.git
+
+  if (!agent.key) {
+    return { message: agent.label }
+  }
+
+  if (git?.state !== 'ready') {
+    const states = {
+      loading: 'Проверяю Git…', none: 'Репозиторий не найден',
+      ambiguous: 'Несколько рабочих копий', unavailable: 'Git недоступен'
+    }
+
+    return { message: states[git?.state] || 'Нет данных Git от Bridge' }
+  }
+
+  const repo = [git.repository, git.worktree].filter(Boolean).join(' / ')
+  const branch = git.branch || 'HEAD · ' + git.head
+  const source = git.source === 'activity' ? 'По истории' : ''
+  let sync = 'Нет upstream'
+
+  if (!git.head) {
+    sync = 'Ещё нет коммитов'
+  } else if (!git.branch) {
+    sync = 'HEAD вне ветки'
+  } else if (git.upstream) {
+    sync = git.ahead == null || git.behind == null ? 'Нет данных для сравнения'
+      : git.ahead || git.behind ? '↑ Впереди ' + git.ahead + '   ↓ Позади ' + git.behind : 'Совпадает с upstream'
+  }
+
+  return { repo, branch, source, sync }
+}
+
+function gitSummary(agent) {
+  const { repo, branch, source, sync, message } = gitInfo(agent)
+  const git = agent.git
+  const parts = [agent.name, agent.sessionName, 'Git']
+
+  if (message) {
+    parts.push(message)
+  } else {
+    parts.push(source, repo, branch, 'Файлов ' + git.changed, 'В индексе ' + git.staged,
+      'Вне индекса ' + git.unstaged, 'Новых ' + git.untracked, 'Конфликтов ' + git.conflicts,
+      sync, live ? 'По локальным данным Git' : 'Демо')
+  }
+
+  return parts.filter(Boolean).join(' · ')
+}
+
+function drawGit(agent) {
+  const { repo, branch, source, sync, message } = gitInfo(agent)
+  const git = agent.git
+  const muted = '#b2c0df'
+  const mint = '#85f3cc'
+  const yellow = '#ffda79'
+  const red = '#ff8e92'
+  box(0, 0, 240, 135, '#0d1325')
+  box(0, 0, 240, 19, '#1e2943')
+  text('GIT', 7, 13, agent.color, 11, 'left')
+  text(fitLabel(agent.sessionName || '—', 152), 36, 13, '#fff', 10, 'left')
+  text(agent.name, 233, 13, agent.color, 10, 'right')
+  box(0, 117, 240, 18, '#1e2943')
+  text('F назад   ↑↓ чат   ← → агент   L список', 120, 129, muted, 9)
+
+  if (message) {
+    text(message, 120, 64, git?.state === 'ambiguous' ? yellow : '#fff', 12)
+    text(fitLabel(agent.project, 220), 120, 83, muted)
+
+    return
+  }
+
+  const changed = git.changed ? 'Файлов ' + git.changed : 'Чисто'
+  text(fitLabel(repo, 142, 11), 7, 34, '#fff', 11, 'left')
+  text(changed, 233, 34, git.conflicts ? red : git.changed ? yellow : mint, 10, 'right')
+  box(9, 41, 2, 10, agent.color)
+  box(11, 46, 5, 2, agent.color)
+  box(14, 42, 2, 4, agent.color)
+  box(8, 40, 4, 3, agent.color)
+  box(13, 40, 4, 3, agent.color)
+  box(8, 50, 4, 3, agent.color)
+  const width = source ? 142 : 210
+  sessionTitle({ sessionName: branch, titleStart: agent.titleStart, color: agent.color }, 23 + width / 2, 50, width, true)
+  text(source, 233, 50, yellow, 10, 'right')
+
+  const columns = [
+    ['Индекс', git.staged, mint], ['Правки', git.unstaged, '#97c4ff'],
+    ['Новые', git.untracked, yellow], ['Конфликт', git.conflicts, red]
+  ]
+
+  for (const [i, [label, count, color]] of columns.entries()) {
+    const x = 30 + i * 60
+    box(x - 28, 59, 56, 35, '#1a233b')
+    text(count > 9999 ? '9999+' : count, x, 75, count ? color : muted, 14)
+    text(label, x, 89, muted)
+  }
+
+  text(fitLabel(sync, 230, 11), 120, 109, git.behind ? yellow : '#fff', 11)
 }
 
 function showPicker() {
@@ -620,6 +737,7 @@ const arrows = { ',': '←', '.': '↓', '/': '→', ';': '↑' }
 const labels = { Escape: 'esc', Backspace: 'del', Shift: 'Aa', Control: 'ctrl', Enter: 'ok ↵', ' ': '␣' }
 const buttons = new Map()
 let selected, detail, audio
+let gitOpen = false
 const letterKeys = 'ygdcpbtmansx'
 const numberKeys = '34567890'
 const guarded = new Set(['commit', 'push', 'commit n push', 'post', 'merge', 'отправляй клоду',
@@ -1082,6 +1200,7 @@ try {
 function swapAgents() {
   leftAgent = 1 - leftAgent
   detail = false
+  gitOpen = false
 
   try {
     localStorage.setItem(orderKey, leftAgent ? 'codex' : 'claude')
@@ -1092,6 +1211,7 @@ function swapAgents() {
 
 function reset() {
   panel = null
+  gitOpen = false
   diagnostics = false
   scenario = 0
   asleep = false
@@ -1146,6 +1266,8 @@ function report() {
   $('#sleepButton').hidden = !!wifi || !!preview
   $('#sessionControls').hidden = blocked || !sessionMenu
   $('#sessionButton').hidden = !!wifi || !!preview
+  $('#gitButton').hidden = !!wifi || !!preview
+  $('#gitButton').setAttribute('aria-pressed', String(gitOpen))
   $('#inboxControls').hidden = blocked || !inbox
   $('#inboxButton').hidden = !!wifi
   $('#sessions').hidden = blocked || !live || !!wifi || !!inbox || !!sessionMenu
@@ -1231,6 +1353,21 @@ function report() {
     $('output').textContent = command
       ? target + ' · ' + command + (live ? ' · Черновик' : preview.stage === 'done' ? ' · Ничего не отправлено' : ' · Только демо')
       : target + ' · Выбери клавишу' + (selected ? '' : ' · Пробел меняет страницу')
+    draw()
+
+    return
+  }
+
+  if (gitOpen) {
+    const output = $('output')
+    const summary = gitSummary(agent)
+    output.dataset.status = 'git'
+    output.dataset.activity = ''
+
+    if (output.textContent !== summary) {
+      output.textContent = summary
+    }
+
     draw()
 
     return
@@ -1907,10 +2044,17 @@ function press(key) {
     selected = 1 - selected
   } else if (key === '1' || key === '2') {
     selected = key === '1' ? leftAgent : 1 - leftAgent
+  } else if (key === 'f') {
+    gitOpen = !gitOpen
   } else if (key === 'Enter') {
-    detail = !detail
+    detail = gitOpen || !detail
+    gitOpen = false
   } else if (key === 'Escape' || key === 'Backspace') {
-    detail = false
+    if (gitOpen) {
+      gitOpen = false
+    } else {
+      detail = false
+    }
   } else if (key === ';' || key === '.' || (key === ' ' && live)) {
     const list = sessionRows(selected)
 
@@ -1937,6 +2081,8 @@ keys.forEach((key, i) => {
 
   if (key === 'Tab') {
     button.title = 'Поменять агентов местами'
+  } else if (key === 'f') {
+    button.title = 'Git выбранной сессии'
   }
 
   if (key.length > 1) {
@@ -2079,6 +2225,12 @@ canvas.onclick = event => {
   }
 
   if (wifi || preview) {
+    return
+  }
+
+  if (gitOpen) {
+    press('f')
+
     return
   }
 
@@ -2358,6 +2510,12 @@ function draw() {
     return
   }
 
+  if (gitOpen) {
+    drawGit(agents[selected])
+
+    return
+  }
+
   const gradient = ctx.createLinearGradient(0, 15, 0, 88)
   gradient.addColorStop(0, '#171941')
   gradient.addColorStop(0.65, '#564588')
@@ -2448,7 +2606,7 @@ function draw() {
   }
 
   box(0, 117, 240, 18, '#222b46')
-  const hint = detail ? 'Esc назад   L сессии   Z сон   H связь' : 'L чаты  I входящие  K меню  H связь'
+  const hint = detail ? 'F Git   Esc назад   L сессии   H связь' : 'L чаты  F Git  I вход  K меню  H связь'
   text(!live && agent.state === 2 ? 'Тесты?   Y да    N нет' : hint, 120, 130, '#d3dbfb', 10)
 }
 
@@ -2461,7 +2619,8 @@ setMode()
 
 if (offlineDemo && document.documentElement.dataset.offline !== 'context') {
   const start = document.documentElement.dataset.offline
-  press(start === 'connection' ? 'h' : start === 'settings' ? 'o' : start === 'sessions' ? 'l' : 'i')
+  const pages = { connection: 'h', settings: 'o', sessions: 'l', git: 'f' }
+  press(pages[start] || 'i')
 }
 
 if (live) {

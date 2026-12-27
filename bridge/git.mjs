@@ -1,0 +1,293 @@
+import { execFile } from 'node:child_process'
+import { open, realpath } from 'node:fs/promises'
+import { homedir } from 'node:os'
+import { basename, dirname, isAbsolute, join, sep } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import { promisify } from 'node:util'
+import { claudeFile } from './activity.mjs'
+import { address } from './delivery.mjs'
+
+const run = promisify(execFile)
+const home = homedir()
+const env = {
+  HOME: home, PATH: '/usr/bin:/bin', LC_ALL: 'C', GIT_ALLOW_PROTOCOL: '',
+  GIT_TERMINAL_PROMPT: '0', GIT_NO_LAZY_FETCH: '1', GIT_OPTIONAL_LOCKS: '0'
+}
+
+async function git(cwd, ...args) {
+  const { stdout } = await run('/usr/bin/git', [
+    '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', ...args
+  ], { cwd, env, timeout: 2500, maxBuffer: 4 * 1024 * 1024 })
+
+  return stdout
+}
+
+async function locate(cwd) {
+  if (typeof cwd !== 'string' || !isAbsolute(cwd) || cwd.includes('\0')) {
+    return null
+  }
+
+  try {
+    const paths = await git(cwd, 'rev-parse', '--show-toplevel', '--path-format=absolute', '--git-common-dir')
+    const [root, common, end] = paths.split('\n')
+
+    if (end !== '' || !isAbsolute(root) || !isAbsolute(common) || root === home || root === sep) {
+      return null
+    }
+
+    const primary = basename(common) === '.git' ? dirname(common) : root
+
+    return { root, repository: basename(primary), worktree: root === primary ? null : basename(root) }
+  } catch (error) {
+    if (/^fatal: not a git repository\b/m.test(error.stderr) || error.code === 'ENOTDIR') {
+      return null
+    }
+
+    throw error
+  }
+}
+
+// A background status check must not run external clean or process filters
+async function filterOverrides(root) {
+  try {
+    const names = await git(root, 'config', '--null', '--name-only', '--get-regexp', '^filter\\..*\\.(clean|process)$')
+
+    return names.split('\0').filter(Boolean).flatMap(name => ['-c', name + '='])
+  } catch (error) {
+    if (error.code === 1 && !/^(fatal|error):/m.test(error.stderr)) {
+      return []
+    }
+
+    throw error
+  }
+}
+
+function parseStatus(output) {
+  const rows = output.split('\0')
+  const counts = { changed: 0, staged: 0, unstaged: 0, untracked: 0, conflicts: 0 }
+  let branch, head, ahead = null, behind = null
+  let upstream = false
+
+  for (let i = 0; i < rows.length; i++) {
+    const line = rows[i]
+
+    if (line.startsWith('# branch.head ')) {
+      branch = line.slice(14)
+    } else if (line.startsWith('# branch.oid ')) {
+      head = line.slice(13)
+    } else if (line.startsWith('# branch.upstream ')) {
+      upstream = true
+    } else if (line.startsWith('# branch.ab ')) {
+      const match = line.match(/^# branch\.ab \+(\d+) -(\d+)$/)
+
+      if (match) {
+        ahead = Number(match[1])
+        behind = Number(match[2])
+      }
+    } else if (line.startsWith('1 ') || line.startsWith('2 ')) {
+      counts.changed++
+      counts.staged += Number(line[2] !== '.')
+      counts.unstaged += Number(line[3] !== '.')
+
+      if (line[0] === '2') {
+        // The original name of a rename or copy occupies the next NUL-delimited field
+        i++
+      }
+    } else if (line.startsWith('? ')) {
+      counts.changed++
+      counts.untracked++
+    } else if (line.startsWith('u ')) {
+      counts.changed++
+      counts.conflicts++
+    }
+  }
+
+  if (!branch || !head) {
+    throw new Error('Missing Git branch information')
+  }
+
+  return {
+    branch: branch === '(detached)' ? null : branch,
+    head: head === '(initial)' ? null : head.slice(0, 8),
+    upstream, ahead, behind, ...counts
+  }
+}
+
+async function inspect({ root, repository, worktree }) {
+  const overrides = await filterOverrides(root)
+  const output = await git(root, ...overrides, 'status', '--porcelain=v2', '-z', '--branch',
+    '--ahead-behind', '--renames', '--untracked-files=all', '--ignore-submodules=dirty')
+
+  return { state: 'ready', repository, worktree, ...parseStatus(output), checkedAt: Date.now() }
+}
+
+// For projectless chats, consider only recorded working directories and completed edits
+function codexFolders(id) {
+  const root = process.env.CODEX_HOME || join(home, '.codex')
+  const db = new DatabaseSync(join(root, 'thread_history_1.sqlite'), { readOnly: true })
+
+  try {
+    const rows = db.prepare(`
+      WITH recent AS (
+        SELECT item_type, item_json, rollout_ordinal FROM thread_items
+        WHERE thread_id = ? AND item_type IN ('commandExecution', 'fileChange')
+          AND json_extract(item_json, '$.status') = 'completed'
+        ORDER BY rollout_ordinal DESC LIMIT 30
+      )
+      SELECT json_extract(r.item_json, '$.cwd') AS cwd, json_extract(c.value, '$.path') AS path
+      FROM recent r LEFT JOIN json_each(r.item_json, '$.changes') c ON r.item_type = 'fileChange'
+      ORDER BY r.rollout_ordinal DESC LIMIT 100
+    `).all(id)
+
+    return rows.map(({ path, cwd }) => typeof path === 'string' ? dirname(path) : cwd)
+  } finally {
+    db.close()
+  }
+}
+
+async function claudeFolders(id, cwd) {
+  const root = process.env.CLAUDE_CONFIG_DIR || join(home, '.claude')
+  const path = await claudeFile(root, id, cwd).catch(() => null)
+
+  if (!path) {
+    return []
+  }
+
+  const file = await open(path, 'r')
+
+  try {
+    const { size } = await file.stat()
+    const buffer = Buffer.alloc(Math.min(size, 512 * 1024))
+    const { bytesRead } = await file.read(buffer, 0, buffer.length, size - buffer.length)
+    const edits = new Map()
+    const folders = []
+
+    for (const line of buffer.toString('utf8', 0, bytesRead).split('\n')) {
+      let row
+
+      try {
+        row = JSON.parse(line)
+      } catch {
+        continue
+      }
+
+      if (row.sessionId !== id || row.isSidechain || !Array.isArray(row.message?.content)) {
+        continue
+      }
+
+      for (const block of row.message.content) {
+        if (block.type === 'tool_use' && ['Edit', 'Write', 'MultiEdit', 'NotebookEdit'].includes(block.name)) {
+          edits.set(block.id, block.input?.file_path ?? block.input?.notebook_path)
+        } else if (block.type === 'tool_result' && !block.is_error) {
+          const path = edits.get(block.tool_use_id)
+
+          if (typeof path === 'string') {
+            folders.push(dirname(path))
+          }
+        }
+      }
+    }
+
+    return folders.reverse()
+  } finally {
+    await file.close()
+  }
+}
+
+async function resolveSession({ agent, id, cwd }, folder, status) {
+  const direct = await folder(cwd)
+
+  if (direct) {
+    return { ...await status(direct), source: 'cwd' }
+  }
+
+  const paths = agent === 0 ? await claudeFolders(id, cwd) : codexFolders(id)
+  const hints = paths.filter(path => typeof path === 'string' && path.startsWith(home + sep))
+  let match
+
+  for (const path of [...new Set(hints)].slice(0, 12)) {
+    const resolved = await realpath(path).catch(() => null)
+
+    if (!resolved?.startsWith(home + sep)) {
+      continue
+    }
+
+    const candidate = await folder(resolved)
+
+    if (!candidate) {
+      continue
+    }
+
+    if (match && candidate.root !== match.root) {
+      return { state: 'ambiguous' }
+    }
+
+    match = candidate
+  }
+
+  return match ? { ...await status(match), source: 'activity' } : { state: 'none' }
+}
+
+function oncePerKey(cache, key, load) {
+  if (!cache.has(key)) {
+    cache.set(key, load())
+  }
+
+  return cache.get(key)
+}
+
+const latest = new Map()
+let refreshAfter = 0
+
+async function refresh(jobs) {
+  const paths = new Map()
+  const worktrees = new Map()
+  const folder = cwd => oncePerKey(paths, cwd, () => locate(cwd))
+  const status = tree => oncePerKey(worktrees, tree.root, () => inspect(tree))
+
+  async function worker() {
+    for (let job = jobs.shift(); job; job = jobs.shift()) {
+      try {
+        const value = await resolveSession(job, folder, status)
+        latest.set(job.key, { value, time: Date.now() })
+      } catch {
+        latest.set(job.key, { value: { state: 'unavailable' }, time: Date.now() })
+      }
+    }
+  }
+
+  await Promise.all([worker(), worker(), worker()])
+}
+
+// Never hold up /sessions, inbox reads or command delivery while Git scans a worktree
+export function withGit(lists) {
+  const now = Date.now()
+  const jobs = []
+
+  for (const [agent, rows] of lists.entries()) {
+    for (const row of rows || []) {
+      const { id, cwd } = row[address]
+      const key = JSON.stringify([agent, row.key, cwd])
+      const item = latest.get(key)
+      row.git = item && now - item.time < 15000 ? item.value : { state: 'loading' }
+      jobs.push({ key, agent, id, cwd })
+    }
+  }
+
+  if (now >= refreshAfter) {
+    refreshAfter = Infinity
+    const active = new Set(jobs.map(job => job.key))
+
+    for (const key of latest.keys()) {
+      if (!active.has(key)) {
+        latest.delete(key)
+      }
+    }
+
+    refresh(jobs).finally(() => {
+      refreshAfter = Date.now() + 5000
+    })
+  }
+
+  return lists
+}
