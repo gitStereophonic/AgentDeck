@@ -7,6 +7,7 @@ import { basename, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { promisify } from 'node:util'
 import { activity, claudeActivity, claudeVersion, retainActive } from './activity.mjs'
+import { claudeContext, codexContext } from './context.mjs'
 import { address, deliver } from './delivery.mjs'
 import { startWhisper, transcribe } from './dictation.mjs'
 import { inbox } from './inbox.mjs'
@@ -63,6 +64,7 @@ async function claude(lookup = false) {
 
     return {
       ...session(id, item.cwd, label, pose, item.startedAt, item.name, [item.startedAt, version]),
+      context: lookup ? null : await claudeContext(root, id, item.cwd),
       canSend: version !== null && item.kind === 'interactive' && status === 'idle',
       status,
       activity: pose === 0 ? await active.get(id) : null
@@ -119,6 +121,7 @@ async function codex(lookup = false) {
 
       return {
         ...session(id, cwd, label, pose, time, name, turn?.turn_id),
+        context: lookup ? null : await codexContext(root, rollout_path),
         canSend: status !== 'unknown',
         status,
         activity: animation,

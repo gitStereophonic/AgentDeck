@@ -67,6 +67,76 @@ function statusColor(agent, fallback) {
   return agent.state === 2 || agent.status === 'interrupted' ? '#ffe574' : fallback
 }
 
+function contextLabel(sample) {
+  if (!sample) {
+    return '—'
+  }
+
+  if (sample.percent == null) {
+    return shortTokens(sample.used)
+  }
+
+  return (sample.source === 'estimate' ? '~' : '') + Math.round(sample.percent) + '%'
+}
+
+function shortTokens(count) {
+  return count < 1000 ? String(count) : Math.round(count / 1000) + 'k'
+}
+
+const tokenForms = new Intl.PluralRules('ru')
+
+function tokens(count) {
+  const form = tokenForms.select(count)
+  const unit = form === 'one' ? 'токен' : form === 'few' ? 'токена' : 'токенов'
+
+  return count.toLocaleString('ru-RU') + ' ' + unit
+}
+
+function contextInfo(sample) {
+  if (!sample) {
+    return 'Контекст —'
+  }
+
+  const used = tokens(sample.used)
+  const label = 'Контекст ' + contextLabel(sample) + ' · '
+
+  if (sample.source === 'codex') {
+    return label + sample.used.toLocaleString('ru-RU') + ' из ' + tokens(sample.limit)
+  }
+
+  if (sample.source === 'statusline') {
+    return label + used + ' · процент из Claude StatusLine'
+  }
+
+  if (sample.source === 'estimate') {
+    return label + used + ' · оценка для окна ' + tokens(sample.limit)
+  }
+
+  return 'Контекст ' + used + ' · лимит неизвестен'
+}
+
+function contextColor(percent) {
+  return percent == null ? '#b2bfdc' : percent > 80 ? '#ff858a' : percent >= 60 ? '#ffda79' : '#75f6c6'
+}
+
+function contextBar(agent, x) {
+  const sample = agent.context
+  const percent = sample?.percent
+  const color = contextColor(percent)
+  const drop = agent.contextDrop
+  const progress = drop && !reduced.matches ? Math.min(1, (performance.now() - drop.start) / 900) : 1
+  const value = progress < 1 ? percent + (drop.from - percent) * (1 - progress) ** 2 : percent
+  box(x - 51, 32, 102, 13, '#131832')
+
+  for (let i = 0; i < 10; i++) {
+    const width = Math.round(Math.min(1, Math.max(0, (value ?? 0) / 10 - i)) * 5)
+    box(x - 46 + i * 6, 36, 5, 5, '#3f4667')
+    box(x - 46 + i * 6, 36, width, 5, color)
+  }
+
+  text(contextLabel(sample), x + 46, 42, color, 10, 'right')
+}
+
 function refresh() {
   agents = demo.map(({ name, color }, index) => {
     const list = lists[index]
@@ -81,7 +151,18 @@ function refresh() {
     const last = agents[index]
     const titleStart = last.key === item.key && last.sessionName === item.sessionName ? last.titleStart : tick
 
-    return { name, color, ...item, state: item.pose, titleStart }
+    // Across a compaction gap keep the comparison point, but never display the old reading
+    const previous = last.key === item.key ? last.measured : null
+    const measured = item.context ?? previous
+    const same = previous && previous.source === item.context?.source
+    let contextDrop = same && last.contextDrop && performance.now() - last.contextDrop.start < 900
+      ? last.contextDrop : null
+
+    if (same && item.context.percent != null && previous.percent - item.context.percent >= 10) {
+      contextDrop = { start: performance.now(), from: previous.percent }
+    }
+
+    return { name, color, ...item, state: item.pose, titleStart, measured, contextDrop }
   })
   report()
 }
@@ -105,8 +186,16 @@ function sampleChats() {
     ]
   ]
 
+  const samples = [
+    [{ used: 348000, limit: 400000, percent: 87, source: 'estimate' },
+      { used: 120000, limit: 1000000, percent: 30, source: 'statusline' }],
+    [{ used: 156000, limit: 260000, percent: 60, source: 'codex' },
+      { used: 62400, limit: 260000, percent: 24, source: 'codex' }]
+  ]
+
   return rows.map((list, agent) => list.map(([project, sessionName, state, seconds], i) => ({
     ...demo[agent], project, sessionName, state, key: 'sample-' + agent + '-' + i,
+    context: samples[agent][i] ?? null,
     since: now - seconds * 1000, durationMs: seconds * 1000, titleStart: tick
   })))
 }
@@ -220,7 +309,8 @@ function drawSessionMenu() {
   const focused = rows?.[index]
   const meta = $('#sessionMeta')
   const clockLabel = agent ? 'Время хода' : 'Время сессии'
-  const info = focused ? displayState(focused) + ' · ' + clockLabel + ' ' + duration(focused, agent, true) : ''
+  const info = focused ? [displayState(focused), clockLabel + ' ' + duration(focused, agent, true),
+    contextInfo(focused.context)].join(' · ') : ''
 
   if (meta.textContent !== info) {
     meta.textContent = info
@@ -270,7 +360,8 @@ function drawSessionMenu() {
     }
 
     const title = { sessionName: row.sessionName, titleStart: focus ? sessionMenu.start : tick, color: '#f2f6ff' }
-    sessionTitle(title, 123, y + 13, 204, true)
+    sessionTitle(title, 107, y + 13, 172, true)
+    text(contextLabel(row.context), 234, y + 13, contextColor(row.context?.percent), 10, 'right')
     text(fitLabel(row.project, 84), 21, y + 26, muted, 10, 'left')
     text(fitLabel(displayState(row), 76), 109, y + 26, ink, 10, 'left')
     text(duration(row, agent, true), 234, y + 26, muted, 10, 'right')
@@ -284,7 +375,7 @@ function showPicker() {
   const options = list.map((item, i) => {
     const time = item.time == null ? '—' : new Date(item.time).toTimeString().slice(0, 8)
 
-    return new Option(`${i + 1} · ${item.sessionName} · ${item.project} · ${item.label} · ${time}`, item.key)
+    return new Option(`${i + 1} · ${contextLabel(item.context)} · ${item.sessionName} · ${item.project} · ${item.label} · ${time}`, item.key)
   })
 
   if (!list.length || document.activeElement !== picker) {
@@ -293,9 +384,7 @@ function showPicker() {
     picker.value = pinned[selected]
   }
 
-  $('#sessions small').textContent = selected
-    ? 'Codex · статус в списке · на экране примерная активность и недавние действия'
-    : 'Claude Code · статус и время запуска в списке · на экране примерная активность'
+  $('#sessions small').textContent = contextInfo(agents[selected].context) + ' · Анимация активности приблизительная'
 }
 
 let bridgeProbe
@@ -1111,7 +1200,7 @@ function report() {
   $('output').textContent = !live && agent.state === 2
     ? agent.name + ' · Запустить тесты?  Y — да, N — нет'
     : [agent.name, agent.sessionName, agent.project, agent.activity && agent.label !== displayState(agent) && agent.label,
-      displayState(agent)].filter(Boolean).join(' · ')
+      displayState(agent), !live && contextInfo(agent.context)].filter(Boolean).join(' · ')
   draw()
 }
 
@@ -2292,22 +2381,27 @@ function draw() {
       text(title, 76, 36, agent.color, 12, 'left')
     }
 
-    text(list.length ? number + '/' + list.length + ' ' + title : '—', 76, 50, '#b4b7e0', 10, 'left')
-    text(live ? (selected ? 'Начало ' : 'Запуск ') + time : actions[agent.state], 76, 70, '#fff', 11, 'left')
+    text(list.length ? number + '/' + list.length + ' ' + title : '—', 76, 49, '#b4b7e0', 10, 'left')
+    text(live ? (selected ? 'Начало ' : 'Запуск ') + time : actions[agent.state], 76, 62, '#fff', 10, 'left')
+    const sample = agent.context
+    const total = sample?.source === 'codex' ? ' / ' + shortTokens(sample.limit) : ''
+    const tokens = sample?.percent != null ? '  ' + shortTokens(sample.used) + total : ''
+    text('CTX ' + contextLabel(sample) + tokens, 76, 77, contextColor(sample?.percent), 11, 'left')
     const timer = duration(agent, selected)
     text([displayState(agent), timer].filter(Boolean).join('   '), 120, 106, statusColor(agent, agent.color), 12)
   } else {
     agents.forEach(({ name, color, state }, index) => {
       const x = index === leftAgent ? 60 : 180
       const active = index === selected
-      text(name, x, 33, color, 12)
+      text(name, x, 28, color, 12)
+      contextBar(agents[index], x)
       character(index, x, 49)
       sessionTitle(agents[index], x, 99, 112)
       text(displayState(agents[index]), x, 111, statusColor(agents[index], '#fff'), 11)
 
       if (active) {
         box(x - 49, 114, 98, 2, color)
-        text('▶', x - 33, 32, color, 8)
+        text('▶', x - 33, 27, color, 8)
       }
     })
   }
@@ -2324,7 +2418,7 @@ mode.onclick = () => {
 }
 setMode()
 
-if (offlineDemo) {
+if (offlineDemo && document.documentElement.dataset.offline !== 'context') {
   const start = document.documentElement.dataset.offline
   press(start === 'connection' ? 'h' : start === 'settings' ? 'o' : start === 'sessions' ? 'l' : 'i')
 }
