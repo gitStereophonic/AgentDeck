@@ -1,4 +1,4 @@
-import { open, realpath } from 'node:fs/promises'
+import { open, realpath, stat } from 'node:fs/promises'
 import { join, sep } from 'node:path'
 import { callOperation, commandOperation, toolOperation } from './operations.mjs'
 
@@ -111,26 +111,64 @@ function consumeClaude(cursor, record) {
   }
 }
 
-export function claudeActivity(root, id, cwd) {
-  if (!/^[a-z0-9-]+$/i.test(id) || !cwd) {
+function claudeTranscript(root, id, cwd) {
+  if (typeof id !== 'string' || !/^[a-z0-9-]+$/i.test(id) || !cwd) {
     return null
   }
 
   const directory = join(root, 'projects')
   const path = join(directory, cwd.replace(/[^a-z0-9]/gi, '-'), id + '.jsonl')
 
-  return readActivity(directory, path, claudeCursors, id, consumeClaude)
+  return { directory, path }
+}
+
+export async function claudeVersion(root, id, cwd) {
+  const transcript = claudeTranscript(root, id, cwd)
+
+  if (!transcript) {
+    return null
+  }
+
+  try {
+    const file = await resolveTranscript(transcript.directory, transcript.path)
+
+    if (!file) {
+      return null
+    }
+
+    const info = await stat(file, { bigint: true })
+
+    return info.isFile() ? [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join(':') : null
+  } catch {
+    return null
+  }
+}
+
+export function claudeActivity(root, id, cwd) {
+  const transcript = claudeTranscript(root, id, cwd)
+
+  if (!transcript) {
+    return null
+  }
+
+  return readActivity(transcript.directory, transcript.path, claudeCursors, id, consumeClaude)
 }
 
 export function activity(root, id, path, turn) {
   return readActivity(join(root, 'sessions'), path, cursors, id, consume, turn)
 }
 
+async function resolveTranscript(directory, path) {
+  const file = await realpath(path)
+
+  return file.startsWith(await realpath(directory) + sep) && file.endsWith('.jsonl') ? file : null
+}
+
 async function readActivity(directory, path, cache, id, consumeRecord, turn) {
   try {
-    const file = await realpath(path)
+    const file = await resolveTranscript(directory, path)
 
-    if (!file.startsWith(await realpath(directory) + sep) || !file.endsWith('.jsonl')) {
+    if (!file) {
       return null
     }
 

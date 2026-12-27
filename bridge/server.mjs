@@ -7,7 +7,7 @@ import { basename, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { promisify } from 'node:util'
 import { fileURLToPath } from 'node:url'
-import { activity, claudeActivity, retainActive } from './activity.mjs'
+import { activity, claudeActivity, claudeVersion, retainActive } from './activity.mjs'
 import { address, deliver } from './delivery.mjs'
 
 const run = promisify(execFile)
@@ -57,9 +57,11 @@ async function claude(lookup = false) {
       active.set(id, claudeActivity(root, id, item.cwd))
     }
 
+    const version = await claudeVersion(root, id, item.cwd)
+
     return {
-      ...session(id, item.cwd, label, pose, item.startedAt, item.name, item.startedAt),
-      canSend: item.kind === 'interactive' && status === 'idle',
+      ...session(id, item.cwd, label, pose, item.startedAt, item.name, [item.startedAt, version]),
+      canSend: version !== null && item.kind === 'interactive' && status === 'idle',
       status,
       activity: pose === 0 ? await active.get(id) : null
     }
