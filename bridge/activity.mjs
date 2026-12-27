@@ -156,7 +156,7 @@ export function activity(root, id, path, turn) {
   return readActivity(join(root, 'sessions'), path, cursors, id, consume, turn)
 }
 
-async function resolveTranscript(directory, path) {
+export async function resolveTranscript(directory, path) {
   const file = await realpath(path)
 
   return file.startsWith(await realpath(directory) + sep) && file.endsWith('.jsonl') ? file : null
