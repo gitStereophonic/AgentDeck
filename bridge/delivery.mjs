@@ -1,10 +1,13 @@
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
+import { constants, open, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { promisify } from 'node:util'
+import { claudeFile, fileVersion } from './activity.mjs'
+import { supportedSlash, typeSlash } from './screen.mjs'
 
 const run = promisify(execFile)
 const relay = join(homedir(), '.codex/skills/claude-relay/scripts/relay.mjs')
@@ -25,6 +28,80 @@ async function sendClaude({ id, cwd }, text) {
   }
 
   return last?.state === 'not_sent' || !rows.length && !child.child.pid ? 'rejected' : 'uncertain'
+}
+
+async function slashReceipt(file, path, initial, id, text) {
+  const deadline = Date.now() + 16000
+  const buffer = Buffer.alloc(2 * 1024 * 1024)
+  let offset = 0
+  let start = 0
+  let context = false
+
+  while (Date.now() < deadline && offset < buffer.length) {
+    const info = await stat(path, { bigint: true })
+
+    if (info.dev !== initial.dev || info.ino !== initial.ino || info.size < initial.size + BigInt(offset)) {
+      return 'uncertain'
+    }
+
+    const { bytesRead } = await file.read(buffer, offset, buffer.length - offset, Number(initial.size) + offset)
+
+    if (!bytesRead) {
+      await sleep(250)
+      continue
+    }
+
+    offset += bytesRead
+    const bytes = buffer.subarray(0, offset)
+    let end
+
+    while ((end = bytes.indexOf(10, start)) !== -1) {
+      const row = JSON.parse(bytes.toString('utf8', start, end))
+      start = end + 1
+
+      if (row.sessionId !== id || row.isSidechain || row.type !== 'system') {
+        continue
+      }
+
+      if (text === '/compact' && row.subtype === 'compact_boundary' && row.compactMetadata?.trigger === 'manual') {
+        return 'compacted'
+      }
+
+      if (text === '/context' && row.subtype === 'local_command' && typeof row.content === 'string') {
+        if (row.content.includes('<command-name>')) {
+          context = row.content.includes('<command-name>/context</command-name>')
+        } else if (context && row.content.includes('<local-command-stdout>')) {
+          return 'context_shown'
+        }
+      }
+    }
+  }
+
+  return 'uncertain'
+}
+
+async function sendSlash({ id, cwd, version, screen }, text, recheck) {
+  const root = process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude')
+  const path = await claudeFile(root, id, cwd)
+  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW)
+
+  try {
+    const initial = await file.stat({ bigint: true })
+
+    if (fileVersion(initial) !== version[1]) {
+      return 'stale'
+    }
+
+    const result = await typeSlash(screen, text, recheck)
+
+    if (result !== 'submitted') {
+      return result
+    }
+
+    return await slashReceipt(file, path, initial, id, text)
+  } finally {
+    await file.close()
+  }
 }
 
 async function sendCodex({ id }, text) {
@@ -76,7 +153,9 @@ export async function deliver(body, resolve) {
     return 'invalid'
   }
 
-  if (agent === 'Claude' && text.trimStart().startsWith('/')) {
+  const slash = agent === 'Claude' && text.trimStart().startsWith('/')
+
+  if (slash && !supportedSlash(text)) {
     return 'unsupported'
   }
 
@@ -97,20 +176,38 @@ export async function deliver(body, resolve) {
   recent.set(requestId, now + 300000)
 
   try {
-    const rows = await resolve(agent)
-    const matches = rows.filter(row => row.key === key && row.revision === revision)
+    const lookup = async () => {
+      const rows = await resolve(agent)
+      const matches = rows.filter(row => row.key === key && (slash || row.revision === revision))
 
-    if (matches.length !== 1) {
+      return matches.length === 1 && matches[0].revision === revision ? matches[0] : null
+    }
+    const target = await lookup()
+
+    if (!target) {
       return 'stale'
     }
 
-    const target = matches[0]
+    if (slash && !target[address]?.screen) {
+      return 'unsupported'
+    }
 
-    if (!target.canSend) {
+    if (!target.canSend || (slash && !target.canSlash)) {
       return 'unavailable'
     }
 
     recent.set(hash, Date.now() + 30000)
+
+    if (slash) {
+      const result = await sendSlash(target[address], text, async () => (await lookup())?.canSlash === true)
+
+      if (result === 'unavailable' || result === 'stale') {
+        recent.delete(hash)
+      }
+
+      return result
+    }
+
     const send = agent === 'Claude' ? sendClaude : sendCodex
 
     return await send(target[address], text)

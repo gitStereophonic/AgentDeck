@@ -11,6 +11,7 @@ import { claudeContext, codexContext } from './context.mjs'
 import { address, deliver } from './delivery.mjs'
 import { startWhisper, transcribe } from './dictation.mjs'
 import { inbox } from './inbox.mjs'
+import { screenTargets } from './screen.mjs'
 
 const run = promisify(execFile)
 const host = '127.0.0.1'
@@ -27,13 +28,19 @@ const pages = new Map([
   ['/app.js', ['app.js', 'text/javascript']]
 ])
 
-function session(id, cwd, label, pose, time, name, version) {
+function session(id, cwd, label, pose, time, name, version, screen = null) {
   const key = createHmac('sha256', salt).update(id).digest('hex').slice(0, 16)
-  const revision = createHmac('sha256', salt).update(JSON.stringify([id, cwd, name, version])).digest('hex')
+  const identity = [id, cwd, name, version]
+
+  if (screen) {
+    identity.push(screen)
+  }
+
+  const revision = createHmac('sha256', salt).update(JSON.stringify(identity)).digest('hex')
   const project = basename(cwd || '') || '—'
 
   return {
-    key, project, revision, [address]: { id, cwd, version },
+    key, project, revision, [address]: { id, cwd, version, screen },
     sessionName: name?.replace(/\s+/g, ' ').trim() || project + ' #' + key.slice(0, 4),
     label, pose, time
   }
@@ -51,7 +58,9 @@ async function claude(lookup = false) {
 
   const root = process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude')
   const active = new Map()
-  const rows = await Promise.all(JSON.parse(stdout).map(async item => {
+  const agents = JSON.parse(stdout)
+  const targets = await screenTargets(agents)
+  const rows = await Promise.all(agents.map(async item => {
     const status = item.status || item.state
     const [label, pose] = labels.get(status) || ['Открыта', 1]
     const id = item.sessionId || item.id
@@ -61,11 +70,15 @@ async function claude(lookup = false) {
     }
 
     const version = await claudeVersion(root, id, item.cwd)
+    const target = targets.get(item.pid)
+    const screen = target ? { pid: item.pid, ...target } : null
+    const canSend = version !== null && item.kind === 'interactive' && status === 'idle'
 
     return {
-      ...session(id, item.cwd, label, pose, item.startedAt, item.name, [item.startedAt, version]),
+      ...session(id, item.cwd, label, pose, item.startedAt, item.name, [item.startedAt, version], screen),
       context: lookup ? null : await claudeContext(root, id, item.cwd),
-      canSend: version !== null && item.kind === 'interactive' && status === 'idle',
+      canSend,
+      canSlash: canSend && Boolean(screen),
       status,
       activity: pose === 0 ? await active.get(id) : null
     }

@@ -1,7 +1,8 @@
 import { execFile } from 'node:child_process'
-import { lstat, mkdir, readdir } from 'node:fs/promises'
-import { homedir } from 'node:os'
+import { constants, lstat, mkdir, mkdtemp, open, readdir, rmdir, unlink } from 'node:fs/promises'
+import { homedir, tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
+import { setTimeout as sleep } from 'node:timers/promises'
 import { promisify } from 'node:util'
 
 const run = promisify(execFile)
@@ -102,4 +103,94 @@ export async function screenTargets(agents) {
   }
 
   return targets
+}
+
+export function supportedSlash(text) {
+  return text === '/compact' || text === '/context'
+}
+
+// Older macOS Screen writes the low byte of each Unicode cell in a hardcopy
+function matchesPrompt(bytes, expected) {
+  const utf8 = bytes.includes('❯')
+  const lines = bytes.toString(utf8 ? 'utf8' : 'latin1').split(/\r?\n/)
+  const border = utf8 ? /^─{10,}$/ : /^\x00{10,}$/
+  const last = lines.findLastIndex(line => border.test(line))
+
+  // A named Claude session puts its title into the top divider
+  const top = lines[last - 2]
+  const bottom = lines[last]
+
+  if (!top || top.length !== bottom.length || !top.startsWith(bottom.slice(0, 3)) || !top.endsWith(bottom[0])) {
+    return false
+  }
+
+  const prompt = utf8 ? /^❯[ \xa0]/ : /^o[ \xa0]/
+
+  return prompt.test(lines[last - 1]) && lines[last - 1].slice(2) === expected
+}
+
+async function checkPrompt(send, expected) {
+  // Stream only the visible window into memory, never persist a terminal log
+  const folder = await mkdtemp(join(tmpdir(), 'deck-'))
+  const pipe = join(folder, 'input')
+  let reader
+
+  try {
+    await run('/usr/bin/mkfifo', ['-m', '600', pipe], { timeout: 1000 })
+    reader = await open(pipe, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW)
+    await send('hardcopy', pipe)
+    const bytes = Buffer.alloc(128 * 1024)
+    let offset = 0
+    const deadline = Date.now() + 750
+
+    while (offset < bytes.length && Date.now() < deadline) {
+      const { bytesRead } = await reader.read(bytes, offset, bytes.length - offset, null)
+        .catch(error => {
+          if (error.code === 'EAGAIN') {
+            return { bytesRead: -1 }
+          }
+
+          throw error
+        })
+
+      if (bytesRead > 0) {
+        offset += bytesRead
+      } else if (bytesRead === 0 && offset) {
+        return matchesPrompt(bytes.subarray(0, offset), expected)
+      } else {
+        await sleep(15)
+      }
+    }
+
+    return false
+  } finally {
+    await reader?.close()
+    await unlink(pipe).catch(() => {})
+    await rmdir(folder)
+  }
+}
+
+export async function typeSlash({ slot }, text, recheck) {
+  if (!supportedSlash(text) || !/^\d+\.deck-[a-f0-9]{20}$/.test(slot)) {
+    return 'unsupported'
+  }
+
+  const env = { ...process.env, SCREENDIR: await screenDirectory() }
+  const send = (action, value) => run(screenProgram, ['-S', slot, '-p', '0', '-X', action, value],
+    { env, timeout: 1000 })
+
+  if (!await checkPrompt(send, '')) {
+    return 'unavailable'
+  }
+
+  await send('stuff', text)
+  await sleep(400)
+
+  if (!await recheck() || !await checkPrompt(send, text)) {
+    return 'uncertain'
+  }
+
+  await send('stuff', '\r')
+
+  return 'submitted'
 }
