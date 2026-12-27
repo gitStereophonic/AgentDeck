@@ -217,16 +217,20 @@ void key(Keyboard_Class& keys, const Keyboard_Class::KeysState& state) {
       index = constrain(index + (prev ? -1 : 1), 0, count - 1);
       started = tick;
     }
-  } else if (c == 'e' || c == 'v') {
+  } else if (c == 'e' || c == 'v' ||
+             (!entries[index].agent && number == pages && Control::actionText(c))) {
     const Row* row = recipient();
 
     if (row) {
       const Entry& item = entries[index];
-      Control::begin(Control::Edit, *row, item.agent);
+      const char* command = Control::actionText(c);
+      Control::begin(command ? Control::Review : Control::Edit, *row, item.agent);
       memcpy(Control::target.project, item.project, sizeof(item.project));
       memcpy(Control::target.title, item.title, sizeof(item.title));
 
-      if (c == 'v') {
+      if (command) {
+        Control::body = command;
+      } else if (c == 'v') {
         Control::record();
       }
     }
@@ -259,7 +263,8 @@ void draw() {
     caption(item.title, 111, 20, 21, tick - started, TFT_WHITE);
     text(String(number) + "/" + pages, 209, 20, muted);
     layout(offset, true);
-    const char* action = recipient() ? "E text  V voice" : item.flags == 1 ? "Answer on Mac" : "Read only";
+    const char* action = recipient() ? !item.agent && number == pages ? "E V  C P B T M S" :
+      "E text  V voice" : item.flags == 1 ? "Answer on Mac" : "Read only";
     text(String("Esc list   ") + action + (pages > 1 ? "   < >" : ""), 120, 121, muted);
 
     return;

@@ -740,7 +740,7 @@ let selected, detail, audio
 let gitOpen = false
 const letterKeys = 'ygdcpbtmansx'
 const numberKeys = '34567890'
-const guarded = new Set(['commit', 'push', 'commit n push', 'post', 'merge', 'отправляй клоду',
+const guarded = new Set(['commit', 'push', 'commit n push', 'post', 'merge', 'delete', 'отправляй клоду',
   '/exit', '/remote-control', '/restart', '/clear', '/compact'])
 
 function needsCheck(command) {

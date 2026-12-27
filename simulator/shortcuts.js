@@ -18,7 +18,7 @@ const profiles = {
     "m": "merge",
     "a": "go ahead",
     "n": "continue",
-    "s": "/context",
+    "s": "delete",
     "x": "/compact"
   },
   "Codex": {
