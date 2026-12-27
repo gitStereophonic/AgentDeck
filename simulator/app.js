@@ -118,6 +118,7 @@ async function poll() {
 
     if (live) {
       refresh()
+      syncInbox()
     }
   }
 
@@ -203,12 +204,13 @@ function openComposer(text = '', agent = agents[selected]) {
 
   draft = {
     live, agent: agent.name, key: agent.key, revision: agent.revision,
+    fromInbox: !!inbox, codex: agent.name === 'Codex',
     stage: text ? 'confirm' : 'edit'
   }
   composer.style.setProperty('--accent', agent.color)
   $('#route').textContent = [live ? 'LIVE' : 'ДЕМО', agent.name, agent.project, agent.key?.slice(0, 6)].filter(Boolean).join(' · ')
   $('#recipient').textContent = agent.sessionName || agent.project
-  $('#channel').textContent = !live ? 'Тренировка без отправки' : selected
+  $('#channel').textContent = !live ? 'Тренировка без отправки' : draft.codex
     ? 'Codex получит текст через очередь. Занятая сессия может прочитать его позже.'
     : 'Claude получит сообщение от другого агента. Оно не даёт разрешений и не запускает slash-команды.'
   message.value = text
@@ -223,18 +225,21 @@ function openComposer(text = '', agent = agents[selected]) {
 }
 
 function renderComposer() {
-  const agent = agents[selected]
+  const agent = draft.live && draft.fromInbox
+    ? lists[draft.codex ? 1 : 0]?.find(row => row.key === draft.key)
+    : agents[selected]
   const editing = draft.stage === 'edit'
   const sending = draft.stage === 'sending'
   const done = draft.stage === 'done'
   const guardedText = needsCheck(message.value.trim())
   let problem = ''
 
-  if (draft.live && (draft.agent !== agent.name || draft.key !== agent.key || draft.revision !== agent.revision)) {
+  if (draft.live && (!agent || draft.key !== agent.key || draft.revision !== agent.revision ||
+      (!draft.fromInbox && draft.agent !== agent.name))) {
     problem = 'Адресат или ход изменился. Скопируй текст и заново выбери сессию'
   } else if (draft.live && !agent.canSend) {
-    problem = selected ? 'Состояние чата неизвестно' : 'Нужна свободная интерактивная сессия Claude'
-  } else if (draft.live && !selected && message.value.trimStart().startsWith('/')) {
+    problem = draft.codex ? 'Состояние чата неизвестно' : 'Нужна свободная интерактивная сессия Claude'
+  } else if (draft.live && !draft.codex && message.value.trimStart().startsWith('/')) {
     problem = results.unsupported
   }
 
@@ -342,6 +347,11 @@ function swapAgents() {
 function reset() {
   preview = null
   inbox = null
+  inboxRequest?.abort()
+  inboxRequest = null
+  inboxStatus = live ? 'Загрузка…' : ''
+  inboxSignature = ''
+  nextInboxPoll = 0
   notices = live ? [] : demoNotices()
   clearTimeout(wifi?.timer)
   wifi = null
@@ -377,7 +387,8 @@ function report() {
   effectsPanel.hidden = live || !!wifi || !!preview || !!inbox
   $('#controls').hidden = !!inbox
   $('#inboxControls').hidden = !inbox
-  $('#inboxButton').hidden = live || !!wifi
+  $('#inboxButton').hidden = !!wifi
+  $('#sessions').hidden = !live || !!wifi || !!inbox
   $('#inboxButton b').textContent = unreadCount() || ''
   $('#controls [data-key="v"]').parentElement.hidden = !localBridge
 
@@ -411,8 +422,6 @@ function report() {
       button.setAttribute('aria-pressed', String(agent.state === index + 9))
     })
   }
-
-  $('#sessions').hidden = !live || !!wifi
 
   if (wifi) {
     caption.textContent = 'WI-FI · ДЕМО'
@@ -486,6 +495,85 @@ function change(state) {
 
 let notices = []
 let inbox = null
+let inboxRequest = null
+let inboxStatus = ''
+let inboxSignature = ''
+let nextInboxPoll = 0
+
+function mergeNotices(items) {
+  const focused = notices[inbox?.index]
+  const history = new Map(notices.map(item => [item.id, item]))
+
+  for (const item of items) {
+    const preview = Array.from(item.body.replace(/\s+/g, ' '))
+    const title = preview.length > 84 ? preview.slice(0, 83).join('') + '…' : preview.join('')
+    history.set(item.id, { ...item, title, read: history.get(item.id)?.read ?? false })
+  }
+
+  notices = [...history.values()].sort((a, b) => b.time - a.time).slice(0, 20)
+
+  if (focused) {
+    const index = notices.findIndex(item => item.id === focused.id)
+    inbox.index = index < 0 ? notices.length - 1 : index
+
+    // Keep the page and its original recipient together while the user reads
+    if (index < 0 || inbox.pages) {
+      notices[inbox.index] = focused
+    }
+  }
+}
+
+async function syncInbox() {
+  if (inboxRequest) {
+    return
+  }
+
+  const signature = JSON.stringify(lists.map(list => list?.map(row => [row.key, row.revision, row.status])))
+
+  if (signature === inboxSignature && performance.now() < nextInboxPoll) {
+    return
+  }
+
+  const controller = new AbortController()
+  inboxRequest = controller
+
+  try {
+    const response = await fetch('/inbox', {
+      headers: { 'X-AgentDeck': '1' },
+      signal: AbortSignal.any([controller.signal, AbortSignal.timeout(6000)])
+    })
+
+    if (!response.ok) {
+      throw new Error()
+    }
+
+    const { items, partial } = await response.json()
+
+    if (controller.signal.aborted) {
+      return
+    }
+
+    mergeNotices(items)
+    inboxStatus = partial ? 'Частично' : ''
+    inboxSignature = signature
+    nextInboxPoll = performance.now() + 6000
+  } catch {
+    if (controller.signal.aborted) {
+      return
+    }
+
+    inboxStatus = 'Нет связи'
+    inboxSignature = ''
+  }
+
+  inboxRequest = null
+  report()
+}
+
+function canReply(item) {
+  return !!item && (!live || !!item.revision && lists[item.agent]?.some(row =>
+    row.key === item.key && row.revision === item.revision && row.canSend))
+}
 
 function demoNotices() {
   const now = Date.now()
@@ -522,18 +610,21 @@ function messagePages(body) {
   const lines = []
   ctx.font = 'bold 11px monospace'
 
-  for (let line of body.split('\n')) {
-    while (ctx.measureText(line).width > 218) {
-      let end = 1
+  for (const paragraph of body.split('\n')) {
+    let line = ''
 
-      while (end < line.length && ctx.measureText(line.slice(0, end + 1)).width <= 218) {
-        end++
+    for (const char of paragraph) {
+      if (line && ctx.measureText(line + char).width > 218) {
+        const split = char === ' ' ? -1 : line.lastIndexOf(' ')
+        lines.push(split > 0 ? line.slice(0, split) : line)
+        line = split > 0 ? line.slice(split + 1) : ''
+
+        if (char === ' ') {
+          continue
+        }
       }
 
-      const split = line.lastIndexOf(' ', end)
-      end = split > 0 ? split : end
-      lines.push(line.slice(0, end))
-      line = line.slice(end).trimStart()
+      line += char
     }
 
     lines.push(line)
@@ -565,6 +656,8 @@ function inboxKey(key) {
     } else {
       inbox = null
     }
+  } else if (!notices.length) {
+    return
   } else if (key === 'Enter' && !inbox.pages) {
     const item = notices[inbox.index]
     item.read = true
@@ -572,7 +665,10 @@ function inboxKey(key) {
     inbox.page = 0
   } else if (key === 'e' && inbox.pages) {
     const item = notices[inbox.index]
-    openComposer('', { ...demo[item.agent], project: item.project, sessionName: item.title })
+
+    if (canReply(item)) {
+      openComposer('', { ...demo[item.agent], ...item, sessionName: item.sessionName || item.title })
+    }
 
     return
   } else {
@@ -606,22 +702,48 @@ function reportInbox() {
   up.setAttribute('aria-label', reading ? 'Предыдущая страница' : 'Предыдущее сообщение')
   down.setAttribute('aria-label', reading ? 'Следующая страница' : 'Следующее сообщение')
   up.disabled = reading ? inbox.page === 0 : inbox.index === 0
-  down.disabled = reading ? inbox.page === inbox.pages.length - 1 : inbox.index === notices.length - 1
-  $('#inboxControls [data-key="Enter"]').hidden = reading
+  down.disabled = !item || (reading ? inbox.page === inbox.pages.length - 1 : inbox.index === notices.length - 1)
+  $('#inboxControls [data-key="Enter"]').hidden = reading || !item
   $('#inboxControls [data-key="e"]').hidden = !reading
+  $('#inboxControls [data-key="e"]').disabled = !canReply(item)
   $('#inboxControls [data-key="Escape"]').textContent = reading ? 'К списку' : 'Закрыть'
-  caption.textContent = 'ВХОДЯЩИЕ · ДЕМО'
+  caption.textContent = 'ВХОДЯЩИЕ · ' + (live ? inboxStatus || 'LIVE' : 'ДЕМО')
   const output = $('output')
   output.dataset.status = ''
   output.dataset.activity = ''
-  output.textContent = [demo[item.agent].name, item.project, item.title].join(' · ')
+  const summary = reading && live ? 'Стр. ' + (inbox.page + 1) + '/' + inbox.pages.length : item?.title
+  const label = item ? [demo[item.agent].name, item.project, item.sessionName, summary].filter(Boolean).join(' · ')
+    : inboxStatus || 'Пока нет ответов'
+  const hint = reading && !canReply(item) ? ' · Только чтение. Ответь в исходном чате' : ''
+  const page = reading ? ' · ' + inbox.pages[inbox.page].join(' ') : ''
+
+  if (output.textContent === label + hint + page) {
+    return
+  }
+
+  output.textContent = label + hint
 
   if (reading) {
     const body = document.createElement('span')
     body.className = 'sr-only'
-    body.textContent = ' · ' + inbox.pages[inbox.page].join(' ')
+    body.textContent = page
     output.append(body)
   }
+}
+
+function fitInbox(value, width, size = 10) {
+  ctx.font = 'bold ' + size + 'px monospace'
+  let line = ''
+
+  for (const char of value) {
+    if (ctx.measureText(line + char + '…').width > width) {
+      return line + '…'
+    }
+
+    line += char
+  }
+
+  return line
 }
 
 function drawInbox() {
@@ -633,20 +755,29 @@ function drawInbox() {
   if (inbox.pages) {
     const item = notices[inbox.index]
     const agent = demo[item.agent]
-    text('‹ ' + agent.name + ' / ' + item.project, 6, 13, agent.color, 11, 'left')
+    text(fitInbox('‹ ' + agent.name + ' / ' + item.project, 168, 11), 6, 13, agent.color, 11, 'left')
     text((inbox.page + 1) + '/' + inbox.pages.length, 232, 13, muted, 10, 'right')
 
     for (const [index, line] of inbox.pages[inbox.page].entries()) {
       text(line, 8, 31 + index * 13, '#f2f5ff', 11, 'left')
     }
 
-    text('ESC список   E ответить' + (inbox.pages.length > 1 ? '   ← →' : ''), 120, 130, muted)
+    const action = canReply(item) ? 'E ответить' : 'Только чтение'
+    text('ESC список   ' + action + (inbox.pages.length > 1 ? '   ← →' : ''), 120, 130, muted)
 
     return
   }
 
   const unread = unreadCount()
   text('‹ Входящие', 6, 13, '#fff', 11, 'left')
+
+  if (!notices.length) {
+    text(inboxStatus || 'Пока нет ответов', 120, 70, muted, 11)
+    text('Esc выход', 120, 130, muted)
+
+    return
+  }
+
   text(unread ? 'Новых ' + unread : 'Прочитано', 117, 13, '#83f6cd')
   text((inbox.index + 1) + '/' + notices.length, 232, 13, muted, 10, 'right')
   const first = firstVisible()
@@ -655,7 +786,9 @@ function drawInbox() {
     const y = 20 + row * 32
     const active = first + row === inbox.index
     const agent = demo[item.agent]
-    const minutes = Math.floor((Date.now() - item.time) / 60000)
+    const minutes = Math.max(0, Math.floor((Date.now() - item.time) / 60000))
+    const age = minutes >= 1440 ? Math.floor(minutes / 1440) + ' д'
+      : minutes >= 60 ? Math.floor(minutes / 60) + ' ч' : minutes ? minutes + ' мин' : 'сейчас'
 
     if (active) {
       box(0, y, 240, 31, '#293859')
@@ -667,14 +800,14 @@ function drawInbox() {
     }
 
     text(agent.name, 21, y + 12, agent.color, 10, 'left')
-    text(item.project, 67, y + 12, muted, 10, 'left')
+    text(fitInbox(item.project, item.question ? 60 : 115), 67, y + 12, muted, 10, 'left')
 
     if (item.question) {
       text('ВОПРОС', 150, y + 12, '#ffe574', 9)
     }
 
-    text(minutes ? minutes + ' мин' : 'сейчас', 233, y + 12, muted, 9, 'right')
-    text(item.title, 21, y + 26, item.read ? muted : '#fff', 11, 'left')
+    text(age, 233, y + 12, muted, 9, 'right')
+    text(fitInbox(item.title, 213, 11), 21, y + 26, item.read ? muted : '#fff', 11, 'left')
   }
 
   text('↑↓ выбор   Enter читать   Esc выход', 120, 130, muted)
@@ -877,7 +1010,7 @@ function press(key) {
     return
   }
 
-  if (!live && (inbox || key === 'i')) {
+  if (inbox || key === 'i') {
     inboxKey(key)
 
     return
@@ -1071,8 +1204,12 @@ canvas.onclick = event => {
     } else if (inbox.pages) {
       press(x < 80 ? ';' : 'Enter')
     } else if (y < 116) {
-      inbox.index = firstVisible() + Math.floor((y - 20) / 32)
-      press('Enter')
+      const index = firstVisible() + Math.floor((y - 20) / 32)
+
+      if (notices[index]) {
+        inbox.index = index
+        press('Enter')
+      }
     }
 
     return
@@ -1082,7 +1219,7 @@ canvas.onclick = event => {
     return
   }
 
-  if (!live && event.offsetY < canvas.clientHeight * 16 / 135) {
+  if (event.offsetY < canvas.clientHeight * 16 / 135) {
     press('i')
 
     return
@@ -1351,18 +1488,17 @@ function draw() {
   text('AGENT DECK', 6, 12, '#fff', 10, 'left')
   text(live ? (lists[selected] ? 'LIVE' : 'OFF') : 'DEMO', 94, 12, '#959ccc', 9)
 
-  if (!live) {
-    const color = unreadCount() ? '#85f3cc' : '#959ccc'
-    box(125, 4, 12, 8, color)
-    box(126, 5, 10, 6, '#0c1124')
+  const unread = unreadCount()
+  const color = unread ? '#85f3cc' : '#959ccc'
+  box(125, 4, 12, 8, color)
+  box(126, 5, 10, 6, '#0c1124')
 
-    for (let offset = 0; offset < 5; offset++) {
-      box(126 + offset, 5 + offset, 1, 1, color)
-      box(135 - offset, 5 + offset, 1, 1, color)
-    }
-
-    text(unreadCount(), 142, 12, color, 10, 'left')
+  for (let offset = 0; offset < 5; offset++) {
+    box(126 + offset, 5 + offset, 1, 1, color)
+    box(135 - offset, 5 + offset, 1, 1, color)
   }
+
+  text(unread, 142, 12, color, 10, 'left')
 
   text(new Date().toTimeString().slice(0, 5), 198, 12)
   box(220, 5, 14, 7, '#66edc4')
