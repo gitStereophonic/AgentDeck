@@ -34,6 +34,19 @@ node bridge/cardputer.mjs "$(ipconfig getifaddr en0)"
 
 Если локальная сеть подключена через другой интерфейс, подставь его имя вместо `en0`. После смены подсети перезапусти второй процесс. Для остановки каждого процесса нажми Ctrl+C в его терминале
 
+### Claude Code в GNU Screen
+
+На Mac с Node.js 24 и Claude Code запусти из корня AgentDeck
+
+```sh
+mkdir -p "$HOME/.local/bin"
+ln -s "$PWD/bin/deck-claude" "$HOME/.local/bin/deck-claude"
+```
+
+Каталог `~/.local/bin` должен быть в `PATH`. В терминале Warp перейди в нужный проект и выполни `deck-claude` вместо `claude`. Аргументы передаются Claude Code, например `deck-claude --name "Review"`. Чтобы продолжить уже открытый чат, сначала закрой его в Claude и запусти `deck-claude --resume`
+
+Каждый запуск создаёт отдельную сессию системного GNU Screen с одним окном. Не меняй его имя и не открывай в нём другие окна. Заверши Claude через `/exit`. Если отключился от Screen через Ctrl+A, D, найди адрес командой `SCREENDIR="$HOME/.local/share/agentdeck/screen" screen -ls` и подключись через `SCREENDIR="$HOME/.local/share/agentdeck/screen" screen -r АДРЕС`
+
 ## Удалённое подключение через Tailscale Funnel
 
 По умолчанию ADV работает в локальной сети. Для работы за её пределами нужен включённый Mac с доступом в интернет, двумя процессами AgentDeck и [Tailscale Funnel](https://tailscale.com/docs/features/tailscale-funnel). Клиент Tailscale на ADV не нужен
