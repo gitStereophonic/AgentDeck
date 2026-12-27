@@ -31,6 +31,14 @@ int recipient() {
   return replyAgent < 0 ? selected : replyAgent;
 }
 
+bool claudeSlash() {
+  return !recipient() && body.length() && body.c_str()[strspn(body.c_str(), " ")] == '/';
+}
+
+bool slashDone() {
+  return notice == "compacted" || notice == "context_shown";
+}
+
 const Row* liveRow(int agent, const uint8_t* key) {
   const Agent& a = agents[agent];
 
@@ -89,7 +97,7 @@ void result(const String& value) {
 
   notice = value;
 
-  if (notice == "delivered" || notice == "queued") {
+  if (notice == "delivered" || notice == "queued" || slashDone()) {
     body = "";
   }
 
@@ -505,8 +513,8 @@ bool key(Keyboard_Class& keys, const Keyboard_Class::KeysState& state) {
 
       if (next < int(body.length())) {
         offset = next;
-      } else if (!recipient() && body.startsWith("/")) {
-        result("Slash unavailable via relay");
+      } else if (claudeSlash() && body != "/context" && body != "/compact") {
+        result("Only /context and /compact");
       } else {
         page = Confirm;
       }
@@ -593,7 +601,8 @@ void draw() {
     bool confirm = page == Confirm;
     uint16_t border = confirm ? TFT_RED : color;
     screen.drawRect(3, 42, 234, 73, border);
-    text(confirm ? "SEND TO THIS SESSION?" : page == Edit ? (russian ? "EDIT RU" : "EDIT EN") : "REVIEW",
+    const char* prompt = claudeSlash() ? "RUN IN DECK-CLAUDE?" : "SEND TO THIS SESSION?";
+    text(confirm ? prompt : page == Edit ? (russian ? "EDIT RU" : "EDIT EN") : "REVIEW",
          120, 46, border);
 
     const int next = layoutPage(offset, true);
@@ -605,7 +614,7 @@ void draw() {
     } else if (page == Edit) {
       hint = "TAB EN/RU  Enter next  Fn+Esc cancel";
     } else if (confirm) {
-      hint = "Y send  Del edit  Esc cancel";
+      hint = claudeSlash() ? "Y run  Del edit  Esc cancel" : "Y send  Del edit  Esc cancel";
     } else {
       hint = next < int(body.length()) ? "Enter more  Esc cancel" : "Enter confirm  Del edit  Esc cancel";
     }
@@ -613,16 +622,29 @@ void draw() {
     drawRecording();
     hint = capture == Capture::Live ? "V / Enter stop   Esc discard" : "Esc discard";
   } else if (page == Result) {
-    text(notice, 120, 72, notice == "delivered" ? color : TFT_YELLOW);
+    String label = notice;
+
+    if (notice == "compacted") {
+      label = "Context compacted";
+    } else if (notice == "context_shown") {
+      label = "See context on Mac";
+    } else if (claudeSlash() && notice == "unsupported") {
+      label = "Use deck-claude on Mac";
+    } else if (claudeSlash() && notice == "unavailable") {
+      label = "Need idle Claude + empty input";
+    }
+
+    text(label, 120, 72, notice == "delivered" || slashDone() ? color : TFT_YELLOW);
 
     if (body.length() && (notice == "uncertain" || notice == "duplicate" || notice.startsWith("Unknown") ||
                           notice.startsWith("Bad reply"))) {
       text("Check chat before retrying", 120, 90, TFT_YELLOW);
     }
 
-    hint = body.length() ? "Del edit  Esc discard" : "Any key closes - check chat";
+    hint = body.length() ? "Del edit  Esc discard" : slashDone() ? "Any key closes" : "Any key closes - check chat";
   } else {
-    text(page == Recognizing ? "Transcribing on Mac..." : "Sending once...", 120, 70, color);
+    const char* progress = claudeSlash() ? "Waiting for Claude..." : "Sending once...";
+    text(page == Recognizing ? "Transcribing on Mac..." : progress, 120, 70, color);
   }
 
   text(hint, 120, 121, 0xb59c);
