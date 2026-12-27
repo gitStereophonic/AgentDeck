@@ -1,7 +1,7 @@
 #pragma once
 
 namespace Control {
-enum Page { Closed, Menu, Edit, Review, Confirm, Recording, Sending, Recognizing, Result, Probe };
+enum Page { Closed, Menu, Edit, Review, Confirm, CloseReview, CloseConfirm, Recording, Sending, Recognizing, Result, Probe };
 Page page = Closed;
 bool verified, probed;
 Row target;
@@ -10,7 +10,7 @@ WiFiClient local;
 WiFiClientSecure secure;
 WiFiClient* link = &local;
 String body, notice;
-bool numeric, russian;
+bool numeric, russian, closing;
 enum class Capture { Live, Tail, Draining };
 Capture capture;
 constexpr int tailMs = 300;
@@ -132,20 +132,42 @@ bool transmit(int length, uint32_t seq) {
   return DeckWire::send(*link, gcm, aad, frame, clear, length, seq);
 }
 
-void sendText() {
+bool closeReady() {
+  return selected == Alerts::Claude && replyAgent < 0 && sameTarget() &&
+    agents[selected].rows[agents[selected].index].state == Alerts::Idle &&
+    int32_t(millis() - deadline) < 0;
+}
+
+void submit() {
+  if (closing && !closeReady()) {
+    result("Close cancelled");
+
+    return;
+  }
+
   if (!connectMac()) {
     result("Offline or stale - not sent");
 
     return;
   }
 
-  clear[0] = 1;
+  if (closing && !closeReady()) {
+    result("Close cancelled");
+
+    return;
+  }
+
+  clear[0] = closing ? 13 : 1;
   clear[1] = recipient();
   memcpy(clear + 2, target.key, 8);
   memcpy(clear + 10, target.revision, 8);
-  memcpy(clear + 18, body.c_str(), body.length());
+  const int length = closing ? 0 : body.length();
 
-  if (!transmit(18 + body.length(), 0)) {
+  if (length) {
+    memcpy(clear + 18, body.c_str(), length);
+  }
+
+  if (!transmit(18 + length, 0)) {
     result("Unknown - check chat");
 
     return;
@@ -374,6 +396,12 @@ void update() {
     return;
   }
 
+  if ((page == CloseReview || page == CloseConfirm) && !closeReady()) {
+    result("Close cancelled");
+
+    return;
+  }
+
   if (page == Recording) {
     streamAudio();
 
@@ -419,6 +447,7 @@ void begin(Page next, const Row& row, int reply = -1) {
   replyAgent = reply;
   started = tick;
   numeric = russian = false;
+  closing = next == CloseReview;
   body = "";
   offset = 0;
   page = next;
@@ -476,10 +505,23 @@ bool key(Keyboard_Class& keys, const Keyboard_Class::KeysState& state) {
     return true;
   }
 
-  if (page != Closed && (back || page == Result)) {
+  if (page != Closed && (back || page == Result || (closing && state.del))) {
     closeLink();
     page = Closed;
+    closing = false;
     body = "";
+
+    return true;
+  }
+
+  if (page == CloseReview || page == CloseConfirm) {
+    if (!closeReady()) {
+      result("Close cancelled");
+    } else if (single && state.enter && page == CloseReview) {
+      page = CloseConfirm;
+    } else if (single && c == 'y' && page == CloseConfirm) {
+      submit();
+    }
 
     return true;
   }
@@ -519,7 +561,7 @@ bool key(Keyboard_Class& keys, const Keyboard_Class::KeysState& state) {
         page = Confirm;
       }
     } else if (single && c == 'y' && page == Confirm && sameTarget()) {
-      sendText();
+      submit();
     }
 
     return true;
@@ -538,7 +580,20 @@ bool key(Keyboard_Class& keys, const Keyboard_Class::KeysState& state) {
     if (page == Menu && c == 'k') {
       page = Closed;
     } else if (linked && agents[selected].count && (page == Closed || sameTarget())) {
-      begin(c == 'k' ? Menu : c == 'e' ? Edit : Review, agents[selected].rows[agents[selected].index]);
+      const Row& row = agents[selected].rows[agents[selected].index];
+
+      if (command && selected == Alerts::Claude && c == '3' && !strcmp(shortcuts[selected][found - macroKeys], "/exit")) {
+        begin(CloseReview, row);
+        deadline = millis() + 30000;
+
+        if (row.state != Alerts::Idle) {
+          result("Close requires idle Claude");
+        }
+
+        return true;
+      }
+
+      begin(c == 'k' ? Menu : c == 'e' ? Edit : Review, row);
 
       if (c == 'v') {
         record();
@@ -593,10 +648,20 @@ void draw() {
     for (int i = 0; i < count; i++) {
       int index = first + i, x = 59 + (i % 2) * 120, y = 44 + (i / 2) * 12;
       text(String(char(toupper(macroKeys[index]))), x - 49, y, color);
-      caption(shortcuts[selected][index], x + 7, y, 16, tick - started, TFT_WHITE);
+      const char* command = shortcuts[selected][index];
+      const bool exitKey = !selected && macroKeys[index] == '3' && !strcmp(command, "/exit");
+      caption(exitKey ? "Close Claude" : command, x + 7, y, 16, tick - started, exitKey ? TFT_YELLOW : TFT_WHITE);
     }
 
     hint = !valid ? "Session changed - Esc" : selected ? "E text  V voice  Esc back" : "SPACE page  E text  V voice  Esc";
+  } else if (page == CloseReview || page == CloseConfirm) {
+    const bool confirm = page == CloseConfirm;
+    const uint16_t border = confirm ? TFT_RED : TFT_YELLOW;
+    screen.drawRect(3, 42, 234, 73, border);
+    text(confirm ? "CLOSE THIS SESSION?" : "CLOSE CLAUDE", 120, 49, border);
+    text("Saved history stays on Mac", 120, 68, TFT_WHITE);
+    text("Unsent text may be lost", 120, 87, TFT_YELLOW);
+    hint = confirm ? "Y close   Esc cancel" : "Enter next   Esc cancel";
   } else if (page == Edit || page == Review || page == Confirm) {
     bool confirm = page == Confirm;
     uint16_t border = confirm ? TFT_RED : color;
@@ -624,7 +689,21 @@ void draw() {
   } else if (page == Result) {
     String label = notice;
 
-    if (notice == "compacted") {
+    if (closing) {
+      if (notice == "closed") {
+        label = "Claude session closed";
+      } else if (notice == "busy") {
+        label = "Claude busy - not closed";
+      } else if (notice == "stale") {
+        label = "Chat changed - not closed";
+      } else if (notice == "unavailable" || notice == "unsupported") {
+        label = "Cannot close this session";
+      } else if (notice == "invalid") {
+        label = "Update AgentDeck on Mac";
+      } else if (notice == "duplicate" || notice == "uncertain") {
+        label = "Check session on Mac";
+      }
+    } else if (notice == "compacted") {
       label = "Context compacted";
     } else if (notice == "context_shown") {
       label = "See context on Mac";
@@ -634,16 +713,16 @@ void draw() {
       label = "Need idle Claude + empty input";
     }
 
-    text(label, 120, 72, notice == "delivered" || slashDone() ? color : TFT_YELLOW);
+    text(label, 120, 72, notice == "delivered" || notice == "closed" || slashDone() ? color : TFT_YELLOW);
 
     if (body.length() && (notice == "uncertain" || notice == "duplicate" || notice.startsWith("Unknown") ||
                           notice.startsWith("Bad reply"))) {
       text("Check chat before retrying", 120, 90, TFT_YELLOW);
     }
 
-    hint = body.length() ? "Del edit  Esc discard" : slashDone() ? "Any key closes" : "Any key closes - check chat";
+    hint = body.length() ? "Del edit  Esc discard" : closing || slashDone() ? "Any key closes" : "Any key closes - check chat";
   } else {
-    const char* progress = claudeSlash() ? "Waiting for Claude..." : "Sending once...";
+    const char* progress = closing ? "Closing Claude..." : claudeSlash() ? "Waiting for Claude..." : "Sending once...";
     text(page == Recognizing ? "Transcribing on Mac..." : progress, 120, 70, color);
   }
 
