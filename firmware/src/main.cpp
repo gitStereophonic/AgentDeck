@@ -103,6 +103,9 @@ bool loadSessions(const uint8_t* data, int length) {
   return true;
 }
 
+#include "control.h"
+#include "diagnostics.h"
+
 void pollMac() {
   uint32_t now = millis();
   static uint32_t localSince;
@@ -110,6 +113,7 @@ void pollMac() {
   if (!WiFi.isConnected()) {
     Remote::enable(false);
     linked = pending = false;
+    Diagnostics::badFrame = false;
 
     if (listening) {
       udp.stop();
@@ -139,10 +143,9 @@ void pollMac() {
 
     if (pending && n == size && n >= 34 && n <= sizeof(packet) &&
         !mbedtls_gcm_auth_decrypt(&gcm, n - 28, packet, 12, request, 32, packet + n - 16, 16,
-                                  packet + 12, plain) && loadSessions(plain, n - 28)) {
+                                  packet + 12, plain) && Diagnostics::accept(plain, n - 28, millis(), sent)) {
       pending = false;
       macIP = source;
-      received = now;
 
       if (!linked || Remote::active) {
         Serial.println("DECK local");
@@ -157,12 +160,12 @@ void pollMac() {
     Remote::enable(true);
     static Remote::Snapshot snapshot;
 
-    if (Remote::take(snapshot) && loadSessions(snapshot.data, snapshot.size)) {
+    if (Remote::take(snapshot) &&
+        Diagnostics::accept(snapshot.data, snapshot.size, snapshot.at, snapshot.started)) {
       if (!linked) {
         Serial.println("DECK remote");
       }
 
-      received = snapshot.at;
       Remote::active = linked = true;
     }
   }
@@ -180,7 +183,6 @@ void pollMac() {
   }
 }
 
-#include "control.h"
 #include "inbox.h"
 #include "session_picker.h"
 void draw();
@@ -225,10 +227,27 @@ void keyboard() {
     return;
   }
 
+  if (Diagnostics::active) {
+    if (count == 1 && (keys.isKeyPressed('h') || keys.isKeyPressed('`') || state.del)) {
+      Diagnostics::active = false;
+    } else if (count == 1 && keys.isKeyPressed('w')) {
+      Diagnostics::active = false;
+      WifiMenu::scan();
+    }
+
+    return;
+  }
+
   Agent& agent = agents[selected];
 
   if (Inbox::page != Inbox::Closed && Control::page == Control::Closed) {
     Inbox::key(keys, state);
+
+    return;
+  }
+
+  if (count == 1 && keys.isKeyPressed('h') && (Control::page == Control::Closed || Control::page == Control::Probe)) {
+    Diagnostics::active = true;
 
     return;
   }
@@ -473,6 +492,8 @@ void draw() {
     Inbox::draw();
   } else if (SessionPicker::active) {
     SessionPicker::draw();
+  } else if (Diagnostics::active) {
+    Diagnostics::draw();
   } else {
     Settings::indicator();
     const int unread = Inbox::unread();
@@ -544,8 +565,8 @@ void draw() {
     if (Ota::available()) {
       text("U  UPDATE AVAILABLE", 120, 120, TFT_YELLOW);
     } else {
-      text(!WiFi.isConnected() ? "W: Wi-Fi setup   2.4 GHz" : !linked ? Remote::hint() :
-         detail ? "ESC back   L list   Z sleep   O setup" : "L list  I inbox  K keys  E/V  O setup",120,120,muted);
+      text(!WiFi.isConnected() ? "W Wi-Fi setup   2.4 GHz   H link" : !linked ? Remote::hint() :
+         detail ? "Esc back  L list  Z sleep  H link" : "L list  I inbox  K keys  O cfg  H link",120,120,muted);
     }
   }
 

@@ -298,29 +298,185 @@ function showPicker() {
     : 'Claude Code · статус и время запуска в списке · на экране примерная активность'
 }
 
+let bridgeProbe
+let diagnostics = false
+let scenario = 0
+
+const connections = [
+  {
+    name: 'Кафе', route: 'REMOTE', rssi: -67, funnel: 'Подключён', ms: 184,
+    hint: 'ADV получает статусы через Funnel. Ответ Mac включает время обработки запроса'
+  },
+  {
+    name: 'Дома', route: 'LOCAL', rssi: -46, funnel: 'В резерве', ms: 23,
+    hint: 'Mac отвечает по локальной сети. Funnel остаётся в резерве'
+  },
+  {
+    name: 'Слабый Wi-Fi', route: 'REMOTE', rssi: -83, funnel: 'Подключён', ms: 1120,
+    hint: 'Сигнал слабый. Подойди ближе к точке доступа и проверь время ответа ещё раз'
+  },
+  {
+    name: 'Сверка часов', route: 'FIND MAC', rssi: -55, funnel: 'Сверка часов',
+    hint: 'ADV ждёт синхронизации времени для проверки сертификата. Если ожидание затянулось, попробуй другую сеть'
+  },
+  {
+    name: 'Сбой Funnel', route: 'FIND MAC', rssi: -58, funnel: 'Сбой соединения', age: 17,
+    hint: 'Не удалось установить соединение. Проверь доступ в интернет и состояние Funnel на Mac'
+  },
+  {
+    name: 'Нет ответа', route: 'FIND MAC', rssi: -62, funnel: 'Нет ответа Bridge', age: 43,
+    hint: 'Туннель открылся, но Bridge не ответил. Проверь службу Cardputer на Mac'
+  },
+  {
+    name: 'Канал команд', route: 'LOCAL', rssi: -51, funnel: 'В резерве', ms: 34, failed: true,
+    hint: 'Статусы приходят, но проверка канала команд не прошла. Проверь службу Cardputer и доступ по локальной сети'
+  },
+  {
+    name: 'Без Wi-Fi', route: 'NO WI-FI', funnel: 'В резерве',
+    hint: 'Нет подключения к точке доступа. На ADV нажми W и выбери сеть 2,4 ГГц'
+  }
+]
+
+function connectionKey(key) {
+  if (!diagnostics) {
+    diagnostics = true
+  } else if (['Escape', 'Backspace', 'h'].includes(key)) {
+    diagnostics = false
+  } else if (!live && (key === ',' || key === '/')) {
+    scenario = (scenario + connections.length + (key === '/' ? 1 : -1)) % connections.length
+  } else if (!live && key === 'w') {
+    diagnostics = false
+    wifiScreen('scan')
+
+    return
+  } else {
+    return
+  }
+
+  report()
+}
+
+function reportConnection() {
+  const sample = connections[scenario]
+  caption.textContent = live ? 'СВЯЗЬ · LIVE' : 'СВЯЗЬ · ДЕМО'
+  $('#connectionControls div').hidden = live
+  $('#connectionCase').textContent = (scenario + 1) + '/' + connections.length + ' · ' + sample.name
+  const hint = live ? 'Здесь измеряется ответ Bridge браузеру. Уровень Wi-Fi, Funnel и канал команд устройства проверяй на ADV клавишей H' : sample.hint
+
+  if ($('output').textContent !== hint) {
+    $('output').textContent = hint
+  }
+}
+
+function connectionAge(seconds) {
+  if (seconds == null) {
+    return 'Нет данных'
+  }
+
+  if (seconds < 60) {
+    return seconds + ' с назад'
+  }
+
+  return seconds < 3600 ? Math.floor(seconds / 60) + ' мин назад' : Math.floor(seconds / 3600) + ' ч назад'
+}
+
+function drawConnection() {
+  const mint = '#64ffcf'
+  const muted = '#b2bfdc'
+  const yellow = '#ffda79'
+  const red = '#ff8989'
+  const blue = '#8cc7ff'
+  const sample = connections[scenario]
+  const { last, ms, error } = bridgeProbe
+  const age = last == null ? null : Math.floor((performance.now() - last) / 1000)
+  const fresh = last != null && performance.now() - last <= 6500
+  const online = live ? fresh && !error : sample.ms != null
+  const route = live ? 'BROWSER' : sample.route
+  const color = online ? mint : !live && !sample.rssi ? red : yellow
+
+  function line(index, label, value, ink) {
+    const y = 30 + index * 16
+    text(label, 9, y, muted, 11, 'left')
+    text(value, 231, y, ink, 11, 'right')
+  }
+
+  box(0, 0, 240, 135, '#0d1325')
+  box(0, 0, 240, 18, '#1e2943')
+  text('ДИАГНОСТИКА', 9, 13, '#fff', 11, 'left')
+  box(157, 7, 4, 4, color)
+  text(route, 198, 13, color, 11)
+
+  if (live) {
+    const status = error || (online ? 'На связи' : last == null ? 'Ожидание' : 'Устарел')
+    line(0, 'Канал', 'HTTP на Mac', blue)
+    line(1, 'Bridge', status, online ? mint : yellow)
+
+    for (const [i, id] of [1, 0].entries()) {
+      const rows = lists[id]
+      const count = !online ? '—' : rows ? String(rows.length) : 'Недоступен'
+      line(i + 2, demo[id].name, count, !online ? muted : rows ? mint : yellow)
+    }
+  } else {
+    const signal = sample.rssi
+    line(0, 'Wi-Fi', signal ? signal + ' dBm' : 'Нет сети', !signal ? red : signal < -75 ? yellow : mint)
+
+    if (signal) {
+      for (let i = 0; i < 4; i++) {
+        box(120 + i * 6, 29 - i * 2, 4, 2 + i * 2, signal >= -90 + i * 12 ? mint : '#415574')
+      }
+    }
+
+    line(1, 'Funnel', sample.funnel, !signal || route === 'LOCAL' ? muted : online ? mint : yellow)
+    const bridge = online ? 'На связи' : sample.age ? 'Устарел' : signal ? 'Ожидание' : '—'
+    const control = !online ? '—' : sample.failed ? 'Сбой' : route === 'REMOTE' ? 'Через Funnel' : 'Проверен'
+    line(2, 'Bridge', bridge, online ? mint : muted)
+    line(3, 'Канал команд', control, sample.failed ? red : online ? mint : muted)
+  }
+
+  line(4, 'Ответ Mac', online ? (live ? ms : sample.ms) + ' мс' : '—', online ? blue : muted)
+  line(5, 'Обновлено', connectionAge(live ? age : online ? 0 : sample.age), online ? '#fff' : muted)
+  box(0, 116, 240, 19, '#1e2943')
+  text(live ? 'Браузер → Bridge     Esc назад' : 'Демо   ← → сценарий   Esc назад', 120, 129, muted, 10)
+}
+
 async function poll() {
   const started = performance.now()
+  const probe = bridgeProbe
 
   if (live && !document.hidden) {
     try {
       const response = await fetch('/sessions', {
         headers: { 'X-AgentDeck': '1' }, signal: AbortSignal.timeout(6000)
       })
-      const data = await response.json()
 
-      if (!Array.isArray(data) || data.length !== 2) {
-        throw new Error()
+      if (!response.ok) {
+        throw new Error('HTTP ' + response.status)
       }
 
-      if (live) {
+      const data = await response.json()
+
+      const validList = list => list === null || (Array.isArray(list) && list.every(row => row?.key))
+
+      if (!Array.isArray(data) || data.length !== 2 || !data.every(validList)) {
+        throw new SyntaxError()
+      }
+
+      if (live && probe === bridgeProbe) {
+        probe.last = performance.now()
+        probe.ms = Math.round(probe.last - started)
+        probe.error = ''
         observeAlerts(data)
         lists = data
       }
-    } catch {
-      lists = [null, null]
+    } catch (error) {
+      if (live && probe === bridgeProbe) {
+        probe.error = error instanceof SyntaxError ? 'Формат ответа' :
+          /^HTTP \d{3}$/.test(error.message) ? error.message : 'Нет ответа'
+        lists = [null, null]
+      }
     }
 
-    if (live) {
+    if (live && probe === bridgeProbe) {
       refresh()
       syncInbox()
     }
@@ -336,6 +492,8 @@ picker.onchange = () => {
 }
 
 function setMode() {
+  bridgeProbe = { last: null, ms: null, error: '' }
+  lists = [[], []]
   mode.textContent = live ? 'В демо' : 'К сессиям'
   $('#sessions').hidden = !live
   $('#step').textContent = live ? 'Сессия' : 'Состояние'
@@ -804,6 +962,8 @@ function swapAgents() {
 
 function reset() {
   panel = null
+  diagnostics = false
+  scenario = 0
   asleep = false
   lastInput = performance.now()
   updateScreen()
@@ -844,10 +1004,12 @@ function report() {
     preview = null
   }
 
-  const blocked = asleep || !!panel
+  const blocked = asleep || !!panel || diagnostics
   effectsPanel.hidden = blocked || live || !!wifi || !!preview || !!inbox || !!sessionMenu
   $('#controls').hidden = blocked || !!inbox || !!sessionMenu
   $('#settingsControls').hidden = asleep || !panel
+  $('#connectionControls').hidden = asleep || !diagnostics
+  $('#connectionButton').hidden = !!wifi || !!preview
   $('#wakeControls').hidden = !asleep
   $('#demoAlert').hidden = live
   $('#settingsButton').hidden = !!wifi || !!preview
@@ -885,6 +1047,9 @@ function report() {
     if (asleep) {
       caption.textContent = 'ЭКРАН ВЫКЛ'
       $('output').textContent = 'Любая клавиша включит экран без выполнения команды'
+    } else if (diagnostics) {
+      reportConnection()
+      drawConnection()
     } else {
       reportSettings()
       drawSettings()
@@ -1490,6 +1655,12 @@ function press(key) {
     return
   }
 
+  if (diagnostics || (key === 'h' && !panel && !wifi && !inbox && !sessionMenu && !preview)) {
+    connectionKey(key)
+
+    return
+  }
+
   if (panel || (key === 'o' && !wifi && !inbox && !sessionMenu && !preview)) {
     settingsKeypress(key)
 
@@ -1707,6 +1878,16 @@ document.addEventListener('click', event => {
 })
 canvas.onclick = event => {
   if (wake()) {
+    return
+  }
+
+  if (diagnostics) {
+    if (event.offsetY >= canvas.clientHeight * 116 / 135) {
+      press('Escape')
+    } else if (!live) {
+      press(event.offsetX < canvas.clientWidth / 2 ? ',' : '/')
+    }
+
     return
   }
 
@@ -2011,6 +2192,12 @@ function draw() {
     return
   }
 
+  if (diagnostics) {
+    drawConnection()
+
+    return
+  }
+
   if (panel) {
     drawSettings()
 
@@ -2126,7 +2313,7 @@ function draw() {
   }
 
   box(0, 117, 240, 18, '#222b46')
-  const hint = detail ? 'ESC назад   L сессии   Z сон   O меню' : 'L сессии  I входящие  K команды  O меню'
+  const hint = detail ? 'Esc назад   L сессии   Z сон   H связь' : 'L чаты  I входящие  K меню  H связь'
   text(!live && agent.state === 2 ? 'Тесты?   Y да    N нет' : hint, 120, 130, '#d3dbfb', 10)
 }
 
@@ -2139,7 +2326,7 @@ setMode()
 
 if (offlineDemo) {
   const start = document.documentElement.dataset.offline
-  press(start === 'settings' ? 'o' : start === 'sessions' ? 'l' : 'i')
+  press(start === 'connection' ? 'h' : start === 'settings' ? 'o' : start === 'sessions' ? 'l' : 'i')
 }
 
 if (live) {

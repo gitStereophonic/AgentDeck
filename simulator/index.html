@@ -27,6 +27,7 @@
       <button id="inboxButton" data-key="i" hidden><kbd>I</kbd> Входящие <b></b></button>
       <button id="settingsButton" data-key="o"><kbd>O</kbd> Настройки</button>
       <button id="sleepButton" data-key="z"><kbd>Z</kbd> Погасить</button>
+      <button id="connectionButton" data-key="h"><kbd>H</kbd> Связь</button>
       <span><button data-key="ArrowLeft">←</button><button data-key="ArrowRight">→</button> Агент</span>
       <span><button data-key="Enter">Enter</button> <span id="enterHint">Детали</span></span>
       <span><button data-key="k">K</button> Команды</span>
@@ -34,6 +35,14 @@
       <span><button data-key="v">V</button> Голос</span>
       <span><button data-key=" ">Space</button> <span id="step">Состояние</span></span>
       <span><button data-key="Escape">Esc</button> Назад</span>
+    </nav>
+    <nav id="connectionControls" aria-label="Диагностика связи" hidden>
+      <div>
+        <button data-key="ArrowLeft" aria-label="Предыдущий сценарий">←</button>
+        <strong id="connectionCase"></strong>
+        <button data-key="ArrowRight" aria-label="Следующий сценарий">→</button>
+      </div>
+      <button data-key="Escape">Назад</button>
     </nav>
     <nav id="settingsControls" aria-label="Экран и звук" hidden>
       <div>
