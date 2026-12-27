@@ -78,7 +78,7 @@ int receive(WiFiClient& client, mbedtls_gcm_context& ctx, uint8_t* aad, uint8_t*
 
 namespace Remote {
 struct Snapshot {
-  uint32_t generation, at;
+  uint32_t generation, started, at;
   int size;
   uint8_t data[1410];
 };
@@ -89,12 +89,20 @@ uint32_t generation;
 bool active;
 constexpr time_t clockFloor = 1704067200; // 2024-01-01 UTC
 
+// Only the polling worker reports Funnel progress, never a command or an OTA transfer
+enum class Phase : uint8_t {
+  Starting, Connecting, Handshake, Waiting, Ready, ConnectFailed, HandshakeFailed, SendFailed, NoReply
+};
+std::atomic<Phase> phase{Phase::Starting};
+std::atomic<uint32_t> reporting{0};
+bool startFailed;
+
 const char* hint() {
   if (!wanted.load()) {
-    return "Start Mac bridge   W: Wi-Fi";
+    return "Looking for Mac   H link   W Wi-Fi";
   }
 
-  return time(nullptr) < clockFloor ? "Syncing clock   W: Wi-Fi" : "Trying remote   W: Wi-Fi";
+  return time(nullptr) < clockFloor ? "Syncing clock   H link   W Wi-Fi" : "Trying remote   H link   W Wi-Fi";
 }
 
 // The Arduino SDK for this board checks the TLS chain and hostname but omits dates
@@ -133,15 +141,48 @@ bool connect(WiFiClientSecure& client) {
   return true;
 }
 
+Phase fetchStatus(WiFiClientSecure& client, mbedtls_gcm_context& ctx, Snapshot& next, bool connected) {
+  uint8_t aad[32], frame[1438];
+  const uint8_t poll = 7;
+
+  if (!connected) {
+    phase.store(Phase::Connecting);
+
+    if (!connect(client)) {
+      return Phase::ConnectFailed;
+    }
+
+    phase.store(Phase::Handshake);
+  }
+
+  if (wanted.load() != next.generation || !DeckWire::challenge(client, aad, 5000)) {
+    return Phase::HandshakeFailed;
+  }
+
+  // Measure the status exchange separately from TLS setup and the initial greeting
+  next.started = millis();
+
+  if (wanted.load() != next.generation || !DeckWire::send(client, ctx, aad, frame, &poll, 1, 0)) {
+    return Phase::SendFailed;
+  }
+
+  if (!connected) {
+    phase.store(Phase::Waiting);
+  }
+
+  next.size = DeckWire::receive(client, ctx, aad, frame, next.data, sizeof(next.data), 5500);
+  next.at = millis();
+
+  return next.size > 0 ? Phase::Ready : Phase::NoReply;
+}
+
 // Keep DNS, TLS and status polling off the keyboard and microphone loop
 void worker(void*) {
   WiFiClientSecure client;
   mbedtls_gcm_context ctx;
   mbedtls_gcm_init(&ctx);
   mbedtls_gcm_setkey(&ctx, MBEDTLS_CIPHER_ID_AES, pairKey, 256);
-  uint8_t aad[32], frame[1438];
   Snapshot next = {};
-  const uint8_t poll = 7;
   bool connected = false;
   uint32_t retry = 1500;
 
@@ -153,6 +194,8 @@ void worker(void*) {
       connected = false;
       next.generation = id;
       retry = 1500;
+      phase.store(Phase::Starting);
+      reporting.store(id);
 
       if (id && time(nullptr) < clockFloor) {
         configTime(0, 0, "time.apple.com", "pool.ntp.org");
@@ -164,23 +207,21 @@ void worker(void*) {
       continue;
     }
 
-    next.size = 0;
+    const auto result = fetchStatus(client, ctx, next, connected);
 
-    if ((connected || connect(client)) && wanted.load() == id &&
-        DeckWire::challenge(client, aad, 5000) &&
-        DeckWire::send(client, ctx, aad, frame, &poll, 1, 0)) {
-      next.size = DeckWire::receive(client, ctx, aad, frame, next.data, sizeof(next.data), 5500);
+    if (wanted.load() != id) {
+      continue;
     }
 
-    if (next.size > 0) {
-      connected = true;
+    phase.store(result);
+    connected = result == Phase::Ready;
+
+    if (connected) {
       retry = 1500;
-      next.at = millis();
       xQueueOverwrite(snapshots, &next);
       delay(1250);
     } else {
       client.stop();
-      connected = false;
 
       for (uint32_t waited = 0; waited < retry && wanted.load() == id; waited += 100) {
         delay(100);
@@ -195,6 +236,7 @@ void enable(bool needed) {
   if (!needed) {
     wanted.store(0);
     active = false;
+    startFailed = false;
 
     return;
   }
@@ -207,17 +249,21 @@ void enable(bool needed) {
     snapshots = xQueueCreate(1, sizeof(Snapshot));
 
     if (!snapshots) {
+      startFailed = true;
+
       return;
     }
 
     if (xTaskCreate(worker, "deck-status", 14336, nullptr, 1, nullptr) != pdPASS) {
       vQueueDelete(snapshots);
       snapshots = nullptr;
+      startFailed = true;
 
       return;
     }
   }
 
+  startFailed = false;
   wanted.store(++generation);
 }
 
