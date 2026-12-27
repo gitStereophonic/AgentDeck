@@ -199,6 +199,65 @@ void streamAudio() {
   }
 }
 
+// Each encoded character occupies one byte, including Cyrillic letters
+int layoutPage(int start, bool drawLines = false) {
+  constexpr int columns = 36;
+  const int length = body.length();
+  const char* value = body.c_str();
+
+  for (int row = 0; row < 4 && start < length; row++) {
+    int end = min(start + columns, length);
+
+    if (end < length && value[end] != ' ') {
+      int space = end;
+
+      while (space > start && value[space] != ' ') {
+        space--;
+      }
+
+      if (space > start) {
+        end = space;
+      }
+    }
+
+    if (drawLines) {
+      caption(body.substring(start, end).c_str(), 120, 60 + row * 12, columns, 0, TFT_WHITE);
+    }
+
+    start = end;
+
+    while (start < length && value[start] == ' ') {
+      start++;
+    }
+  }
+
+  return start;
+}
+
+int pageBefore(int limit) {
+  int start = 0;
+
+  while (start < limit) {
+    const int next = layoutPage(start);
+
+    if (next >= limit) {
+      break;
+    }
+
+    start = next;
+  }
+
+  return start;
+}
+
+void scrollText(bool back) {
+  const int next = back ? pageBefore(offset) : layoutPage(offset);
+
+  if (next < int(body.length())) {
+    offset = next;
+  }
+}
+
 void update() {
   if (!linked) {
     probed = verified = false;
@@ -259,7 +318,7 @@ void update() {
   if (page == Recognizing && clear[0] == 4) {
     link.stop();
     body = (const char*)(clear + 1);
-    offset = max(0, int(body.length()) - 144);
+    offset = pageBefore(body.length());
     page = Edit;
   } else {
     result((const char*)clear);
@@ -288,7 +347,7 @@ void edit(const Keyboard_Class::KeysState& state, char c) {
   } else if (state.del && body.length()) {
     body.remove(body.length() - 1);
   } else if (state.fn && (c == ';' || c == '.')) {
-    offset = constrain(offset + (c == ';' ? -144 : 144), 0, max(0, int(body.length()) - 144));
+    scrollText(c == ';');
 
     return;
   } else if (body.length() < 768 && c >= 32 && c < 127) {
@@ -306,7 +365,7 @@ void edit(const Keyboard_Class::KeysState& state, char c) {
     body += c;
   }
 
-  offset = max(0, int(body.length()) - 144);
+  offset = pageBefore(body.length());
 }
 
 bool key(Keyboard_Class& keys, const Keyboard_Class::KeysState& state) {
@@ -321,7 +380,7 @@ bool key(Keyboard_Class& keys, const Keyboard_Class::KeysState& state) {
   if (page == Result && body.length() && !back) {
     if (single && state.del) {
       page = Edit;
-      offset = max(0, int(body.length()) - 144);
+      offset = pageBefore(body.length());
     }
 
     return true;
@@ -352,16 +411,18 @@ bool key(Keyboard_Class& keys, const Keyboard_Class::KeysState& state) {
   if (page == Review || page == Confirm) {
     if (state.del) {
       page = Edit;
-      offset = max(0, int(body.length()) - 144);
+      offset = pageBefore(body.length());
     } else if (single && c == 'r' && sameSession() && !sameTarget()) {
       target = agents[selected].rows[agents[selected].index];
       offset = 0;
       page = Review;
     } else if (page == Review && (c == ';' || c == '.' || state.space)) {
-      offset = constrain(offset + (c == ';' ? -144 : 144), 0, max(0, int(body.length()) - 144));
+      scrollText(c == ';');
     } else if (single && state.enter && page == Review && sameTarget()) {
-      if (offset + 144 < int(body.length())) {
-        offset += 144;
+      const int next = layoutPage(offset);
+
+      if (next < int(body.length())) {
+        offset = next;
       } else if (!selected && body.startsWith("/")) {
         result("Slash unavailable via relay");
       } else {
@@ -428,11 +489,7 @@ void draw() {
     text(confirm ? "SEND TO THIS SESSION?" : page == Edit ? (russian ? "EDIT RU" : "EDIT EN") : "REVIEW",
          120, 46, border);
 
-    for (int i = 0; i < 4; i++) {
-      int pos = offset + 36 * i;
-      String line = body.substring(pos, pos + 36);
-      caption(line.c_str(), 120, 60 + i * 12, 36, 0, TFT_WHITE);
-    }
+    const int next = layoutPage(offset, true);
 
     if (!valid && page != Edit) {
       hint = sameSession() ? "Changed: R review again  Esc discard" : "Wait for session  Del edit  Esc discard";
@@ -441,7 +498,7 @@ void draw() {
     } else if (confirm) {
       hint = "Y send  Del edit  Esc cancel";
     } else {
-      hint = offset + 144 < int(body.length()) ? "Enter more  Esc cancel" : "Enter confirm  Del edit  Esc cancel";
+      hint = next < int(body.length()) ? "Enter more  Esc cancel" : "Enter confirm  Del edit  Esc cancel";
     }
   } else if (page == Recording) {
     text("REC  " + String(sentBlocks * 32 / 1000) + " / 30 s", 120, 67, TFT_RED);
