@@ -6,6 +6,7 @@ import { release } from './ota.mjs'
 
 const origin = 'http://127.0.0.1:8764'
 const headers = { 'X-AgentDeck': '1' }
+const statusVersions = new Map([[6, 'ADQ4'], [7, 'ADQ5'], [11, 'ADQ6'], [15, 'ADQ7']])
 const alphabet = Array.from({ length: 64 }, (_, i) => String.fromCharCode(1040 + i)).join('') + 'Ёё'
 
 function encode(text) {
@@ -318,7 +319,8 @@ export function controlServer(key, allowed, handle = command, snapshot = null) {
           return
         }
 
-        const poll = snapshot && !audio.length && data.length === 1 && [6, 7, 11].includes(data[0])
+        const version = statusVersions.get(data[0])
+        const poll = snapshot && !audio.length && data.length === 1 && version
 
         if (poll && (buffer.length || performance.now() - lastPoll < 500)) {
           socket.destroy()
@@ -327,7 +329,6 @@ export function controlServer(key, allowed, handle = command, snapshot = null) {
         }
 
         lastPoll = performance.now()
-        const version = data[0] === 11 ? 'ADQ6' : data[0] === 7 ? 'ADQ5' : 'ADQ4'
         const paired = !audio.length && (data[0] === 13 || data[0] === 14)
         const reply = await (paired ? requestClaude(data, key) : poll ? snapshot(version) : handle(data, audio, post))
           .catch(() => null)

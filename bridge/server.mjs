@@ -89,6 +89,8 @@ async function claude(lookup = false) {
     return {
       ...session(id, item.cwd, label, pose, item.startedAt, item.name, [item.startedAt, version], screen, processInfo),
       context: lookup ? null : await claudeContext(root, id, item.cwd),
+      // The input route is independent of whether Claude is ready for a new turn
+      inputMode: screen ? 'direct' : item.kind === 'interactive' ? 'relay' : 'readOnly',
       canSend,
       canSlash: canSend && Boolean(screen),
       canDirect: canSend && Boolean(screen) && !item.waitingFor,
