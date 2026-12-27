@@ -8,7 +8,7 @@
   <strong><svg viewBox="0 0 22 18" width="32" fill="currentColor"><path d="M2 4h4V2h10v2h4v2h2v8h-2v2h-4v-2H6v2H2v-2H0V6h2zM5 7v4h3V7zm9 0v4h3V7z" fill-rule="evenodd"/></svg>AgentDeck</strong>
   <span>Симулятор</span>
   <button id="mode" hidden>Демо</button>
-  <button id="sound" title="Звук" aria-label="Звук" aria-pressed="false"><svg viewBox="0 0 24 24"><path d="M3 9h4l5-4v14l-5-4H3z"/><path id="waves" d="m16 10 5 5m0-5-5 5"/></svg></button>
+  <button id="sound" title="Звук уведомлений в браузере" aria-label="Звук уведомлений в браузере" aria-pressed="false"><svg viewBox="0 0 24 24"><path d="M3 9h4l5-4v14l-5-4H3z"/><path id="waves" d="m16 10 5 5m0-5-5 5"/></svg></button>
   <button id="reset" title="Начать заново" aria-label="Начать заново"><svg viewBox="0 0 24 24"><path d="M4 5v6h6M4 11a8 8 0 1 1 1 6"/></svg></button>
 </header>
 <main>
@@ -25,6 +25,8 @@
     <nav id="controls">
       <button id="sessionButton" data-key="l"><kbd>L</kbd> Сессии</button>
       <button id="inboxButton" data-key="i" hidden><kbd>I</kbd> Входящие <b></b></button>
+      <button id="settingsButton" data-key="o"><kbd>O</kbd> Настройки</button>
+      <button id="sleepButton" data-key="z"><kbd>Z</kbd> Погасить</button>
       <span><button data-key="ArrowLeft">←</button><button data-key="ArrowRight">→</button> Агент</span>
       <span><button data-key="Enter">Enter</button> <span id="enterHint">Детали</span></span>
       <span><button data-key="k">K</button> Команды</span>
@@ -32,6 +34,22 @@
       <span><button data-key="v">V</button> Голос</span>
       <span><button data-key=" ">Space</button> <span id="step">Состояние</span></span>
       <span><button data-key="Escape">Esc</button> Назад</span>
+    </nav>
+    <nav id="settingsControls" aria-label="Экран и звук" hidden>
+      <div>
+        <button data-key="ArrowUp" aria-label="Предыдущий параметр">↑</button>
+        <button data-key="ArrowDown" aria-label="Следующий параметр">↓</button>
+        <button data-key="ArrowLeft" aria-label="Уменьшить">−</button>
+        <strong id="settingValue" aria-live="polite"></strong>
+        <button data-key="ArrowRight" aria-label="Увеличить">+</button>
+      </div>
+      <button data-key=" ">Прослушать</button>
+      <button data-key="Escape">Отмена</button>
+      <button data-key="Enter">Сохранить</button>
+    </nav>
+    <nav id="wakeControls" aria-label="Экран выключен" hidden>
+      <button data-key="z">Разбудить</button>
+      <button id="demoAlert">Имитировать ответ</button>
     </nav>
     <nav id="sessionControls" aria-label="Выбор сессии" hidden>
       <div>

@@ -128,7 +128,6 @@ function sessionView() {
 function selectChat(agent, row) {
   sessionMenu = null
   selected = agent
-  beep()
 
   if (live) {
     pinned[agent] = row.key
@@ -313,7 +312,10 @@ async function poll() {
         throw new Error()
       }
 
-      lists = data
+      if (live) {
+        observeAlerts(data)
+        lists = data
+      }
     } catch {
       lists = [null, null]
     }
@@ -523,6 +525,260 @@ submit.onclick = async () => {
   renderComposer()
   cancel.focus()
 }
+const settingsKey = 'agentdeck.panel.v1'
+const timers = [15, 30, 60, 120, 300, 0]
+const fields = [
+  { title: 'Яркость', min: 1, hint: 'Яркость экрана днём · ночью не выше 20%' },
+  { title: 'Гасить через', choices: ['15 с', '30 с', '1 мин', '2 мин', '5 мин', 'Никогда'] },
+  { title: 'Будить при ответе', choices: ['Нет', 'Да'], hint: 'Включать экран, когда агент ждёт ответа или закончил работу' },
+  { title: 'Профиль', choices: ['Обычный', 'Без звука', 'Ночной'] },
+  { title: 'Codex', agent: 1, hint: 'Один высокий сигнал' },
+  { title: 'Claude', agent: 0, hint: 'Два тихих низких сигнала' }
+]
+const maxValue = field => field.choices ? field.choices.length - 1 : 10
+let preferences = [6, 2, 1, 0, 5, 5]
+let panel = null
+let setting = 0
+let asleep = false
+let lastInput = performance.now()
+let storageUnavailable = false
+
+try {
+  const saved = JSON.parse(localStorage.getItem(settingsKey))
+
+  if (Array.isArray(saved) && saved.length === fields.length && fields.every((field, i) =>
+    Number.isInteger(saved[i]) && saved[i] >= (field.min || 0) && saved[i] <= maxValue(field))) {
+    preferences = saved
+  }
+} catch {
+  storageUnavailable = true
+}
+
+function wake() {
+  const wasOff = asleep
+  lastInput = performance.now()
+  asleep = false
+  updateScreen()
+
+  if (wasOff) {
+    report()
+  }
+
+  return wasOff
+}
+
+function updateScreen() {
+  const [brightness, delay, , profile] = panel || preferences
+
+  if (composer.open) {
+    lastInput = performance.now()
+  }
+
+  const idle = performance.now() - lastInput
+  const timeout = timers[delay] * 1000
+
+  if (!asleep && timeout && idle >= timeout) {
+    asleep = true
+    report()
+  }
+
+  const dim = timeout && idle >= Math.min(timeout / 2, 30000)
+  const level = profile === 2 ? Math.min(2, brightness) : brightness
+  const factor = asleep ? 0 : dim ? 0.24 : 0.46 + 0.09 * level
+  canvas.style.filter = 'brightness(' + factor + ')'
+}
+
+function playSignal(agent, test = false, offset = 0) {
+  const config = panel || preferences
+  const level = config[agent ? 4 : 5]
+
+  if ((!test && !sound) || !level || config[3] || composer.open || !window.AudioContext) {
+    return
+  }
+
+  audio ??= new AudioContext()
+
+  if (audio.state !== 'running') {
+    audio.resume().catch(() => {})
+  }
+
+  const length = agent ? 0.1 : 0.055
+
+  for (const delay of agent ? [0] : [0, 0.12]) {
+    const start = audio.currentTime + offset + delay
+    const osc = audio.createOscillator()
+    const gain = audio.createGain()
+    osc.frequency.value = agent ? 1320 : 840
+    gain.gain.setValueAtTime(0, start)
+    gain.gain.linearRampToValueAtTime((agent ? 0.01 : 0.005) * level, start + 0.008)
+    gain.gain.setValueAtTime((agent ? 0.01 : 0.005) * level, start + length - 0.008)
+    gain.gain.linearRampToValueAtTime(0, start + length)
+    osc.connect(gain).connect(audio.destination)
+    osc.start(start)
+    osc.stop(start + length)
+  }
+}
+
+function alertAgent(agent, offset = 0) {
+  const config = panel || preferences
+
+  if (config[2] && config[3] !== 2) {
+    wake()
+  }
+
+  playSignal(agent, false, offset)
+}
+
+function observeAlerts(next) {
+  let offset = 0
+
+  for (const id of [1, 0]) {
+    const notified = next[id]?.some(row => {
+      const previous = lists[id]?.find(old => old.key === row.key)
+      const finished = row.pose === 3 || (id === 0 && row.pose === 4)
+
+      return previous && ((previous.pose !== 2 && row.pose === 2) || (previous.pose === 0 && finished))
+    })
+
+    if (notified) {
+      alertAgent(id, offset)
+      offset += 0.35
+    }
+  }
+}
+
+function overridden(i) {
+  return (panel[3] === 2 && (i === 0 || i === 2)) || (panel[3] !== 0 && i >= 4)
+}
+
+function shownValue(i) {
+  if (overridden(i)) {
+    return i === 0 ? Math.min(2, panel[0]) : 0
+  }
+
+  return panel[i]
+}
+
+function settingText(i) {
+  const n = shownValue(i)
+
+  return fields[i].choices?.[n] ?? (n ? n * 10 + '%' : 'Выкл')
+}
+
+function settingsKeypress(key) {
+  const field = fields[setting]
+
+  if (!panel) {
+    panel = [...preferences]
+    setting = 0
+  } else if (key === 'Enter') {
+    preferences = panel
+    panel = null
+
+    try {
+      localStorage.setItem(settingsKey, JSON.stringify(preferences))
+      storageUnavailable = false
+    } catch {
+      storageUnavailable = true
+    }
+  } else if (['o', 'Escape', 'Backspace'].includes(key)) {
+    panel = null
+  } else if (key === '.' || key === ';') {
+    setting = (setting + fields.length + (key === '.' ? 1 : -1)) % fields.length
+  } else if (!overridden(setting) && (key === ',' || key === '/')) {
+    panel[setting] = Math.max(field.min || 0, Math.min(maxValue(field), panel[setting] + (key === '/' ? 1 : -1)))
+  } else if (key === ' ' && field.agent != null) {
+    playSignal(field.agent, true)
+  }
+
+  updateScreen()
+  report()
+}
+
+function settingsHint() {
+  const field = fields[setting]
+  const night = panel[3] === 2
+
+  if (overridden(setting)) {
+    return 'Значение задано профилем · переключись на обычный, чтобы изменить'
+  }
+
+  if (setting === 1) {
+    const timeout = timers[panel[1]]
+    const dim = Math.min(timeout / 2, 30).toLocaleString('ru-RU')
+
+    return timeout ? 'Экран потускнеет через ' + dim + ' с и погаснет через ' + timeout + ' с'
+      : 'Экран останется включённым · Z на главном экране погасит его вручную'
+  }
+
+  if (night) {
+    return 'Ночной режим · яркость до 20%, без звука и пробуждения от уведомлений'
+  }
+
+  if (setting === 3 || field.agent != null) {
+    if (panel[3]) {
+      return 'Все сигналы отключены · уровни громкости сохраняются'
+    }
+
+    if (field.agent != null) {
+      return panel[setting] ? field.hint + ' · пробел для проверки' : 'Уведомления этого агента без звука'
+    }
+
+    return 'Обычный режим · звук каждого агента настраивается отдельно'
+  }
+
+  return field.hint
+}
+
+function reportSettings() {
+  const field = fields[setting]
+  caption.textContent = 'ЭКРАН И ЗВУК'
+  $('#settingValue').textContent = field.title + '\n' + settingText(setting)
+  $('#settingsControls [data-key="ArrowLeft"]').disabled = overridden(setting) || panel[setting] === (field.min || 0)
+  $('#settingsControls [data-key="ArrowRight"]').disabled = overridden(setting) || panel[setting] === maxValue(field)
+  $('#settingsControls [data-key=" "]').disabled = field.agent == null || !!panel[3] || !panel[setting]
+  const hint = settingsHint() + (storageUnavailable ? ' · Только в этой вкладке' : '')
+
+  if ($('output').textContent !== hint) {
+    $('output').textContent = hint
+  }
+}
+
+function drawSettings() {
+  const muted = '#b2bfdc'
+  const mint = demo[1].color
+  box(0, 0, 240, 135, '#0d1325')
+  box(0, 0, 240, 17, '#1e2943')
+  text('НАСТРОЙКИ', 9, 12, mint, 10, 'left')
+  text('Enter сохранить  Esc назад', 232, 12, muted, 10, 'right')
+
+  fields.forEach((field, i) => {
+    const y = 18 + i * 16
+    const ink = overridden(i) ? muted : field.agent === 0 ? demo[0].color : mint
+
+    if (i === setting) {
+      box(0, y, 240, 16, '#253956')
+      box(0, y, 3, 16, ink)
+    }
+
+    text(field.title, 10, y + 12, i === setting ? '#fff' : muted, 11, 'left')
+
+    if (!field.choices) {
+      for (let k = 0; k < 10; k++) {
+        box(99 + k * 7, y + 5, 5, 6, k < shownValue(i) ? ink : '#415574')
+      }
+    }
+
+    text(settingText(i), 204, y + 12, ink, 11)
+  })
+
+  box(0, 116, 240, 19, '#1e2943')
+  const hint = overridden(setting) ? 'Для изменения смени профиль' :
+    panel[3] === 2 ? 'Ночь · до 20% · без звука и пробуждения' :
+    panel[3] ? 'Все сигналы отключены' : setting >= 4 ? '← → громкость   Пробел слушать' : '↑ ↓ параметр    ← → изменить'
+  text(hint, 120, 129, muted, 10)
+}
+
 let sound = false
 let tick = 0
 const reduced = matchMedia('(prefers-reduced-motion: reduce)')
@@ -547,6 +803,10 @@ function swapAgents() {
 }
 
 function reset() {
+  panel = null
+  asleep = false
+  lastInput = performance.now()
+  updateScreen()
   preview = null
   sessionMenu = null
   inbox = null
@@ -584,13 +844,19 @@ function report() {
     preview = null
   }
 
-  effectsPanel.hidden = live || !!wifi || !!preview || !!inbox || !!sessionMenu
-  $('#controls').hidden = !!inbox || !!sessionMenu
-  $('#sessionControls').hidden = !sessionMenu
+  const blocked = asleep || !!panel
+  effectsPanel.hidden = blocked || live || !!wifi || !!preview || !!inbox || !!sessionMenu
+  $('#controls').hidden = blocked || !!inbox || !!sessionMenu
+  $('#settingsControls').hidden = asleep || !panel
+  $('#wakeControls').hidden = !asleep
+  $('#demoAlert').hidden = live
+  $('#settingsButton').hidden = !!wifi || !!preview
+  $('#sleepButton').hidden = !!wifi || !!preview
+  $('#sessionControls').hidden = blocked || !sessionMenu
   $('#sessionButton').hidden = !!wifi || !!preview
-  $('#inboxControls').hidden = !inbox
+  $('#inboxControls').hidden = blocked || !inbox
   $('#inboxButton').hidden = !!wifi
-  $('#sessions').hidden = !live || !!wifi || !!inbox || !!sessionMenu
+  $('#sessions').hidden = blocked || !live || !!wifi || !!inbox || !!sessionMenu
   $('#inboxButton b').textContent = unreadCount() || ''
   $('#controls [data-key="v"]').parentElement.hidden = !localBridge
 
@@ -609,7 +875,22 @@ function report() {
     button.classList.toggle('shortcut', !!preview && !!bound)
     button.classList.toggle('caution', !!preview && !!bound && needsCheck(bound))
     button.classList.toggle('chosen', preview?.key === key)
-    button.title = wifi || inbox || sessionMenu ? '' : bound || ''
+    button.title = blocked || wifi || inbox || sessionMenu ? '' : bound || ''
+  }
+
+  if (blocked) {
+    $('output').dataset.status = ''
+    $('output').dataset.activity = ''
+
+    if (asleep) {
+      caption.textContent = 'ЭКРАН ВЫКЛ'
+      $('output').textContent = 'Любая клавиша включит экран без выполнения команды'
+    } else {
+      reportSettings()
+      drawSettings()
+    }
+
+    return
   }
 
   if (sessionMenu) {
@@ -669,26 +950,11 @@ function report() {
   draw()
 }
 
-function beep() {
-  if (!sound) {
-    return
-  }
-
-  audio ??= new AudioContext()
-  const osc = audio.createOscillator()
-  const gain = audio.createGain()
-  osc.frequency.value = 480 + selected * 160
-  gain.gain.value = 0.05
-  gain.gain.exponentialRampToValueAtTime(0.001, audio.currentTime + 0.09)
-  osc.connect(gain).connect(audio.destination)
-  osc.start()
-  osc.stop(audio.currentTime + 0.1)
-}
-
 function change(state) {
   const agent = agents[selected]
 
   if (!live && agent.state !== state && (state === 2 || state === 3)) {
+    alertAgent(selected)
     notices.unshift({
       agent: selected, project: agent.project, time: Date.now(), question: state === 2,
       title: actions[state], body: state === 2
@@ -1220,6 +1486,24 @@ function drawWifi() {
 }
 
 function press(key) {
+  if (wake()) {
+    return
+  }
+
+  if (panel || (key === 'o' && !wifi && !inbox && !sessionMenu && !preview)) {
+    settingsKeypress(key)
+
+    return
+  }
+
+  if (key === 'z' && !wifi && !inbox && !sessionMenu && !preview) {
+    asleep = true
+    updateScreen()
+    report()
+
+    return
+  }
+
   if (wifi) {
     wifiPress(key)
 
@@ -1342,7 +1626,6 @@ function press(key) {
     change(key === 'y' ? 1 : 3)
   }
 
-  beep()
   report()
 }
 
@@ -1384,6 +1667,13 @@ document.addEventListener('keydown', event => {
     return
   }
 
+  if (asleep && !event.metaKey && !event.ctrlKey && !event.altKey) {
+    event.preventDefault()
+    wake()
+
+    return
+  }
+
   if (event.target === picker || event.metaKey || event.ctrlKey || event.altKey ||
       (event.key === 'Tab' && (event.shiftKey || event.target !== document.body))) {
     return
@@ -1416,6 +1706,21 @@ document.addEventListener('click', event => {
   }
 })
 canvas.onclick = event => {
+  if (wake()) {
+    return
+  }
+
+  if (panel) {
+    const row = Math.floor((event.offsetY * 135 / canvas.clientHeight - 18) / 16)
+
+    if (row >= 0 && row < fields.length) {
+      setting = row
+      report()
+    }
+
+    return
+  }
+
   if (sessionMenu) {
     const x = event.offsetX * canvas.width / canvas.clientWidth
     const y = event.offsetY * canvas.height / canvas.clientHeight
@@ -1479,11 +1784,21 @@ canvas.onclick = event => {
   press('Enter')
 }
 $('#reset').onclick = reset
+$('#demoAlert').onclick = () => {
+  if (!live && asleep) {
+    change(agents[selected].state === 3 ? 2 : 3)
+    report()
+
+    if (asleep) {
+      $('output').textContent = 'Ответ во входящих · пробуждение от уведомлений отключено'
+    }
+  }
+}
 $('#sound').onclick = () => {
   sound = !sound
   $('#sound').setAttribute('aria-pressed', sound)
   $('#waves').setAttribute('d', sound ? 'M16 8q4 4 0 8M19 5q7 7 0 14' : 'm16 10 5 5m0-5-5 5')
-  beep()
+  playSignal(selected)
 }
 
 function box(x, y, w, h, color) {
@@ -1692,6 +2007,16 @@ function drawShortcuts(agent) {
 }
 
 function draw() {
+  if (asleep) {
+    return
+  }
+
+  if (panel) {
+    drawSettings()
+
+    return
+  }
+
   if (sessionMenu) {
     drawSessionMenu()
 
@@ -1740,6 +2065,12 @@ function draw() {
   box(0, 0, 240, 16, '#0c1124')
   text('AGENT DECK', 6, 12, '#fff', 10, 'left')
   text(live ? (lists[selected] ? 'LIVE' : 'OFF') : 'DEMO', 94, 12, '#959ccc', 9)
+
+  if (preferences[3] === 2) {
+    text('☾', 168, 12, '#b2bfdc', 13)
+  } else if (preferences[3] || (!preferences[4] && !preferences[5])) {
+    text('×', 168, 12, '#b2bfdc', 14)
+  }
 
   const unread = unreadCount()
   const color = unread ? '#85f3cc' : '#959ccc'
@@ -1795,7 +2126,7 @@ function draw() {
   }
 
   box(0, 117, 240, 18, '#222b46')
-  const hint = detail ? 'ESC назад   L сессии' : '1/2 выбор  L сессии  K команды'
+  const hint = detail ? 'ESC назад   L сессии   Z сон   O меню' : 'L сессии  I входящие  K команды  O меню'
   text(!live && agent.state === 2 ? 'Тесты?   Y да    N нет' : hint, 120, 130, '#d3dbfb', 10)
 }
 
@@ -1807,7 +2138,8 @@ mode.onclick = () => {
 setMode()
 
 if (offlineDemo) {
-  press(document.documentElement.dataset.offline === 'sessions' ? 'l' : 'i')
+  const start = document.documentElement.dataset.offline
+  press(start === 'settings' ? 'o' : start === 'sessions' ? 'l' : 'i')
 }
 
 if (live) {
@@ -1815,6 +2147,10 @@ if (live) {
 }
 setInterval(() => {
   if (!document.hidden) {
+    updateScreen()
+  }
+
+  if (!document.hidden && !asleep) {
     tick += reduced.matches ? 0 : 1
     draw()
   }

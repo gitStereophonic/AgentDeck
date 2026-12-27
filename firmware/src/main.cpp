@@ -76,6 +76,7 @@ void text(const String& label, int x, int y, uint16_t color);
 void caption(const char* value, int x, int y, int limit, int age, uint16_t color);
 #include "wifi_menu.h"
 #include "remote.h"
+#include "settings.h"
 #include "alerts.h"
 
 bool loadSessions(const uint8_t* data, int length) {
@@ -193,11 +194,17 @@ void keyboard() {
   bool pressed = count > previous;
   previous = count;
 
-  if (!pressed) {
+  if (Settings::consume(count) || !pressed) {
     return;
   }
 
   auto state = keys.keysState();
+
+  if (Settings::active) {
+    Settings::key(keys, state);
+
+    return;
+  }
 
   if (Ota::page != Ota::Closed) {
     Ota::key(keys.isKeyPressed('`'), keys.isPressed() == 1 && state.enter);
@@ -230,7 +237,11 @@ void keyboard() {
     return;
   }
 
-  if (keys.isPressed() == 1 && keys.isKeyPressed('l')) {
+  if (count == 1 && keys.isKeyPressed('o')) {
+    Settings::open();
+  } else if (count == 1 && keys.isKeyPressed('z')) {
+    Settings::sleepNow();
+  } else if (keys.isPressed() == 1 && keys.isKeyPressed('l')) {
     SessionPicker::open();
   } else if (keys.isPressed() == 1 && keys.isKeyPressed('i')) {
     Inbox::open();
@@ -450,7 +461,9 @@ void draw() {
   text(status, 121, 4, !linked ? TFT_YELLOW : Remote::active ? 0x67df : colors[1]);
   text(String(M5Cardputer.Power.getBatteryLevel())+"%",215,4,colors[1]);
 
-  if (Ota::page != Ota::Closed) {
+  if (Settings::active) {
+    Settings::draw();
+  } else if (Ota::page != Ota::Closed) {
     Ota::render();
   } else if (WifiMenu::page != WifiMenu::Closed) {
     WifiMenu::draw();
@@ -461,6 +474,7 @@ void draw() {
   } else if (SessionPicker::active) {
     SessionPicker::draw();
   } else {
+    Settings::indicator();
     const int unread = Inbox::unread();
     const String badge = Inbox::changed() ? "I +" : Inbox::loaded ? String("I ") + unread : "I";
     text(badge, 168, 4, Inbox::changed() || unread ? TFT_YELLOW : muted);
@@ -531,7 +545,7 @@ void draw() {
       text("U  UPDATE AVAILABLE", 120, 120, TFT_YELLOW);
     } else {
       text(!WiFi.isConnected() ? "W: Wi-Fi setup   2.4 GHz" : !linked ? Remote::hint() :
-         detail ? "ESC back   L list   SPACE session" : "1/2 pick  L list  I inbox  K keys  E/V",120,120,muted);
+         detail ? "ESC back   L list   Z sleep   O setup" : "L list  I inbox  K keys  E/V  O setup",120,120,muted);
     }
   }
 
@@ -547,7 +561,9 @@ void setup() {
   layout.begin("agentdeck", false);
   leftAgent = layout.getBool("codexLeft", true) ? 1 : 0;
   selected = leftAgent;
-  M5Cardputer.Display.setBrightness(145);
+  Settings::begin();
+  Settings::wake();
+  Settings::update(false, Alerts::updates);
   screen.setColorDepth(8);
   screen.createSprite(240,135);
   screen.setFont(&fonts::Font0);
@@ -564,19 +580,24 @@ void loop() {
 
   Inbox::update();
 
-  if (Ota::page == Ota::Closed && !SessionPicker::active &&
+  if (Ota::page == Ota::Closed && !SessionPicker::active && !Settings::active &&
       (Inbox::page == Inbox::Closed || Control::page != Control::Closed)) {
     Control::update();
   }
 
   Alerts::update(linked, Control::page == Control::Recording || Ota::page != Ota::Closed);
+  const bool busy = Control::page == Control::Recording || Control::page == Control::Recognizing ||
+                    Control::page == Control::Sending || WifiMenu::page == WifiMenu::Joining ||
+                    Ota::page != Ota::Closed;
+  Settings::update(busy, Alerts::updates);
   const uint32_t frameMs = Control::page == Control::Recording ? 64 : 160;
 
-  if (millis() - lastDraw >= frameMs) {
+  if (!tick || (!Settings::dark && millis() - lastDraw >= frameMs)) {
     lastDraw = millis();
     draw();
-    Ota::confirmBoot();
   }
+
+  Ota::confirmBoot();
 
   static uint32_t reported;
 
