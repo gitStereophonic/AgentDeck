@@ -8,6 +8,8 @@ Row target;
 WiFiClient link;
 String body, notice;
 bool numeric, russian;
+bool drainingAudio;
+constexpr int maxAudioBlocks = 937;
 int started, offset, queued, sentBlocks;
 uint32_t deadline;
 uint8_t aad[32], frame[1055], clear[1025];
@@ -116,6 +118,7 @@ void record() {
 
   M5Cardputer.Speaker.end();
   page = Recording;
+  drainingAudio = false;
   queued = sentBlocks = 0;
 
   if (!M5Cardputer.Mic.begin() || !M5Cardputer.Mic.isEnabled()) {
@@ -125,6 +128,13 @@ void record() {
   }
 
   deadline = millis() + 30000;
+}
+
+void stopRecording() {
+  if (!drainingAudio) {
+    drainingAudio = true;
+    deadline = millis() + 1000;
+  }
 }
 
 void finishAudio() {
@@ -144,10 +154,8 @@ void finishAudio() {
 void streamAudio() {
   auto& mic = M5Cardputer.Mic;
 
-  if (sentBlocks >= 937 || int32_t(millis() - deadline) >= 0) {
-    finishAudio();
-
-    return;
+  if (!drainingAudio && (queued >= maxAudioBlocks || int32_t(millis() - deadline) >= 0)) {
+    stopRecording();
   }
 
   if (!link.connected() || !sameTarget()) {
@@ -167,6 +175,17 @@ void streamAudio() {
     }
 
     sentBlocks++;
+  }
+
+  // Mic.end() drops pending requests, so wait for both buffers before closing
+  if (drainingAudio) {
+    if (sentBlocks == queued) {
+      finishAudio();
+    } else if (int32_t(millis() - deadline) >= 0 && mic.isRecording()) {
+      result("Mic timeout");
+    }
+
+    return;
   }
 
   if (queued - sentBlocks < 2) {
@@ -318,7 +337,7 @@ bool key(Keyboard_Class& keys, const Keyboard_Class::KeysState& state) {
 
   if (page == Recording) {
     if (state.enter || c == 'v') {
-      finishAudio();
+      stopRecording();
     }
 
     return true;
@@ -426,7 +445,7 @@ void draw() {
     }
   } else if (page == Recording) {
     text("REC  " + String(sentBlocks * 32 / 1000) + " / 30 s", 120, 67, TFT_RED);
-    box(18, 87, sentBlocks * 204 / 937, 4, TFT_RED);
+    box(18, 87, sentBlocks * 204 / maxAudioBlocks, 4, TFT_RED);
     hint = "V / Enter stop   Esc discard";
   } else if (page == Result) {
     text(notice, 120, 72, notice == "delivered" ? color : TFT_YELLOW);
