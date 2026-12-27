@@ -111,6 +111,31 @@ export async function screenTargets(agents) {
   return targets
 }
 
+export async function attachedScreen(owner, name, id) {
+  const onlyChild = async parent => {
+    const { stdout } = await run('/usr/bin/pgrep', ['-P', String(parent)], { timeout: 1000 })
+
+    return Number(stdout.trim())
+  }
+
+  try {
+    const first = await onlyChild(owner)
+    const wrapper = (await processes([first])).get(first)
+    const pid = wrapper?.name === 'login' ? await onlyChild(first) : first
+    const screen = (await screenTargets([{ kind: 'interactive', pid }])).get(pid)
+
+    if (screen?.slot !== owner + '.' + name) {
+      return null
+    }
+
+    const { stdout } = await run('/bin/ps', ['-ww', '-p', String(pid), '-o', 'args='], { timeout: 1000 })
+
+    return stdout.trim() === 'claude attach ' + id ? { pid, ...screen } : null
+  } catch {
+    return null
+  }
+}
+
 export function supportedSlash(text) {
   return text === '/compact' || text === '/context'
 }
@@ -208,7 +233,7 @@ async function checkPrompt(send, expected) {
   }
 }
 
-export async function typeInput({ slot }, text, recheck, direct = false) {
+export async function typeInput({ slot }, text, recheck, direct = false, readyBy = 0) {
   if (!(direct ? supportedInput(text) : supportedSlash(text)) || !/^\d+\.deck-[a-f0-9]{20}$/.test(slot)) {
     return 'unsupported'
   }
@@ -217,7 +242,16 @@ export async function typeInput({ slot }, text, recheck, direct = false) {
   const send = (action, value) => run(screenProgram, ['-S', slot, '-p', '0', '-X', action, value],
     { env, timeout: 1000 })
 
-  if (!await checkPrompt(send, '')) {
+  // A fresh attach client needs time to render the first prompt
+  while (!await checkPrompt(send, '')) {
+    if (Date.now() >= readyBy) {
+      return 'unavailable'
+    }
+
+    await sleep(120)
+  }
+
+  if (readyBy && (!await recheck() || !await checkPrompt(send, ''))) {
     return 'unavailable'
   }
 
