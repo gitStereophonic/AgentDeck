@@ -224,6 +224,7 @@ void pollMac() {
 #include "session_picker.h"
 void draw();
 #include "ota.h"
+#include "git.h"
 
 void keyboard() {
   auto& keys = M5Cardputer.Keyboard;
@@ -293,7 +294,9 @@ void keyboard() {
     return;
   }
 
-  if (count == 1 && keys.isKeyPressed('o')) {
+  if (count == 1 && keys.isKeyPressed('f')) {
+    GitMonitor::active = !GitMonitor::active;
+  } else if (count == 1 && keys.isKeyPressed('o')) {
     Settings::open();
   } else if (count == 1 && keys.isKeyPressed('z')) {
     Settings::sleepNow();
@@ -307,6 +310,7 @@ void keyboard() {
     leftAgent = 1 - leftAgent;
     layout.putBool("codexLeft", leftAgent == 1);
     detail = false;
+    GitMonitor::active = false;
   } else if (keys.isKeyPressed('w')) {
     WifiMenu::scan();
   } else if (keys.isKeyPressed('1') || keys.isKeyPressed('2')) {
@@ -314,10 +318,15 @@ void keyboard() {
   } else if (keys.isKeyPressed(',') || keys.isKeyPressed('/')) {
     selected ^= 1;
   } else if (state.enter) {
-    detail = !detail;
+    detail = GitMonitor::active || !detail;
+    GitMonitor::active = false;
     agent.changed = tick;
   } else if (state.del || keys.isKeyPressed('`')) {
-    detail = false;
+    if (GitMonitor::active) {
+      GitMonitor::active = false;
+    } else {
+      detail = false;
+    }
   } else if (agent.count && (state.space || keys.isKeyPressed('.') || keys.isKeyPressed(';'))) {
     int delta = keys.isKeyPressed(';') ? -1 : 1;
     agent.index = (agent.index + delta + agent.count) % agent.count;
@@ -583,6 +592,8 @@ void draw() {
     SessionPicker::draw();
   } else if (Diagnostics::active) {
     Diagnostics::draw();
+  } else if (GitMonitor::active) {
+    GitMonitor::draw();
   } else {
     Settings::indicator();
     const int unread = Inbox::unread();
@@ -674,7 +685,7 @@ void draw() {
       text("U  UPDATE AVAILABLE", 120, 120, TFT_YELLOW);
     } else {
       text(!WiFi.isConnected() ? "W Wi-Fi setup   2.4 GHz   H link" : !linked ? Remote::hint() :
-         detail ? "Esc back  L list  Z sleep  H link" : "L list  I inbox  K keys  O cfg  H link",120,120,muted);
+         detail ? "F Git  Esc back  L list  H link" : "L list  F Git  I inbox  K keys  H link",120,120,muted);
     }
   }
 
@@ -708,6 +719,7 @@ void loop() {
   pollMac();
 
   Inbox::update();
+  GitMonitor::update();
 
   if (Ota::page == Ota::Closed && !SessionPicker::active && !Settings::active &&
       (Inbox::page == Inbox::Closed || Control::page != Control::Closed)) {

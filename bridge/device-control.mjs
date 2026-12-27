@@ -33,6 +33,56 @@ async function readLocal(path) {
   return response.json()
 }
 
+function gitLabel(packet, offset, width, label) {
+  const bytes = encode(label.replace(/[^\x20-\x7eА-Яа-яЁё]/gu, '?'))
+  bytes.copy(packet, offset, 0, width - 1)
+
+  if (bytes.length >= width) {
+    packet[offset + width - 2] = 126
+  }
+}
+
+function gitSync(git) {
+  if (!git.head || !git.branch) {
+    return git.head ? 'Detached HEAD' : 'No commits yet'
+  }
+
+  if (!git.upstream || git.ahead == null || git.behind == null) {
+    return git.upstream ? 'Comparison unavailable' : 'No upstream'
+  }
+
+  return git.ahead || git.behind ? 'Ahead ' + git.ahead + '   Behind ' + git.behind : 'In sync with upstream'
+}
+
+// See GitMonitor::Snapshot on ADV, one response for the requested agent and session
+async function gitSnapshot(request) {
+  const lists = await readLocal('/sessions')
+  const key = request.toString('hex', 2)
+  const matches = lists[request[1]]?.filter(row => row.key === key)
+  const git = matches?.length === 1 ? matches[0].git : null
+  const states = ['loading', 'ready', 'none', 'ambiguous', 'unavailable']
+  const packet = Buffer.alloc(248)
+  request.copy(packet)
+  packet[10] = states.includes(git?.state) ? states.indexOf(git.state) : 4
+
+  if (git?.state !== 'ready') {
+    return packet
+  }
+
+  packet[11] = Number(git.source === 'activity') | (git.behind > 0 ? 2 : 0)
+  const counts = [git.changed, git.staged, git.unstaged, git.untracked, git.conflicts]
+
+  for (const [i, count] of counts.entries()) {
+    packet.writeUInt32LE(count, 12 + i * 4)
+  }
+
+  gitLabel(packet, 32, 80, [git.repository, git.worktree].filter(Boolean).join(' / '))
+  gitLabel(packet, 112, 96, git.branch || 'HEAD ' + git.head)
+  gitLabel(packet, 208, 40, gitSync(git))
+
+  return packet
+}
+
 export async function command(data, audio, post) {
   if (!audio.length && data.length === 1 && data[0] === 5) {
     return Buffer.from('ready')
@@ -65,6 +115,10 @@ export async function command(data, audio, post) {
 
   if (data[0] === 10 && data.length === 13) {
     return deviceMessage(data.subarray(1))
+  }
+
+  if (data[0] === 12 && data.length === 10 && data[1] <= 1) {
+    return gitSnapshot(data)
   }
 
   if (data[0] !== 1 || data.length < 19 || data.length > 786 || data[1] > 1) {
