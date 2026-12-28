@@ -140,14 +140,21 @@ function prompt(view, signal) {
   }
 
   // Bridge owns the deadline and aborts the form when the review ends
-  return new Promise(resolve => {
+  return new Promise((resolve, reject) => {
     const cancel = () => {
       send({ method: 'notifications/cancelled', params: { requestId: id, reason: 'Review closed' } })
-      finish({ action: 'cancel' })
+      finish(null, 'disconnected')
     }
-    const finish = reply => {
+    const finish = (reply, failure) => {
       forms.delete(id)
       signal.removeEventListener('abort', cancel)
+
+      if (failure || !['accept', 'decline', 'cancel'].includes(reply?.action)) {
+        reject(diagnosticError(failure || 'invalid_reply'))
+
+        return
+      }
+
       resolve(reply)
     }
     forms.set(id, finish)
@@ -238,7 +245,7 @@ async function call(name, args, signal, meta) {
 
   return await callApprovals({ op: 'review', id: args.id, actionsVersion: 2 }, signal, (view, formSignal) => {
     if (JSON.stringify(view) !== preview.snapshot) {
-      return { action: 'cancel' }
+      throw diagnosticError('preview_mismatch')
     }
 
     return prompt(view, formSignal)
@@ -247,7 +254,7 @@ async function call(name, args, signal, meta) {
 
 async function handle({ id, method, params, result, error }) {
   if (!method) {
-    forms.get(id)?.(error || !result ? { action: 'cancel' } : result)
+    forms.get(id)?.(result, error === undefined ? null : 'form_error')
 
     return
   }
@@ -297,7 +304,11 @@ async function handle({ id, method, params, result, error }) {
   try {
     const value = await traceApproval(role, () =>
       step('mcp_call', () => call(params.name, args, controller.signal, params._meta)))
-      .catch(error => ({ status: 'channel_unavailable', ...diagnostic(error) }))
+      .catch(error => {
+        const details = diagnostic(error)
+
+        return { status: details.stage === 'desktop_form' ? 'form_unavailable' : 'channel_unavailable', ...details }
+      })
 
     if (!controller.signal.aborted) {
       send({ id, result: { content: [{ type: 'text', text: JSON.stringify(value) }] } })

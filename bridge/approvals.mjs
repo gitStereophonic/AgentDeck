@@ -64,7 +64,21 @@ export const approvalLifetime = 240_000
 
 export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = approvalGit, notify } = {}) {
   const pending = new Map()
+  const receipts = new Map()
   let generation = 0
+
+  // Store only the last preview ticket and its outcome, never a proposal or a grant
+  function remember(ticket, status) {
+    if (receipts.size >= 64) {
+      const oldest = receipts.keys().next().value
+      clearTimeout(receipts.get(oldest).timer)
+      receipts.delete(oldest)
+    }
+
+    const timer = setTimeout(() => receipts.delete(ticket), 300_000)
+    timer.unref()
+    receipts.set(ticket, { status, timer })
+  }
 
   async function snapshot({ sessionId, cwd, pid: requester }, proposal) {
     const matches = await step('claude_sessions', async () => {
@@ -125,6 +139,10 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
       reason = undefined
     }
 
+    if (entry.ticket) {
+      remember(entry.ticket, status)
+    }
+
     entry.closed.resolve(status)
     entry.resolve({ status, id: entry.id, action: entry.proposal.action, ...(reason ? { reason } : {}) })
 
@@ -179,12 +197,15 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
           Date.now() < entry.expires
         // A failed or delayed notification must never decide or resubmit the request
         const request = { id: entry.id, source: entry.source, proposal, created: Date.now() }
-        // Keep the shared inbox closed until the destination is known
+        // Keep the shared inbox closed until a direct send succeeds or fails
         const setRoute = direct => {
           entry.route ??= direct ? 'direct' : 'shared'
         }
         step('notify', () => notify(available, request, setRoute)).catch(() => {
-          console.error('AgentDeck approval notification unavailable, check the queue manually')
+          // A wake failure after a successful send must not change the destination
+          if (available()) {
+            record('route', entry.route === 'direct' ? 'check_origin' : 'check_shared')
+          }
         }).finally(() => setRoute(false))
       }
     })
@@ -194,11 +215,20 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
     return [...pending.values()].filter(entry =>
       !entry.deciding && entry.expires > Date.now() &&
       (device || (!entry.reviewing && (id === undefined ? entry.route === 'shared' : entry.id === id))))
-      .map(({ id, expires, view }) => structuredClone({ id, expires, ...view }))
+      .map(entry => {
+        const { expires, view } = entry
+
+        if (!device && id === undefined) {
+          return { id: entry.id, expires, session: view.session, action: view.action }
+        }
+
+        return structuredClone({ id: entry.id, expires, ...view })
+      })
   }
 
   function summary() {
-    const count = [...pending.values()].filter(e => !e.deciding && e.expires > Date.now()).length
+    // A final recheck still needs the Bridge even after the buttons disappear
+    const count = [...pending.values()].filter(e => e.expires > Date.now()).length
 
     return { count, generation }
   }
@@ -284,6 +314,20 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
     return decide(entry, word)
   }
 
+  function outcome(ticket) {
+    const entry = ticket && [...pending.values()].find(item => item.ticket === ticket)
+
+    if (!entry) {
+      return receipts.get(ticket)?.status ?? 'unknown'
+    }
+
+    if (Date.now() >= entry.expires) {
+      return 'expired'
+    }
+
+    return entry.deciding ? 'checking' : 'waiting'
+  }
+
   // Only the original request may act on the decision made on ADV
   async function otherResult(entry) {
     const status = await entry.closed.promise
@@ -343,9 +387,13 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
         return 'unavailable'
       }
 
+      if (reply?.action === 'decline' || reply?.action === 'cancel') {
+        return decide(entry, reply.action === 'decline' ? 'decline' : null)
+      }
+
       if (reply?.action !== 'accept' ||
           !isDeepStrictEqual(reply.content, { confirmation: entry.proposal.action })) {
-        return decide(entry, reply?.action === 'decline' ? 'decline' : null)
+        return 'invalid_reply'
       }
 
       return await decide(entry, reply.content.confirmation)
@@ -353,8 +401,9 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
       return 'unavailable'
     } finally {
       signal.removeEventListener('abort', disconnected.resolve)
+      entry.reviewing = false
     }
   }
 
-  return { request, list, review, summary, preview, answer }
+  return { request, list, review, summary, preview, answer, outcome }
 }
