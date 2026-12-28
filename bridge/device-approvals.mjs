@@ -1,5 +1,5 @@
 // This codec is used only by the verified Cardputer peer on the private socket
-const actions = ['', 'commit', 'push', 'merge', 'post', 'test']
+const actions = ['', 'commit', 'push', 'merge', 'post', 'test', 'delete', 'approve full']
 const outcomes = ['unknown', 'approved', 'declined', 'test-only', 'expired', 'stale', 'cancelled']
 const uuid = bytes => bytes.toString('hex').replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/, '$1-$2-$3-$4-$5')
 const bytes = id => Buffer.from(id.replaceAll('-', ''), 'hex')
@@ -29,8 +29,16 @@ function render(view) {
 export async function deviceApproval(queue, data) {
   const op = data[0]
 
-  if (op === 20 && data.length === 1) {
-    const items = queue.list(true).map(({ id, session, action }) => {
+  // A legacy ADV rejects the entire list if it sees an unfamiliar action
+  const extended = data.length === 2 && data[1] === 2
+
+  if (op === 20 && (data.length === 1 || extended)) {
+    const visible = queue.list(true).filter(item => {
+      const code = actions.indexOf(item.action)
+
+      return code > 0 && (extended || code <= 5)
+    })
+    const items = visible.map(({ id, session, action }) => {
       const item = Buffer.alloc(49)
       bytes(id).copy(item)
       item[16] = actions.indexOf(action)
@@ -63,8 +71,11 @@ export async function deviceApproval(queue, data) {
   if (op === 22 && data.length === 24) {
     const word = data.toString('latin1', 17).replace(/\0+$/, '')
 
-    if (word && (actions.includes(word) || word === 'decline')) {
-      const status = await queue.answer(uuid(data.subarray(1, 17)), word)
+    // The fixed seven-byte answer slot carries the short wire name only
+    const decision = word === 'full' ? 'approve full' : word
+
+    if (decision && (actions.includes(decision) || decision === 'decline')) {
+      const status = await queue.answer(uuid(data.subarray(1, 17)), decision)
 
       return frame(op, Math.max(0, outcomes.indexOf(status)))
     }

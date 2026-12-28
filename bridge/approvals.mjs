@@ -7,6 +7,8 @@ const fields = new Map([
   ['push', ['target']],
   ['merge', ['target', 'text']],
   ['post', ['target', 'text']],
+  ['delete', ['target', 'text']],
+  ['approve full', ['target', 'text']],
   ['test', []]
 ])
 
@@ -18,7 +20,7 @@ function printable(value, limit, multiline = false) {
 function valid({ action, target, text, worktree, ...other }) {
   const required = fields.get(action)
 
-  if (worktree !== undefined && (!['commit', 'push', 'merge'].includes(action) ||
+  if (worktree !== undefined && (!['commit', 'push', 'merge', 'delete', 'approve full'].includes(action) ||
       !printable(worktree, 512) || !worktree.startsWith('/'))) {
     return false
   }
@@ -35,6 +37,22 @@ function valid({ action, target, text, worktree, ...other }) {
 
   if (action === 'merge') {
     return /^refs\/(heads|remotes)\/[\w./-]+$/.test(target) && !target.includes('..')
+  }
+
+  if (action === 'delete') {
+    if (target === 'paths') {
+      return text.split('\n').every(path => path.startsWith('/') && path.length <= 1024)
+    }
+
+    if (target === 'branch') {
+      return /^refs\/heads\/[^\n]+$/.test(text)
+    }
+
+    return target === 'remote-branch' && /^refs\/remotes\/[a-zA-Z0-9][\w.-]{0,63}\/[^\n]+$/.test(text)
+  }
+
+  if (action === 'approve full') {
+    return /^origin\/[\w./-]+$/.test(target) && !target.includes('..') && text.startsWith('STATUS: BLOCKED\n')
   }
 
   return true

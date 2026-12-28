@@ -7,6 +7,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { promisify } from 'node:util'
 import { claudeFile } from './activity.mjs'
 import { address } from './delivery.mjs'
+import { deletionScope } from './approval-files.mjs'
 
 const run = promisify(execFile)
 const home = homedir()
@@ -127,7 +128,8 @@ async function inspect({ root, repository, worktree }) {
 // Only deliberate, fixed codes can cross the approval channel
 const gitFailures = new Set([
   'checkout_missing', 'detached_head', 'invalid_remote', 'git_busy', 'dirty_worktree',
-  'already_merged', 'empty_index', 'empty_diff', 'unreadable_diff', 'diff_changed', 'invalid_worktree'
+  'already_merged', 'empty_index', 'empty_diff', 'unreadable_diff', 'diff_changed', 'invalid_worktree',
+  'invalid_deletion', 'branch_in_use', 'invalid_review', 'invalid_branch'
 ])
 
 class ApprovalGitError extends Error {}
@@ -179,18 +181,90 @@ async function registeredTree(session, path) {
   return { ...tree, registration: JSON.stringify(identity) }
 }
 
+async function pushRemote(read, name) {
+  const remote = await read('remote', 'get-url', '--push', '--all', name).catch(error => {
+    if (error.code === 2) {
+      throw new ApprovalGitError('invalid_remote')
+    }
+
+    throw error
+  })
+
+  if (!/^(?:https:\/\/|ssh:\/\/(?:git@)?|git@)[\w.-]+[:/][\w./-]+$/.test(remote)) {
+    throw new ApprovalGitError('invalid_remote')
+  }
+
+  return remote
+}
+
+async function branchTip(read, ref) {
+  try {
+    await read('check-ref-format', ref)
+    const symbolic = await read('symbolic-ref', '--quiet', ref).catch(error => {
+      if (error.code === 1) {
+        return null
+      }
+
+      throw error
+    })
+
+    if (!symbolic) {
+      return await read('show-ref', '--verify', '--hash', ref)
+    }
+  } catch {
+    // Invalid or absent refs cannot identify a branch for this decision
+  }
+
+  throw new ApprovalGitError('invalid_branch')
+}
+
+// The helper reports the budget in its first sentence. A focused follow-up
+// can spend the full budget too, but cannot authorize a full review here
+async function fullReview(read, branch, target, text) {
+  const cycles = /^STATUS: BLOCKED\nThe full reviews of task '([^'\n]+)' have used their \d+ automatic cycles \(\d+ runs so far\)\.$/
+  const runs = /^STATUS: BLOCKED\n\d+ full reviews of task '([^'\n]+)' already ran in cycle \d+\.$/
+  const name = branch.slice('refs/heads/'.length)
+  const task = cycles.exec(text)?.[1] || runs.exec(text)?.[1]
+  const defaultRef = await read('symbolic-ref', '--quiet', 'refs/remotes/origin/HEAD').catch(() => '')
+  const ticket = name.toUpperCase().match(/[A-Z][A-Z0-9]+-\d+/)?.[0]
+  const isDefault = ['main', 'master', 'develop'].includes(name) || defaultRef === 'refs/remotes/origin/' + name
+
+  if (!task || task.trim() !== task || task.length > 200 ||
+      (ticket ? task !== ticket : !isDefault && task !== name)) {
+    throw new ApprovalGitError('invalid_review')
+  }
+
+  const base = await branchTip(read, 'refs/remotes/' + target)
+
+  if (await read('rev-parse', '--verify', '--end-of-options', target + '^{commit}') !== base) {
+    throw new ApprovalGitError('invalid_review')
+  }
+
+  return { task, base, runs: 1 }
+}
+
+async function fileTargets(root, text) {
+  return await deletionScope(root, text).catch(() => {
+    throw new ApprovalGitError('invalid_deletion')
+  })
+}
+
 // Always read the live checkout, never the cached dashboard summary
-export async function approvalGit(cwd, { action, target, worktree }) {
+export async function approvalGit(cwd, { action, target, text, worktree }) {
   const session = await locate(cwd)
 
   if (!session) {
+    if (action === 'delete' && target === 'paths' && !worktree) {
+      return { root: cwd, ...await fileTargets(cwd, text) }
+    }
+
     throw new ApprovalGitError('checkout_missing')
   }
 
   let tree = session
 
   if (worktree !== undefined) {
-    if (!['commit', 'push', 'merge'].includes(action)) {
+    if (!['commit', 'push', 'merge', 'delete', 'approve full'].includes(action)) {
       throw new ApprovalGitError('invalid_worktree')
     }
 
@@ -221,19 +295,7 @@ export async function approvalGit(cwd, { action, target, worktree }) {
 
   if (action === 'push') {
     // A single non-force push of the current branch to the same branch name
-    const remote = await read('remote', 'get-url', '--push', '--all', target).catch(error => {
-      if (error.code === 2) {
-        throw new ApprovalGitError('invalid_remote')
-      }
-
-      throw error
-    })
-
-    if (!/^(?:https:\/\/|ssh:\/\/(?:git@)?|git@)[\w.-]+[:/][\w./-]+$/.test(remote)) {
-      throw new ApprovalGitError('invalid_remote')
-    }
-
-    return { ...scope, remote }
+    return { ...scope, remote: await pushRemote(read, target) }
   }
 
   const metadata = await readdir(await read('rev-parse', '--absolute-git-dir'))
@@ -245,21 +307,48 @@ export async function approvalGit(cwd, { action, target, worktree }) {
 
   let range
 
-  if (action === 'merge') {
+  if (action === 'delete') {
+    if (target === 'paths') {
+      return { ...scope, ...await fileTargets(root, text) }
+    }
+
+    const tip = await branchTip(read, text)
+
+    if (target === 'remote-branch') {
+      const remote = await pushRemote(read, text.split('/')[2])
+
+      return { ...scope, tip, remote }
+    }
+
+    const records = await read('worktree', 'list', '--porcelain', '-z')
+
+    if (records.split('\0').includes('branch ' + text)) {
+      throw new ApprovalGitError('branch_in_use')
+    }
+
+    return { ...scope, tip }
+  }
+
+  if (action === 'merge' || action === 'approve full') {
     const status = await inspect(tree)
 
     if (status.changed || status.untracked || status.conflicts) {
       throw new ApprovalGitError('dirty_worktree')
     }
 
-    scope.source = await read('rev-parse', '--verify', '--end-of-options', target + '^{commit}')
-    const base = await read('merge-base', head, scope.source)
+    if (action === 'approve full') {
+      Object.assign(scope, await fullReview(read, branch, target, text))
+      range = [await read('merge-base', head, scope.base), head]
+    } else {
+      scope.source = await read('rev-parse', '--verify', '--end-of-options', target + '^{commit}')
+      const base = await read('merge-base', head, scope.source)
 
-    if (base === scope.source) {
-      throw new ApprovalGitError('already_merged')
+      if (base === scope.source) {
+        throw new ApprovalGitError('already_merged')
+      }
+
+      range = [base, scope.source]
     }
-
-    range = [base, scope.source]
   } else if (action === 'commit') {
     range = ['--cached', head]
   } else {

@@ -133,8 +133,16 @@ async function serve(socket, queue) {
       clearTimeout(keepAlive)
     }
   } else if (peer.role === 'codex' && request.op === 'list') {
-    send({ result: queue.list(false, request.id) })
+    // Older forms cannot show deletion inventories or the full review scope
+    const items = queue.list(false, request.id).filter(item =>
+      request.actionsVersion === 2 || !['delete', 'approve full'].includes(item.action))
+    send({ result: items })
   } else if (peer.role === 'codex' && request.op === 'review') {
+    if (request.actionsVersion !== 2 && queue.list(true).some(item =>
+      item.id === request.id && ['delete', 'approve full'].includes(item.action))) {
+      return send({ result: { status: 'client_update_required' } })
+    }
+
     const status = await queue.review(request.id, async question => {
       send({ question })
 

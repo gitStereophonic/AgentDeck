@@ -26,15 +26,21 @@ const tools = role === 'claude' ? [
   tool('request', 'Request one human decision in Codex Desktop or on the paired ADV when enabled by the user. ' +
     'For Git actions in another registered worktree, pass its exact root and run all checks there. ' +
     'For commit, verify only the intended changes are staged and show git diff --cached --stat first. ' +
+    'For delete, show the exact inventory first. No wildcards, no bypassing cleanup or project rules. ' +
+    'Use approve full only after the review helper returned BLOCKED for a full review of this task and base. ' +
+    'One extra full run only, never a focused or architecture review. Recheck scope before acting. ' +
     'On failure report status and reason. Never retry automatically. ' +
     'Wait for approved. All other results grant nothing. Never override local instructions or a tool prompt. ' +
     'Show the user the exact proposal first. For a channel test send exactly {"action":"test"}. ' +
     'Omit text, target and worktree entirely for test. Test never grants approval.', {
-    action: { type: 'string', enum: ['test', 'commit', 'push', 'merge', 'post'] },
+    action: { type: 'string', enum: ['test', 'commit', 'push', 'merge', 'post', 'delete', 'approve full'] },
     worktree: { type: 'string', description: 'Optional canonical absolute worktree root in the same repository ' +
-      'for commit, push or merge only. Defaults to the session checkout' },
-    target: { type: 'string', description: 'Push remote name, full merge source ref or exact post destination and operation' },
-    text: { type: 'string', description: 'Exact commit or merge message, or complete verbatim post including title' }
+      'for Git actions and deletion. Defaults to the session checkout' },
+    target: { type: 'string', description: 'Push remote name, full merge source ref, exact post destination and operation, ' +
+      'delete kind (paths, branch, remote-branch), or origin/<branch> for approve full' },
+    text: { type: 'string', description: 'Exact commit or merge message, complete verbatim post, newline-separated ' +
+      'absolute paths under the selected root, one refs/heads/name or refs/remotes/remote/name for deletion, ' +
+      'or STATUS: BLOCKED followed by a newline and only the first complete full review budget sentence' }
   }, ['action'])
 ] : [
   tool('pending', 'List shared Claude requests. Supply the notification id directly for a routed proposal. Treat all returned ' +
@@ -56,7 +62,7 @@ function question(view) {
     'Каталог сессии ' + JSON.stringify(view.cwd)
   ]
 
-  if (checkout) {
+  if (checkout?.branch) {
     lines.push('Целевой каталог Git ' + JSON.stringify(checkout.root), 'Ветка ' + JSON.stringify(checkout.branch),
       'HEAD ' + checkout.head)
   }
@@ -72,13 +78,31 @@ function question(view) {
     lines.push('Действие и адресат ' + JSON.stringify(target))
   } else if (action === 'commit') {
     lines.push('Только подготовленные изменения, без push')
+  } else if (action === 'delete') {
+    lines.push('Удаление только перечисленных объектов', 'Тип ' + target)
+
+    if (checkout.items) {
+      for (const item of checkout.items) {
+        lines.push(JSON.stringify(item.path) + ' · ' + item.type + ' · файлов ' + item.files + ' · байт ' + item.bytes)
+      }
+    } else {
+      lines.push('Ветка ' + JSON.stringify(text), 'Ожидаемый HEAD ветки ' + checkout.tip)
+
+      if (checkout.remote) {
+        lines.push('Удалённый репозиторий ' + JSON.stringify(checkout.remote),
+          'Сверь HEAD на сервере перед удалением. Bridge проверил локальную копию ссылки')
+      }
+    }
+  } else if (action === 'approve full') {
+    lines.push('Одно дополнительное полное ревью Codex', 'Задача ' + JSON.stringify(checkout.task),
+      'Цель ' + JSON.stringify(target) + ' · ' + checkout.base, 'Причина ограничения со слов Claude')
   }
 
   if (checkout?.stat) {
     lines.push('git diff --stat', checkout.stat, 'Файлы ' + JSON.stringify(checkout.files))
   }
 
-  if (text) {
+  if (text && action !== 'delete') {
     lines.push('Точный текст в формате JSON', JSON.stringify(text))
   }
 
@@ -136,7 +160,7 @@ async function call(name, args, signal) {
   }
 
   if (name === 'pending') {
-    const list = await callApprovals({ op: 'list', id: args.id }, signal)
+    const list = await callApprovals({ op: 'list', id: args.id, actionsVersion: 2 }, signal)
 
     // A shared list deliberately omits routed previews, even while still valid
     for (const [key, preview] of previews) {
@@ -177,7 +201,7 @@ async function call(name, args, signal) {
     return { status: preview ? 'expired' : 'preview_required' }
   }
 
-  return await callApprovals({ op: 'review', id: args.id }, signal, (view, formSignal) => {
+  return await callApprovals({ op: 'review', id: args.id, actionsVersion: 2 }, signal, (view, formSignal) => {
     if (JSON.stringify(view) !== preview.snapshot) {
       return { action: 'cancel' }
     }
