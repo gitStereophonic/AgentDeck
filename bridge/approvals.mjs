@@ -62,6 +62,10 @@ function valid({ action, target, text, worktree, ...other }) {
 // The ADV preview carries the remaining lifetime in one byte of seconds
 export const approvalLifetime = 240_000
 
+export function recheckUnavailable(reason) {
+  return reason === 'sessions_unavailable' || reason === 'git_unavailable'
+}
+
 export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = approvalGit, notify } = {}) {
   const pending = new Map()
   const receipts = new Map()
@@ -80,7 +84,8 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
     receipts.set(ticket, { status, timer })
   }
 
-  async function snapshot({ sessionId, cwd, pid: requester }, proposal) {
+  async function snapshot(owner, proposal, rechecking = false) {
+    const { sessionId, cwd, pid: requester } = owner
     const matches = await step('claude_sessions', async () => {
       const agents = await listAgents()
 
@@ -101,6 +106,12 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
 
     const { pid, startedAt, kind, name } = agent
     const source = { sessionId, cwd, pid, startedAt, kind, name }
+
+    // A known session change takes precedence over a later Git outage
+    if (rechecking && (startedAt !== owner.startedAt || kind !== owner.kind || name !== owner.name)) {
+      return { error: 'session_changed' }
+    }
+
     let checkout = null
 
     if (proposal.action !== 'test') {
@@ -143,7 +154,7 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
       remember(entry.ticket, status)
     }
 
-    entry.closed.resolve(status)
+    entry.round.resolve(status)
     entry.resolve({ status, id: entry.id, action: entry.proposal.action, ...(reason ? { reason } : {}) })
 
     return status
@@ -182,7 +193,7 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
 
     return new Promise(resolve => {
       const entry = {
-        id: randomUUID(), ...initial, proposal, signal, resolve, closed: Promise.withResolvers(),
+        id: randomUUID(), ...initial, proposal, signal, resolve, round: Promise.withResolvers(),
         expires: Date.now() + lifetime, route: notify ? null : 'shared'
       }
       entry.cancel = () => finish(entry, 'cancelled')
@@ -234,7 +245,7 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
   }
 
   async function recheck(entry) {
-    const now = await step('recheck', () => snapshot(entry.source, entry.proposal), item => item.error ?? 'ok')
+    const now = await step('recheck', () => snapshot(entry.source, entry.proposal, true), item => item.error ?? 'ok')
       .catch(() => ({ error: 'sessions_unavailable' }))
 
     if (pending.get(entry.id) !== entry || Date.now() >= entry.expires) {
@@ -271,6 +282,17 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
 
     const reason = await recheck(entry)
 
+    if (recheckUnavailable(reason)) {
+      // End both previews without reusing an answer or extending the request
+      entry.round.resolve(reason)
+      entry.round = Promise.withResolvers()
+      entry.deciding = false
+      entry.needsPreview = true
+      record('decision', 'preview_required')
+
+      return reason
+    }
+
     if (reason) {
       return finish(entry, 'stale', reason)
     }
@@ -285,9 +307,10 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
       return null
     }
 
+    const round = entry.round
     const reason = await recheck(entry)
 
-    if (entry.deciding || pending.get(id) !== entry) {
+    if (entry.deciding || entry.round !== round || pending.get(id) !== entry || recheckUnavailable(reason)) {
       return null
     }
 
@@ -304,12 +327,13 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
     }
 
     entry.ticket = randomUUID()
+    entry.needsPreview = false
 
     return { ticket: entry.ticket, action: entry.proposal.action, expires: entry.expires, body }
   }
 
   function answer(ticket, word) {
-    const entry = ticket && [...pending.values()].find(item => item.ticket === ticket)
+    const entry = ticket && [...pending.values()].find(item => item.ticket === ticket && !item.needsPreview)
 
     return decide(entry, word)
   }
@@ -329,8 +353,8 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
   }
 
   // Only the original request may act on the decision made on ADV
-  async function otherResult(entry) {
-    const status = await entry.closed.promise
+  async function otherResult(round) {
+    const status = await round.promise
 
     switch (status) {
       case 'approved': return 'approved_on_adv'
@@ -352,6 +376,7 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
     }
 
     entry.reviewing = true
+    const round = entry.round
     // Losing the Desktop transport ends only this review. Do not reopen it
     // automatically or withdraw the original request from the paired ADV
     const disconnected = Promise.withResolvers()
@@ -360,8 +385,12 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
     try {
       const reason = await recheck(entry)
 
-      if (entry.deciding || !pending.has(id)) {
-        return otherResult(entry)
+      if (entry.deciding || entry.round !== round || !pending.has(id)) {
+        return otherResult(round)
+      }
+
+      if (recheckUnavailable(reason)) {
+        return reason
       }
 
       if (reason) {
@@ -375,12 +404,12 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
       // A decision on ADV or expiry must also release the waiting Desktop review
       const reply = await Promise.race([
         ask(structuredClone({ id, expires: entry.expires, ...entry.view })),
-        entry.closed.promise,
+        round.promise,
         disconnected.promise
       ])
 
-      if (entry.deciding || !pending.has(id)) {
-        return otherResult(entry)
+      if (entry.deciding || entry.round !== round || !pending.has(id)) {
+        return otherResult(round)
       }
 
       if (signal.aborted) {
