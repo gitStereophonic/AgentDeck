@@ -9,6 +9,10 @@ namespace Offline {
 void serviceCard();
 }
 
+namespace SoundFiles {
+void serviceCard();
+}
+
 namespace NoticeLog {
 enum Kind : uint8_t { Input, Finished, Failure };
 enum State : uint8_t { Loading, Ready, NoCard, FileError, Unavailable };
@@ -187,6 +191,7 @@ void worker(void*) {
           break;
         }
 
+        SoundFiles::serviceCard();
         Offline::serviceCard();
 
         if (xQueueReceive(incoming, &event, pdMS_TO_TICKS(100)) == pdTRUE) {

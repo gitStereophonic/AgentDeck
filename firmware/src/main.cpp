@@ -126,8 +126,10 @@ void drawInputMode(InputMode mode, int x, int y) {
 
 #include "wifi_menu.h"
 #include "remote.h"
-#include "settings.h"
 #include "notification_log.h"
+#include "sound_files.h"
+#include "settings.h"
+#include "sound_menu.h"
 #include "alerts.h"
 #include "codex_visibility.h"
 
@@ -272,7 +274,13 @@ void keyboard() {
   }
 
   if (Settings::active) {
-    Settings::key(keys, state);
+    if (SoundMenu::active) {
+      SoundMenu::key(keys, state);
+    } else if (count == 1 && keys.isKeyPressed('s')) {
+      SoundMenu::open();
+    } else {
+      Settings::key(keys, state);
+    }
 
     return;
   }
@@ -624,6 +632,8 @@ void draw() {
     Offline::draw();
   } else if (NoticeView::active) {
     NoticeView::draw();
+  } else if (SoundMenu::active) {
+    SoundMenu::draw();
   } else if (Settings::active) {
     Settings::draw();
   } else if (Ota::page != Ota::Closed) {
