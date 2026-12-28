@@ -22,15 +22,16 @@ const host = '127.0.0.1'
 const port = 8764
 const origin = `http://${host}:${port}`
 const salt = randomBytes(32)
-// ADV remembers Codex rows across restarts, while revisions remain process-local
-const codexSalt = await readFile(new URL('../firmware/.agentdeck/key', import.meta.url))
-  .then(key => createHmac('sha256', key).update('AgentDeck/codex-visibility/v1').digest())
+// Paired devices remember rows across restarts, while revisions remain process-local
+const [codexSalt, claudeSalt] = await readFile(new URL('../firmware/.agentdeck/key', import.meta.url))
+  .then(key => ['codex-visibility', 'claude-cache'].map(domain =>
+    createHmac('sha256', key).update('AgentDeck/' + domain + '/v1').digest()))
   .catch(error => {
     if (error.code !== 'ENOENT') {
       throw error
     }
 
-    return salt
+    return [salt, salt]
   })
 const pages = new Map([
   ['/', ['index.html', 'text/html']],
@@ -107,7 +108,9 @@ async function claude(lookup = false) {
     const processInfo = { kind: item.kind, pid: item.pid, job: item.id, attach }
 
     return {
-      ...session(id, item.cwd, label, pose, item.startedAt, item.name, [item.startedAt, version], { screen, processInfo }),
+      ...session(id, item.cwd, label, pose, item.startedAt, item.name, [item.startedAt, version], {
+        screen, processInfo, keySalt: claudeSalt
+      }),
       context: lookup ? null : await claudeContext(root, id, item.cwd),
       // The input route is independent of whether Claude is ready for a new turn
       inputMode: screen || attach ? 'direct' : item.kind === 'interactive' ? 'relay' : 'readOnly',

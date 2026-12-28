@@ -3,7 +3,7 @@ const rowBytes = 155
 const history = new Map()
 const selected = new Map()
 
-function glyphs(value) {
+export function glyphs(value) {
   const text = value.replace(/[–—]/g, '-').replace(/[«»“”]/g, '"')
     .replace(/[‘’]/g, "'").replace(/…/g, '~').replace(/[^\S\n]/g, ' ')
 
@@ -22,7 +22,7 @@ function glyphs(value) {
   }))
 }
 
-function label(packet, offset, width, value) {
+export function label(packet, offset, width, value) {
   const bytes = glyphs(value.replace(/\s+/g, ' ').trim())
   bytes.copy(packet, offset, 0, width)
 
