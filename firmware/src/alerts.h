@@ -112,7 +112,7 @@ struct ApprovalAlert {
     const uint32_t now = millis();
 
     if (fresh || retry || now - last >= 60000u) {
-      pending = Settings::volume(Claude) != 0;
+      pending = Settings::level(Settings::ApprovalVolume) != 0;
       retry = false;
       last = now;
     }
@@ -213,7 +213,7 @@ void update(bool online, bool quiet) {
   static SoundFiles::Clip audio;
   static uint32_t started;
   static bool playing;
-  static AgentId owner;
+  static Settings::Field owner;
   auto& speaker = M5Cardputer.Speaker;
 
   for (AgentId id : {Claude, Codex}) {
@@ -231,7 +231,7 @@ void update(bool online, bool quiet) {
   }
 
   if (playing) {
-    if (Settings::volume(owner) && !quiet && (millis() - started < 350 || speaker.isPlaying())) {
+    if (Settings::level(owner) && !quiet && (millis() - started < 350 || speaker.isPlaying())) {
       return;
     }
 
@@ -240,12 +240,13 @@ void update(bool online, bool quiet) {
     audio.samples.reset();
   }
 
-  if (!Settings::volume(Claude)) {
+  if (!Settings::level(Settings::ApprovalVolume)) {
     approvals.pending = false;
   }
 
   const bool approval = online && approvals.pending;
   const bool test = !approval && Settings::preview >= 0;
+  const bool approvalTone = approval || Settings::preview == Settings::approvalPreview;
 
   if (quiet || (!approval && !test && !watches[Claude].pending && !watches[Codex].pending)) {
     prepare(nullptr, audio);
@@ -254,19 +255,21 @@ void update(bool online, bool quiet) {
   }
 
   const AgentId queued = watches[Codex].pending ? Codex : Claude;
-  const AgentId id = approval ? Claude : test ? AgentId(Settings::preview / 3) : queued;
+  const AgentId id = approvalTone ? Claude : test ? AgentId(Settings::preview / 3) : queued;
   const auto mask = watches[id].pending;
   const int kind = test ? Settings::preview % 3 : (mask & (1 << SoundFiles::Error)) ? SoundFiles::Error :
     (mask & (1 << SoundFiles::Attention)) ? SoundFiles::Attention : SoundFiles::Completion;
-  const char* file = approval ? "" : (test ? Settings::soundDraft : Settings::sounds).names[id][kind];
-  const auto volume = Settings::volume(id);
+  const char* file = approvalTone ? "" : (test ? Settings::soundDraft : Settings::sounds).names[id][kind];
+  const auto channel = approvalTone ? Settings::ApprovalVolume :
+    id == Claude ? Settings::ClaudeVolume : Settings::CodexVolume;
+  const auto volume = Settings::level(channel);
   const bool off = !volume || !strcmp(file, "-");
 
-  if (!approval && !off && !prepare(file, audio)) {
+  if (!approvalTone && !off && !prepare(file, audio)) {
     return;
   }
 
-  if (test) {
+  if (test || Settings::preview == Settings::approvalPreview) {
     Settings::preview = -1;
     SoundMenu::notice = off ? "Sound off" : *file && !audio.samples ? "WAV unavailable   Using default" : "";
   } else if (!approval) {
@@ -277,7 +280,7 @@ void update(bool online, bool quiet) {
     return;
   }
 
-  const int count = audio.samples ? audio.length : render(id, samples, approval);
+  const int count = audio.samples ? audio.length : render(id, samples, approvalTone);
   speaker.setVolume(volume);
 
   const bool sent = speaker.playRaw(audio.samples ? audio.samples.get() : samples, count,
@@ -290,7 +293,7 @@ void update(bool online, bool quiet) {
   }
 
   if (sent) {
-    owner = id;
+    owner = channel;
     started = millis();
     playing = true;
   } else {
