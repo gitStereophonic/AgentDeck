@@ -1,7 +1,7 @@
 import { createCipheriv, createDecipheriv, randomBytes, randomUUID } from 'node:crypto'
 import { createServer } from 'node:net'
 import { deviceProof } from './paired.mjs'
-import { deviceIndex, deviceMessage } from './device-inbox.mjs'
+import { deviceIndex, deviceMessage, sessionIndex } from './device-inbox.mjs'
 import { release } from './ota.mjs'
 
 const origin = 'http://127.0.0.1:8764'
@@ -117,6 +117,12 @@ export async function command(data, audio, post) {
 
   if (data[0] === 10 && data.length === 13) {
     return deviceMessage(data.subarray(1))
+  }
+
+  if (data[0] === 16 && data.length === 10 && data[1] <= 1) {
+    const key = data.toString('hex', 2)
+
+    return sessionIndex(await readLocal('/history/' + data[1] + '/' + key))
   }
 
   if (data[0] === 12 && data.length === 10 && data[1] <= 1) {
@@ -341,7 +347,7 @@ export function controlServer(key, allowed, handle = command, snapshot = null) {
 
         const payload = reply ?? Buffer.from('uncertain')
 
-        if (!audio.length && (data[0] === 9 || data[0] === 10)) {
+        if (!audio.length && (data[0] === 9 || data[0] === 10 || data[0] === 16)) {
           for (let offset = 0; offset < payload.length; offset += 1024) {
             const chunk = payload.subarray(offset, offset + 1024)
             socket.write(encryptReply(key, aad, frame.subarray(0, 12), chunk, offset / 1024))

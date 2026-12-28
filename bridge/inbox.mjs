@@ -72,10 +72,76 @@ function codexReplies(rows) {
   }
 }
 
-function lastClaudeReply(row, lines) {
+function inputText(content) {
+  if (typeof content === 'string') {
+    content = [{ type: 'text', text: content }]
+  }
+
+  if (!Array.isArray(content) || content.some(block => block?.type === 'tool_result')) {
+    return ''
+  }
+
+  const internal = /^<(?:local-command-|command-name>|task-notification>|system-reminder>|environment_context>|turn_aborted>|subagent_notification>)/
+
+  return content.filter(block => block?.type === 'text' && typeof block.text === 'string')
+    .map(block => block.text.trim()).filter(text => !internal.test(text)).join('\n\n')
+}
+
+function codexHistory(row) {
+  const root = process.env.CODEX_HOME || join(homedir(), '.codex')
+  const db = new DatabaseSync(join(root, 'thread_history_1.sqlite'), { readOnly: true })
+  const items = []
+  const { id, version } = row[address]
+
+  try {
+    const recent = db.prepare(`
+      SELECT i.item_id, i.item_type, i.item_json, i.created_at_ms, t.turn_id, t.completed_at
+      FROM thread_items i JOIN thread_turns t ON t.thread_id = i.thread_id AND t.turn_id = i.turn_id
+      WHERE i.thread_id = ? AND (i.item_type = 'userMessage' OR
+        (i.item_type = 'agentMessage' AND t.status = 'completed' AND i.item_id = t.final_agent_item_id))
+      ORDER BY i.rollout_ordinal DESC LIMIT 40
+    `)
+
+    for (const entry of recent.iterate(id)) {
+      let item
+
+      try {
+        item = JSON.parse(entry.item_json)
+      } catch {
+        continue
+      }
+
+      const user = entry.item_type === 'userMessage'
+
+      if (!user && item?.phase !== 'final_answer') {
+        continue
+      }
+
+      const time = user ? entry.created_at_ms : entry.completed_at * 1000
+      const text = user ? inputText(item?.content) : item.text
+      const message = notice(1, row, user ? 'input:' + entry.item_id : entry.turn_id, time, text,
+        !user && version === entry.turn_id && row.status === 'completed')
+
+      if (message) {
+        items.push({ ...message, user })
+      }
+
+      if (items.length === 20) {
+        break
+      }
+    }
+
+    return items
+  } finally {
+    db.close()
+  }
+}
+
+function claudeMessages(row, lines, history) {
+  const items = []
   let current = true
 
-  for (let i = lines.length - 1; i >= 0; i--) {
+  for (let i = lines.length - 1; i >= 0 && items.length < (history ? 20 : 1); i--) {
     let entry
 
     try {
@@ -84,12 +150,22 @@ function lastClaudeReply(row, lines) {
       continue
     }
 
-    if (!entry || entry.isSidechain || entry.isMeta) {
+    if (!entry || entry.isSidechain || entry.isMeta || (history && entry.sessionId !== row[address].id)) {
       continue
     }
 
     if (entry.type === 'user') {
       current = false
+
+      if (history && !entry.isCompactSummary && entry.message?.role === 'user') {
+        const text = inputText(entry.message.content)
+        const message = notice(0, row, entry.uuid, Date.parse(entry.timestamp), text, false)
+
+        if (message) {
+          items.push({ ...message, user: true })
+        }
+      }
+
       continue
     }
 
@@ -106,7 +182,7 @@ function lastClaudeReply(row, lines) {
       const reply = notice(0, row, entry.uuid, time, text, current)
 
       if (reply) {
-        return reply
+        items.push(reply)
       }
     }
 
@@ -120,7 +196,7 @@ function lastClaudeReply(row, lines) {
         const question = notice(0, row, entry.uuid, time, text, false, true)
 
         if (question) {
-          return question
+          items.push(question)
         }
       }
     }
@@ -128,22 +204,22 @@ function lastClaudeReply(row, lines) {
     current = false
   }
 
-  return null
+  return items
 }
 
-async function claudeReply(row) {
+async function claudeReply(row, history = false) {
   const { id, cwd, version } = row[address]
   const root = process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude')
   const cached = claudeCache.get(row.key)
 
-  if (cached?.revision === row.revision && cached.status === row.status) {
+  if (!history && cached?.revision === row.revision && cached.status === row.status) {
     return cached.reply
   }
 
   const path = version[1] && await claudeFile(root, id, cwd)
 
   if (!path) {
-    return null
+    return history && version[1] === '' ? [] : null
   }
 
   const file = await open(path, 'r')
@@ -170,13 +246,36 @@ async function claudeReply(row) {
       lines.shift()
     }
 
-    const reply = lastClaudeReply(row, lines)
+    const items = claudeMessages(row, lines, history)
+
+    if (history) {
+      return items
+    }
+
+    const reply = items[0] ?? null
     claudeCache.set(row.key, { revision: row.revision, status: row.status, reply })
 
     return reply
   } finally {
     await file.close()
   }
+}
+
+export async function sessionHistory(lists, agent, key) {
+  const matches = lists[agent]?.filter(row => row.key === key)
+
+  if (matches?.length !== 1) {
+    return null
+  }
+
+  const row = matches[0]
+  const items = agent === 0 ? await claudeReply(row, true) : codexHistory(row)
+
+  if (!items) {
+    return null
+  }
+
+  return { items, writable: Boolean(row.canSend || row.canDirect) }
 }
 
 export async function inbox([claude, codex]) {
