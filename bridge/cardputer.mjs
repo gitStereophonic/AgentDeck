@@ -64,10 +64,11 @@ function putContext(packet, offset, context) {
 
 function pack(lists, version) {
   const count = lists.reduce((sum, list) => sum + Math.min(20, list?.length || 0), 0)
-  const modes = version === 'ADQ7' || version === 'ADQ8'
+  const modes = ['ADQ7', 'ADQ8', 'ADQ9'].includes(version)
   const context = modes || version === 'ADQ6'
   const header = modes ? 29 : context ? 28 : version === 'ADQ4' || version === 'ADQ5' ? 22 : 14
-  const stride = Math.min(header + 81, Math.floor(1400 / Math.max(1, count)))
+  const budget = version === 'ADQ9' ? 1398 : 1400
+  const stride = Math.min(header + 81, Math.floor(budget / Math.max(1, count)))
   const projectSize = Math.min(17, Math.floor((stride - header) / 3))
   const packet = Buffer.alloc(6 + count * stride)
   let offset = 6
@@ -124,14 +125,21 @@ async function sessions(version = 'ADQ4') {
 
   const payload = pack(await response.json(), version)
 
-  if (['ADQ5', 'ADQ6', 'ADQ7', 'ADQ8'].includes(version)) {
-    const trailer = Buffer.alloc(version === 'ADQ8' ? 10 : 4)
+  if (['ADQ5', 'ADQ6', 'ADQ7', 'ADQ8', 'ADQ9'].includes(version)) {
+    const trailer = Buffer.alloc(version === 'ADQ9' ? 12 : version === 'ADQ8' ? 10 : 4)
     trailer.writeUInt32LE(offeredVersion())
 
-    if (version === 'ADQ8') {
+    if (trailer.length >= 10) {
       const now = new Date()
       trailer.writeUInt32LE(Math.floor(now.getTime() / 1000), 4)
       trailer.writeInt16LE(-now.getTimezoneOffset(), 8)
+    }
+
+    if (version === 'ADQ9') {
+      const reviews = response.headers.get('X-AgentDeck-Reviews')
+      const [count, generation] = (reviews || '255,0').split(',').map(Number)
+      trailer[10] = count
+      trailer[11] = generation
     }
 
     return Buffer.concat([payload, trailer])
@@ -143,7 +151,7 @@ async function sessions(version = 'ADQ4') {
 socket.on('message', async (request, peer) => {
   const version = request.toString('latin1', 0, 4)
 
-  if (request.length !== 32 || !['ADQ2', 'ADQ3', 'ADQ4', 'ADQ5', 'ADQ6', 'ADQ7', 'ADQ8'].includes(version) ||
+  if (request.length !== 32 || !['ADQ2', 'ADQ3', 'ADQ4', 'ADQ5', 'ADQ6', 'ADQ7', 'ADQ8', 'ADQ9'].includes(version) ||
       performance.now() - last < 500 || !localPeer(peer.address)) {
     return
   }

@@ -1,0 +1,74 @@
+// This codec is used only by the verified Cardputer peer on the private socket
+const actions = ['', 'commit', 'push', 'merge', 'post', 'test']
+const outcomes = ['unknown', 'approved', 'declined', 'test-only', 'expired', 'stale', 'cancelled']
+const uuid = bytes => bytes.toString('hex').replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/, '$1-$2-$3-$4-$5')
+const bytes = id => Buffer.from(id.replaceAll('-', ''), 'hex')
+
+function frame(op, status, payload = Buffer.alloc(0)) {
+  const header = Buffer.from([op, 0, 0, status])
+  header.writeUInt16LE(4 + payload.length, 1)
+
+  return Buffer.concat([header, payload])
+}
+
+// Quote every value separately so a proposed message cannot add a field
+function render(view) {
+  const { session, sessionId, cwd, action, target, text, checkout } = view
+  const fields = { action, session, sessionId, cwd, target, ...checkout, text }
+  const lines = Object.entries(fields).filter(([, value]) => value !== undefined)
+    .map(([name, value]) => name + ' ' + JSON.stringify(value))
+  const escaped = lines.join('\n').replace(/[^\x20-\x7e\nА-Яа-яЁё]/g, c =>
+    '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'))
+  const body = Buffer.from(escaped.replace(/[А-Яа-яЁё]/g, c => String.fromCharCode(
+    c === 'Ё' ? 192 : c === 'ё' ? 193 : c.charCodeAt(0) - 1040 + 128
+  )), 'latin1')
+
+  return body.length <= 12032 ? body : null
+}
+
+export async function deviceApproval(queue, data) {
+  const op = data[0]
+
+  if (op === 20 && data.length === 1) {
+    const items = queue.list(true).map(({ id, session, action }) => {
+      const item = Buffer.alloc(49)
+      bytes(id).copy(item)
+      item[16] = actions.indexOf(action)
+      item.write(session.replace(/[^ -~]/gu, '?'), 17, 32, 'ascii')
+
+      return item
+    })
+
+    return frame(op, items.length, Buffer.concat(items))
+  }
+
+  if (op === 21 && data.length === 17) {
+    const preview = await queue.preview(uuid(data.subarray(1)), render)
+
+    if (!preview) {
+      return frame(op, 0)
+    }
+
+    const ttl = Math.floor((preview.expires - Date.now()) / 1000)
+
+    if (ttl <= 0) {
+      return frame(op, 0)
+    }
+
+    return frame(op, actions.indexOf(preview.action), Buffer.concat([
+      bytes(preview.ticket), Buffer.from([Math.min(ttl, 255)]), preview.body
+    ]))
+  }
+
+  if (op === 22 && data.length === 24) {
+    const word = data.toString('latin1', 17).replace(/\0+$/, '')
+
+    if (word && (actions.includes(word) || word === 'decline')) {
+      const status = await queue.answer(uuid(data.subarray(1, 17)), word)
+
+      return frame(op, Math.max(0, outcomes.indexOf(status)))
+    }
+  }
+
+  throw new Error('Invalid device review')
+}

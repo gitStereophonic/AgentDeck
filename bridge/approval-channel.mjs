@@ -7,6 +7,8 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { approvalQueue } from './approvals.mjs'
 import { notifyCodex } from './approval-notify.mjs'
+import { deviceApproval } from './device-approvals.mjs'
+import { verifyDevice } from './paired.mjs'
 
 const folder = join(homedir(), '.local', 'share', 'agentdeck', 'approvals')
 const helper = fileURLToPath(new URL('./approval-peer.py', import.meta.url))
@@ -107,13 +109,18 @@ async function serve(socket, queue) {
   const { read, send, signal } = channel(socket)
   const peer = await identify(socket)
 
-  if (!peer || !['claude', 'codex'].includes(peer.role)) {
+  if (!peer || !['claude', 'codex', 'cardputer'].includes(peer.role)) {
     return
   }
 
   const request = await read()
 
-  if (peer.role === 'claude' && request.op === 'request') {
+  if (peer.role === 'cardputer' && request.op === 'device' &&
+      typeof request.body === 'string' && /^[a-f0-9]{2,48}$/.test(request.body) &&
+      await verifyDevice('/approval', request.body, request.proof)) {
+    const reply = await deviceApproval(queue, Buffer.from(request.body, 'hex'))
+    send({ result: reply.toString('base64') })
+  } else if (peer.role === 'claude' && request.op === 'request') {
     const source = { sessionId: request.sessionId, cwd: request.cwd, pid: peer.pid }
     const result = await queue.request(source, request.proposal, signal)
     send({ result })
@@ -139,7 +146,7 @@ export async function startApprovals(listAgents) {
   server.listen(path)
   await once(server, 'listening')
 
-  return server
+  return { server, summary: queue.summary }
 }
 
 async function findBridge() {
