@@ -142,10 +142,6 @@ void drawInputMode(InputMode mode, int x, int y) {
 #include "alerts.h"
 #include "codex_visibility.h"
 
-namespace Reviews {
-uint8_t pendingCount = 255, generation;
-}
-
 bool loadSessions(const uint8_t* data, int length) {
   if (length < 18 || data[0] != 'A' || data[1] != 'I') {
     return false;
@@ -168,16 +164,7 @@ bool loadSessions(const uint8_t* data, int length) {
   NoticeLog::syncClock(data + length - 8);
   Alerts::observe(agents, linked);
   memcpy(&offeredVersion, data + length - 12, 4);
-  const uint8_t count = data[length - 2], generation = data[length - 1];
-
-  if (count && count <= 16 && (generation != Reviews::generation || !Reviews::pendingCount ||
-      Reviews::pendingCount == 255)) {
-    Alerts::watches[Alerts::Claude].enqueue(Alerts::Claude, SoundFiles::Attention);
-    Alerts::updates++;
-  }
-
-  Reviews::pendingCount = count;
-  Reviews::generation = generation;
+  Alerts::approvals.observe(data[length - 2], data[length - 1]);
 
   return true;
 }
@@ -820,17 +807,18 @@ void draw() {
     box(0,113,240,22,0x2148);
 
     const int questions = linked ? Questions::count() : 0;
+    const int approvals = linked && Alerts::approvals.count <= 16 ? Alerts::approvals.count : 0;
 
     if (questions) {
       String hint = String("Fn+Q Questions ") + questions;
 
-      if (Reviews::pendingCount && Reviews::pendingCount <= 16) {
-        hint += String("   Fn+A Approvals ") + int(Reviews::pendingCount);
+      if (approvals) {
+        hint += String("   Fn+A Approvals ") + approvals;
       }
 
       text(hint, 120, 120, TFT_YELLOW);
-    } else if (linked && Reviews::pendingCount && Reviews::pendingCount <= 16) {
-      text(String("Fn+A   Claude approvals   ") + int(Reviews::pendingCount), 120, 120, TFT_YELLOW);
+    } else if (approvals) {
+      text(String("Fn+A   Claude approvals   ") + approvals, 120, 120, TFT_YELLOW);
     } else if (Ota::available()) {
       text("U  UPDATE AVAILABLE", 120, 120, TFT_YELLOW);
     } else if (!detail && Outbox::count()) {

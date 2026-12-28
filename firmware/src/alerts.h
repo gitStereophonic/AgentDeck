@@ -86,17 +86,50 @@ void observe(const Agent (&sessions)[2], bool continuous) {
   }
 }
 
+// A new generation can replace an answered request without changing the count
+struct ApprovalAlert {
+  uint8_t count = 255, generation = 0;
+  uint32_t last = 0;
+  bool pending = false, retry = false;
+
+  void observe(uint8_t total, uint8_t sequence) {
+    const bool fresh = !count || count > 16 || generation != sequence || total > count;
+    count = total;
+    generation = sequence;
+
+    if (!count || count > 16) {
+      pending = false;
+      retry = false;
+
+      return;
+    }
+
+    if (fresh) {
+      updates++;
+    }
+
+    // Only a new status packet can schedule a reminder for a still-open queue
+    const uint32_t now = millis();
+
+    if (fresh || retry || now - last >= 60000u) {
+      pending = Settings::volume(Claude) != 0;
+      retry = false;
+      last = now;
+    }
+  }
+} approvals;
+
 constexpr int sampleRate = 12000;
 constexpr int samplesPerMs = sampleRate / 1000;
 constexpr int pulse = 55 * samplesPerMs;
 constexpr int gap = 65 * samplesPerMs;
-constexpr int maxSamples = 2 * pulse + gap;
+constexpr int maxSamples = 3 * pulse + 2 * gap;
 
-int render(AgentId id, int16_t* samples) {
+int render(AgentId id, int16_t* samples, bool approval = false) {
   const bool claude = id == Claude;
-  const int length = claude ? pulse : 100 * samplesPerMs;
-  const int count = claude ? maxSamples : length;
-  const float step = 6.2831853f * (claude ? 840 : 1320) / sampleRate;
+  const int length = approval || claude ? pulse : 100 * samplesPerMs;
+  const int repeats = approval ? 3 : claude ? 2 : 1;
+  const float step = 6.2831853f * (approval ? 1680 : claude ? 840 : 1320) / sampleRate;
   const float amplitude = claude ? 13000 : 26000;
   constexpr int fade = 8 * samplesPerMs;
 
@@ -105,9 +138,12 @@ int render(AgentId id, int16_t* samples) {
     samples[i] = int16_t(amplitude * min(edge, fade) / fade * sinf(step * i));
   }
 
-  if (claude) {
-    memset(samples + pulse, 0, gap * sizeof(*samples));
-    memcpy(samples + pulse + gap, samples, pulse * sizeof(*samples));
+  int count = length;
+
+  for (int i = 1; i < repeats; i++) {
+    memset(samples + count, 0, gap * sizeof(*samples));
+    memcpy(samples + count + gap, samples, length * sizeof(*samples));
+    count += gap + length;
   }
 
   return count;
@@ -204,30 +240,36 @@ void update(bool online, bool quiet) {
     audio.samples.reset();
   }
 
-  const bool test = Settings::preview >= 0;
+  if (!Settings::volume(Claude)) {
+    approvals.pending = false;
+  }
 
-  if (quiet || (!test && !watches[Claude].pending && !watches[Codex].pending)) {
+  const bool approval = online && approvals.pending;
+  const bool test = !approval && Settings::preview >= 0;
+
+  if (quiet || (!approval && !test && !watches[Claude].pending && !watches[Codex].pending)) {
     prepare(nullptr, audio);
 
     return;
   }
 
-  const AgentId id = test ? AgentId(Settings::preview / 3) : watches[Codex].pending ? Codex : Claude;
+  const AgentId queued = watches[Codex].pending ? Codex : Claude;
+  const AgentId id = approval ? Claude : test ? AgentId(Settings::preview / 3) : queued;
   const auto mask = watches[id].pending;
   const int kind = test ? Settings::preview % 3 : (mask & (1 << SoundFiles::Error)) ? SoundFiles::Error :
     (mask & (1 << SoundFiles::Attention)) ? SoundFiles::Attention : SoundFiles::Completion;
-  const char* file = (test ? Settings::soundDraft : Settings::sounds).names[id][kind];
+  const char* file = approval ? "" : (test ? Settings::soundDraft : Settings::sounds).names[id][kind];
   const auto volume = Settings::volume(id);
   const bool off = !volume || !strcmp(file, "-");
 
-  if (!off && !prepare(file, audio)) {
+  if (!approval && !off && !prepare(file, audio)) {
     return;
   }
 
   if (test) {
     Settings::preview = -1;
     SoundMenu::notice = off ? "Sound off" : *file && !audio.samples ? "WAV unavailable   Using default" : "";
-  } else {
+  } else if (!approval) {
     watches[id].pending = 0;
   }
 
@@ -235,10 +277,19 @@ void update(bool online, bool quiet) {
     return;
   }
 
-  const int count = audio.samples ? audio.length : render(id, samples);
+  const int count = audio.samples ? audio.length : render(id, samples, approval);
   speaker.setVolume(volume);
 
-  if (speaker.playRaw(audio.samples ? audio.samples.get() : samples, count, audio.samples ? audio.rate : sampleRate)) {
+  const bool sent = speaker.playRaw(audio.samples ? audio.samples.get() : samples, count,
+                                    audio.samples ? audio.rate : sampleRate);
+
+  if (approval) {
+    approvals.pending = false;
+    approvals.retry = !sent;
+    approvals.last = millis();
+  }
+
+  if (sent) {
     owner = id;
     started = millis();
     playing = true;
