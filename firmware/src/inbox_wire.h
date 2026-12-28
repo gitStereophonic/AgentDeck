@@ -3,7 +3,7 @@
 #include <memory>
 
 namespace Inbox {
-constexpr uint8_t listOp = 9, bodyOp = 10;
+constexpr uint8_t listOp = 16, bodyOp = 10;
 constexpr int maxRows = 20, maxBody = 12032;
 
 struct Entry {
@@ -28,7 +28,7 @@ struct Transfer {
     const bool list = request[0] == listOp;
 
     if (!DeckWire::challenge(client, aad, 5000) ||
-        !DeckWire::send(client, ctx, aad, frame, request, list ? 1 : 13, 0)) {
+        !DeckWire::send(client, ctx, aad, frame, request, list ? 10 : 13, 0)) {
       return false;
     }
 
@@ -104,7 +104,7 @@ struct Transfer {
     vTaskDelete(nullptr);
   }
 
-  bool start(const uint8_t* id) {
+  bool start(uint8_t agent, const uint8_t* key, const uint8_t* id) {
     if (busy.load() || !linked) {
       return false;
     }
@@ -116,6 +116,9 @@ struct Transfer {
 
     if (id) {
       memcpy(request + 1, id, 12);
+    } else {
+      request[1] = agent;
+      memcpy(request + 2, key, 8);
     }
 
     busy.store(true);

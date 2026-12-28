@@ -6,24 +6,28 @@ namespace Inbox {
 enum Page { Closed, List, Reading };
 Page page = Closed;
 Entry entries[maxRows];
-bool read[maxRows], loading, partial, loaded;
+bool loading, queued;
+uint8_t agent, sessionKey[8], revision[8], stateAtRequest;
+char title[65];
 int count, index, started, length, offset, number, pages;
-uint32_t loadedAt, observed, requested, lastAttempt;
+uint32_t loadedAt, lastAttempt;
 std::unique_ptr<uint8_t[]> message;
 const char* error = "";
 
-int unread() {
-  int total = 0;
+int waiting() {
+  int count = 0;
 
-  for (int i = 0; i < count; i++) {
-    total += !read[i];
+  for (int id = 0; id < 2; id++) {
+    const Agent& list = agents[id];
+
+    for (int i = 0; i < list.count; i++) {
+      const auto state = list.rows[i].state;
+      count += state == Alerts::NeedsInput || state == Alerts::Done ||
+               (id == Alerts::Claude && state == Alerts::Idle);
+    }
   }
 
-  return total;
-}
-
-bool changed() {
-  return observed != Alerts::updates;
+  return count;
 }
 
 void request(const uint8_t* id = nullptr) {
@@ -32,46 +36,47 @@ void request(const uint8_t* id = nullptr) {
   }
 
   lastAttempt = millis();
-  requested = Alerts::updates;
-  loading = transfer.start(id);
-  error = loading ? "" : !linked ? "Offline" : "Busy";
+  const Row* row = Control::liveRow(agent, sessionKey);
+
+  if (!id && !row) {
+    error = linked ? "Session gone" : "Offline";
+
+    return;
+  }
+
+  if (!id) {
+    stateAtRequest = row->state;
+    memcpy(revision, row->revision, 8);
+    memcpy(title, row->title, sizeof(title));
+  }
+
+  loading = transfer.start(agent, sessionKey, id);
+  error = loading ? "" : !linked ? "Offline" : "R retry";
 }
 
 bool acceptList(const uint8_t* data, int size) {
   const int n = (size - 4) / sizeof(Entry);
   const Entry* rows = reinterpret_cast<const Entry*>(data + 4);
-  bool seen[maxRows] = {};
   int next = 0;
 
   for (int i = 0; i < n; i++) {
     const Entry& row = rows[i];
 
-    if (row.agent > 1 || row.flags > 2 || row.project[17] || row.title[64] || row.preview[37]) {
+    if (row.agent != agent || memcmp(row.key, sessionKey, 8) ||
+        (row.flags > 2 && row.flags != 4) || row.project[17] || row.title[64] || row.preview[37]) {
       return false;
     }
 
-    for (int j = 0; j < count; j++) {
-      if (!memcmp(row.id, entries[j].id, 12)) {
-        seen[i] = read[j];
-
-        if (j == index) {
-          next = i;
-        }
-
-        break;
-      }
+    if (index > 0 && !memcmp(row.id, entries[index].id, 12)) {
+      next = i;
     }
   }
 
-  partial = data[3] != 0;
-  loaded = true;
   memcpy(entries, rows, n * sizeof(Entry));
-  memcpy(read, seen, sizeof(read));
   count = n;
   index = next;
   started = tick;
   loadedAt = millis();
-  observed = requested;
 
   return true;
 }
@@ -123,7 +128,15 @@ void update() {
   if (!loading) {
     transfer.data.reset();
 
-    if (page == List && linked && changed() && millis() - lastAttempt > 3000) {
+    if (page != List) {
+      return;
+    }
+
+    const Row* row = Control::liveRow(agent, sessionKey);
+    const bool changed = row && (stateAtRequest != row->state || memcmp(revision, row->revision, 8));
+
+    if (queued || (changed && millis() - lastAttempt > 3000)) {
+      queued = false;
       request();
     }
 
@@ -163,7 +176,6 @@ void update() {
 
   number = 1;
   page = Reading;
-  read[index] = true;
   started = tick;
 }
 
@@ -178,17 +190,21 @@ const Row* recipient() {
 }
 
 void open() {
-  page = List;
-  index = 0;
+  const Agent& list = agents[selected];
 
-  for (int i = 0; i < count; i++) {
-    if (!read[i]) {
-      index = i;
-      break;
-    }
+  if (!linked || !list.count) {
+    return;
   }
 
-  request();
+  const Row& row = list.rows[list.index];
+  agent = selected;
+  memcpy(sessionKey, row.key, sizeof(sessionKey));
+  memcpy(title, row.title, sizeof(title));
+  count = index = 0;
+  started = tick;
+  error = "";
+  page = List;
+  queued = true;
 }
 
 void key(Keyboard_Class& keys, const Keyboard_Class::KeysState& state) {
@@ -201,12 +217,12 @@ void key(Keyboard_Class& keys, const Keyboard_Class::KeysState& state) {
   const bool prev = c == ';' || c == ',';
   const bool next = c == '.' || c == '/' || state.space;
 
-  if (c == 'i' || back) {
-    page = back && page == Reading ? List : Closed;
+  if (back) {
+    page = page == Reading ? List : Closed;
     message.reset();
-    loading = false;
+    loading = queued = false;
     started = tick;
-  } else if (loading) {
+  } else if (loading || queued) {
     return;
   } else if (page == List) {
     if (c == 'r') {
@@ -259,7 +275,7 @@ void draw() {
   if (page == Reading) {
     const Entry& item = entries[index];
     const uint16_t color = colors[item.agent];
-    text(names[item.agent], 24, 20, color);
+    text(item.flags == 4 ? "You" : names[item.agent], 24, 20, item.flags == 4 ? TFT_WHITE : color);
     caption(item.title, 111, 20, 21, tick - started, TFT_WHITE);
     text(String(number) + "/" + pages, 209, 20, muted);
     layout(offset, true);
@@ -270,14 +286,14 @@ void draw() {
     return;
   }
 
-  text("INBOX", 24, 20, TFT_WHITE);
-  const String status = loading ? "Loading..." : *error ? error : partial ? "Partial" : String(unread()) + " unread";
-  text(status, 118, 20, *error || partial ? TFT_YELLOW : colors[1]);
+  text(names[agent], 24, 20, colors[agent]);
+  caption(title, 111, 20, 21, tick - started, TFT_WHITE);
+  const bool pending = loading || queued;
 
   if (count) {
     text(String(index + 1) + "/" + count, 209, 20, muted);
   } else {
-    text(loading ? "Checking replies..." : *error ? "R to refresh" : "No replies yet", 120, 68, TFT_WHITE);
+    text(pending ? "Loading history..." : *error ? error : "No messages yet", 120, 68, TFT_WHITE);
   }
 
   const int first = max(0, index - 2);
@@ -285,31 +301,31 @@ void draw() {
   for (int i = first; i < min(first + 3, count); i++) {
     const int y = 33 + (i - first) * 27;
     const Entry& item = entries[i];
-    const uint16_t color = colors[item.agent];
+    const bool user = item.flags == 4;
+    const uint16_t color = user ? TFT_WHITE : colors[item.agent];
 
     if (i == index) {
       box(0, y, 240, 26, 0x29cb);
       box(0, y, 3, 26, color);
     }
 
-    if (!read[i]) {
-      box(6, y + 5, 4, 4, color);
-    }
-
     const uint32_t age = item.minutes + (millis() - loadedAt) / 60000;
     const String when = age >= 1440 ? String(age / 1440) + "d" : age >= 60 ? String(age / 60) + "h" :
                         age ? String(age) + "m" : "now";
-    text(names[item.agent], 32, y + 3, color);
-    caption(item.project, 110, y + 3, 17, 0, muted);
+    text(user ? "You" : names[item.agent], 26, y + 3, color);
+    caption(item.project, 107, y + 3, 17, 0, muted);
 
     if (item.flags == 1) {
       text("ASK", 177, y + 3, TFT_YELLOW);
     }
 
     text(when, 216, y + 3, muted);
-    caption(item.preview, 121, y + 15, 37, 0, read[i] ? muted : TFT_WHITE);
+    caption(item.preview, 121, y + 15, 37, 0, i == index ? TFT_WHITE : muted);
   }
 
-  text(loading ? "Esc cancel" : count ? "Up/Down  Enter read  R refresh  Esc" : "R refresh   Esc back", 120, 121, muted);
+  const bool gone = !Control::liveRow(agent, sessionKey);
+  const char* hint = pending ? "Esc cancel" : gone ? "Unavailable   Esc back" :
+    *error || !count ? "R refresh   Esc back" : "Up/Down  Enter read  R refresh  Esc";
+  text(hint, 120, 121, gone || *error ? TFT_YELLOW : muted);
 }
 }

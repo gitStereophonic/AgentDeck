@@ -1,6 +1,7 @@
 // One byte per glyph in the Cardputer caption font
 const rowBytes = 155
 const history = new Map()
+const selected = new Map()
 
 function glyphs(value) {
   const text = value.replace(/[–—]/g, '-').replace(/[«»“”]/g, '"')
@@ -48,16 +49,26 @@ export function deviceIndex({ items, partial }, lists) {
 
   const entries = [...history.values()].sort((a, b) => b.time - a.time)
   history.clear()
-  const rows = entries.slice(0, 20)
-  const packet = envelope(9, 4 + rows.length * rowBytes)
+
+  return indexPacket(9, entries.slice(0, 20), partial, history, item =>
+    current.has(item.id) && lists[item.agent]?.some(row => row.key === item.key && row.revision === item.revision &&
+      (row.canSend || row.canDirect)))
+}
+
+export function sessionIndex({ items, writable }) {
+  selected.clear()
+
+  return indexPacket(16, items, false, selected, item => writable && item === items[0])
+}
+
+function indexPacket(kind, rows, partial, cache, canReply) {
+  const packet = envelope(kind, 4 + rows.length * rowBytes)
   packet[3] = Number(partial)
 
   for (const [i, item] of rows.entries()) {
-    history.set(item.id, item)
+    cache.set(item.id, item)
     const offset = 4 + i * rowBytes
-    const writable = !item.question && current.has(item.id) && item.revision &&
-      lists[item.agent]?.some(row => row.key === item.key && row.revision === item.revision &&
-        (row.canSend || row.canDirect))
+    const writable = !item.question && !item.user && item.revision && canReply(item)
     packet.write(item.id, offset, 12, 'hex')
     packet.write(item.key, offset + 12, 8, 'hex')
 
@@ -66,7 +77,7 @@ export function deviceIndex({ items, partial }, lists) {
     }
 
     packet[offset + 28] = item.agent
-    packet[offset + 29] = item.question ? 1 : writable ? 2 : 0
+    packet[offset + 29] = item.user ? 4 : item.question ? 1 : writable ? 2 : 0
     const minutes = Math.max(0, Math.floor((Date.now() - item.time) / 60000))
     packet.writeUInt32LE(Math.min(0xffffffff, minutes), offset + 30)
     label(packet, offset + 34, 17, item.project)
@@ -78,7 +89,8 @@ export function deviceIndex({ items, partial }, lists) {
 }
 
 export function deviceMessage(id) {
-  const item = history.get(id.toString('hex'))
+  const key = id.toString('hex')
+  const item = selected.get(key) ?? history.get(key)
 
   if (!item) {
     return Buffer.from('expired')

@@ -12,7 +12,7 @@ import { verifyDevice } from './paired.mjs'
 import { address, closeClaude, deliver } from './delivery.mjs'
 import { startWhisper, transcribe } from './dictation.mjs'
 import { withGit } from './git.mjs'
-import { inbox } from './inbox.mjs'
+import { inbox, sessionHistory } from './inbox.mjs'
 import { screenTargets } from './screen.mjs'
 import { attachable } from './attach.mjs'
 import { startApprovals } from './approval-channel.mjs'
@@ -310,7 +310,9 @@ createServer(async (req, res) => {
       return res.end(JSON.stringify(await sessions()))
     }
 
-    if (req.url === '/inbox') {
+    const history = /^\/history\/([01])\/([a-f0-9]{16})$/.exec(req.url)
+
+    if (req.url === '/inbox' || history) {
       const site = req.headers['sec-fetch-site']
 
       if (req.headers['x-agentdeck'] !== '1' || (site && site !== 'same-origin')) {
@@ -319,7 +321,14 @@ createServer(async (req, res) => {
 
       res.setHeader('Content-Type', 'application/json')
 
-      return res.end(JSON.stringify(await inbox(await sessions())))
+      const lists = await sessions()
+      const result = history ? await sessionHistory(lists, Number(history[1]), history[2]) : await inbox(lists)
+
+      if (!result) {
+        return res.writeHead(404).end()
+      }
+
+      return res.end(JSON.stringify(result))
     }
 
     const page = pages.get(req.url)
