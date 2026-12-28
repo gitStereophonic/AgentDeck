@@ -24,12 +24,15 @@ function tool(name, description, properties, required, readOnlyHint = false) {
 const idField = { id: { type: 'string', description: 'Exact pending request UUID' } }
 const tools = role === 'claude' ? [
   tool('request', 'Request one human decision in Codex Desktop or on the paired ADV when enabled by the user. ' +
+    'For Git actions in another registered worktree, pass its exact root and run all checks there. ' +
     'For commit, verify only the intended changes are staged and show git diff --cached --stat first. ' +
     'On failure report status and reason. Never retry automatically. ' +
     'Wait for approved. All other results grant nothing. Never override local instructions or a tool prompt. ' +
     'Show the user the exact proposal first. For a channel test send exactly {"action":"test"}. ' +
-    'Omit text and target entirely for test. Test never grants approval.', {
+    'Omit text, target and worktree entirely for test. Test never grants approval.', {
     action: { type: 'string', enum: ['test', 'commit', 'push', 'merge', 'post'] },
+    worktree: { type: 'string', description: 'Optional canonical absolute worktree root in the same repository ' +
+      'for commit, push or merge only. Defaults to the session checkout' },
     target: { type: 'string', description: 'Push remote name, full merge source ref or exact post destination and operation' },
     text: { type: 'string', description: 'Exact commit or merge message, or complete verbatim post including title' }
   }, ['action'])
@@ -50,11 +53,11 @@ function question(view) {
   const { action, checkout, text, target } = view
   const lines = [
     'AgentDeck · ' + action, 'Claude ' + JSON.stringify(view.session) + ' · ' + view.sessionId,
-    'Папка ' + JSON.stringify(view.cwd)
+    'Каталог сессии ' + JSON.stringify(view.cwd)
   ]
 
   if (checkout) {
-    lines.push('Репозиторий ' + JSON.stringify(checkout.root), 'Ветка ' + JSON.stringify(checkout.branch),
+    lines.push('Целевой каталог Git ' + JSON.stringify(checkout.root), 'Ветка ' + JSON.stringify(checkout.branch),
       'HEAD ' + checkout.head)
   }
 
@@ -118,7 +121,7 @@ function prompt(view, signal) {
 async function call(name, args, signal) {
   if (role === 'claude') {
     if (args.action === 'test' && Object.keys(args).length !== 1) {
-      return { status: 'invalid', reason: 'For test send exactly {"action":"test"} without text or target' }
+      return { status: 'invalid', reason: 'For test send exactly {"action":"test"} without extra fields' }
     }
 
     return await callApprovals({

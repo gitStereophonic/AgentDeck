@@ -15,8 +15,13 @@ function printable(value, limit, multiline = false) {
     !/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u.test(multiline ? value.replaceAll('\n', '') : value)
 }
 
-function valid({ action, target, text, ...other }) {
+function valid({ action, target, text, worktree, ...other }) {
   const required = fields.get(action)
+
+  if (worktree !== undefined && (!['commit', 'push', 'merge'].includes(action) ||
+      !printable(worktree, 512) || !worktree.startsWith('/'))) {
+    return false
+  }
 
   if (!required || Object.keys(other).length ||
       (required.includes('text') ? !printable(text, 4000, true) : text !== undefined) ||
@@ -54,17 +59,22 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
     }
 
     const { pid, startedAt, kind, name } = agent
+    const source = { sessionId, cwd, pid, startedAt, kind, name }
     let checkout = null
 
     if (proposal.action !== 'test') {
       try {
-        checkout = await git(cwd, proposal)
+        const { registration, ...scope } = await git(cwd, proposal)
+        checkout = scope
+
+        if (registration) {
+          source.registration = registration
+        }
       } catch (error) {
         return { error: approvalGitFailure(error) }
       }
     }
 
-    const source = { sessionId, cwd, pid, startedAt, kind, name }
     const view = { ...proposal, session: name || 'Claude', sessionId, cwd, checkout }
 
     if (!printable(view.session, 256) || JSON.stringify(view).length > 8000) {

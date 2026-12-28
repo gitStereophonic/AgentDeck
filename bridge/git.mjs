@@ -1,8 +1,8 @@
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { open, readdir, realpath } from 'node:fs/promises'
+import { open, readdir, readFile, realpath, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { basename, dirname, isAbsolute, join, sep } from 'node:path'
+import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { promisify } from 'node:util'
 import { claudeFile } from './activity.mjs'
@@ -29,16 +29,18 @@ async function locate(cwd) {
   }
 
   try {
-    const paths = await git(cwd, 'rev-parse', '--show-toplevel', '--path-format=absolute', '--git-common-dir')
-    const [root, common, end] = paths.split('\n')
+    const paths = await git(cwd, 'rev-parse', '--show-toplevel', '--path-format=absolute',
+      '--git-common-dir', '--absolute-git-dir')
+    const [root, common, gitDir, end] = paths.split('\n')
 
-    if (end !== '' || !isAbsolute(root) || !isAbsolute(common) || root === home || root === sep) {
+    if (end !== '' || !isAbsolute(root) || !isAbsolute(common) || !isAbsolute(gitDir) ||
+        root === home || root === sep) {
       return null
     }
 
     const primary = basename(common) === '.git' ? dirname(common) : root
 
-    return { root, repository: basename(primary), worktree: root === primary ? null : basename(root) }
+    return { root, common, gitDir, repository: basename(primary), worktree: root === primary ? null : basename(root) }
   } catch (error) {
     if (/^fatal: not a git repository\b/m.test(error.stderr) || error.code === 'ENOTDIR') {
       return null
@@ -125,7 +127,7 @@ async function inspect({ root, repository, worktree }) {
 // Only deliberate, fixed codes can cross the approval channel
 const gitFailures = new Set([
   'checkout_missing', 'detached_head', 'invalid_remote', 'git_busy', 'dirty_worktree',
-  'already_merged', 'empty_index', 'empty_diff', 'unreadable_diff', 'diff_changed'
+  'already_merged', 'empty_index', 'empty_diff', 'unreadable_diff', 'diff_changed', 'invalid_worktree'
 ])
 
 class ApprovalGitError extends Error {}
@@ -134,12 +136,67 @@ export function approvalGitFailure(error) {
   return error instanceof ApprovalGitError && gitFailures.has(error.message) ? error.message : 'git_unavailable'
 }
 
-// Always read the live checkout, never the cached dashboard summary
-export async function approvalGit(cwd, { action, target }) {
-  const tree = await locate(cwd)
+// Consult the session's registry before running Git in a requested directory
+async function registeredTree(session, path) {
+  const records = await git(session.root, 'worktree', 'list', '--porcelain', '-z')
+  const entries = records.split('\0\0').map(record => record.split('\0'))
+    .filter(fields => fields[0] === 'worktree ' + path)
 
-  if (!tree) {
+  if (entries.length !== 1 || entries[0].some(field => /^(bare|prunable)( |$)/.test(field)) ||
+      await realpath(path) !== path) {
+    throw new ApprovalGitError('invalid_worktree')
+  }
+
+  const tree = await locate(path)
+
+  if (!tree || tree.root !== path || tree.common !== session.common ||
+      await realpath(tree.gitDir) !== tree.gitDir) {
+    throw new ApprovalGitError('invalid_worktree')
+  }
+
+  // A substituted .git file could point to another index in the same repository
+  if (tree.gitDir !== tree.common) {
+    if (dirname(tree.gitDir) !== join(tree.common, 'worktrees')) {
+      throw new ApprovalGitError('invalid_worktree')
+    }
+
+    const backlink = await readFile(join(tree.gitDir, 'gitdir'), 'utf8')
+
+    if (resolve(tree.gitDir, backlink.replace(/\r?\n$/, '')) !== join(path, '.git')) {
+      throw new ApprovalGitError('invalid_worktree')
+    }
+  } else if (tree.gitDir !== join(path, '.git')) {
+    throw new ApprovalGitError('invalid_worktree')
+  }
+
+  // Pin both the checkout and its registration across preview and decision
+  const identity = await Promise.all([session.common, session.gitDir, tree.root, tree.gitDir].map(async dir => {
+    const info = await stat(dir, { bigint: true })
+
+    return [dir, String(info.dev), String(info.ino), String(info.birthtimeNs)]
+  }))
+
+  return { ...tree, registration: JSON.stringify(identity) }
+}
+
+// Always read the live checkout, never the cached dashboard summary
+export async function approvalGit(cwd, { action, target, worktree }) {
+  const session = await locate(cwd)
+
+  if (!session) {
     throw new ApprovalGitError('checkout_missing')
+  }
+
+  let tree = session
+
+  if (worktree !== undefined) {
+    if (!['commit', 'push', 'merge'].includes(action)) {
+      throw new ApprovalGitError('invalid_worktree')
+    }
+
+    tree = await registeredTree(session, worktree).catch(() => {
+      throw new ApprovalGitError('invalid_worktree')
+    })
   }
 
   const { root } = tree
@@ -153,6 +210,10 @@ export async function approvalGit(cwd, { action, target }) {
   })
   const head = await read('rev-parse', '--verify', 'HEAD^{commit}')
   const scope = { root, branch, head }
+
+  if (tree.registration) {
+    scope.registration = tree.registration
+  }
 
   if (action === 'post') {
     return scope
