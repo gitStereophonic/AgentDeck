@@ -5,7 +5,7 @@
 namespace Alerts {
 uint32_t updates;
 enum AgentId { Claude, Codex };
-enum State : uint8_t { Working = 0, NeedsInput = 2, Done = 3, Idle = 4, Failed = 6 };
+enum State : uint8_t { Working = 0, NeedsInput = 2, Done = 3, Idle = 4, Stopped = 5, Failed = 6 };
 
 struct Status {
   uint8_t key[8], state;
@@ -14,11 +14,11 @@ struct Status {
 struct Watch {
   Status previous[20];
   int count;
-  bool pending;
+  uint8_t pending;
 
   void observe(AgentId id, const Agent& agent, bool continuous) {
     if (!continuous || !agent.count) {
-      pending = false;
+      pending = 0;
       count = 0;
     }
 
@@ -40,12 +40,21 @@ struct Watch {
 
         if (last.state != NeedsInput && row.state == NeedsInput) {
           NoticeLog::record(id, NoticeLog::Input, row);
+
+          if (id == Claude) {
+            enqueue(id, SoundFiles::Attention);
+          }
+
           notify = true;
         } else if (last.state == Working && finished) {
           NoticeLog::record(id, NoticeLog::Finished, row);
+          enqueue(id, SoundFiles::Completion);
           notify = true;
         } else if (last.state != Failed && row.state == Failed) {
           NoticeLog::record(id, NoticeLog::Failure, row);
+          enqueue(id, SoundFiles::Error);
+        } else if (id == Codex && last.state == Working && row.state == Stopped) {
+          enqueue(id, SoundFiles::Attention);
         }
 
         break;
@@ -54,7 +63,6 @@ struct Watch {
 
     if (notify) {
       updates++;
-      pending = Settings::volume(id) > 0;
     }
 
     count = agent.count;
@@ -62,6 +70,12 @@ struct Watch {
     for (int i = 0; i < count; i++) {
       memcpy(previous[i].key, agent.rows[i].key, sizeof(previous[i].key));
       previous[i].state = agent.rows[i].state;
+    }
+  }
+
+  void enqueue(AgentId id, SoundFiles::Event kind) {
+    if (Settings::volume(id) && strcmp(Settings::sounds.names[id][kind], "-")) {
+      pending |= 1 << kind;
     }
   }
 } watches[2];
@@ -99,62 +113,138 @@ int render(AgentId id, int16_t* samples) {
   return count;
 }
 
+bool prepare(const char* file, SoundFiles::Clip& audio) {
+  using namespace SoundFiles;
+  const auto card = NoticeLog::state.load();
+  const bool ready = card == NoticeLog::Ready;
+  const Job state = job.load();
+  const bool timedOut = millis() - started > 1500;
+  const bool current = ready && mount == NoticeLog::mountId.load() && !timedOut;
+
+  if (state == SoundFiles::Done) {
+    const bool match = file && *file && !strcmp(requested, file);
+
+    if (!*requested && SoundMenu::active && !SoundMenu::rescan) {
+      if (ok && current) {
+        SoundMenu::catalog = listing;
+      }
+
+      SoundMenu::notice = SoundMenu::catalog.count ? "" : "No WAV in /ADSOUNDS   R scan";
+    } else if (match && ok && current) {
+      audio = std::move(clip);
+    }
+
+    clip.samples.reset();
+    job.store(SoundFiles::Idle);
+
+    if (match) {
+      return true;
+    }
+  } else if (state != SoundFiles::Idle) {
+    if (!current) {
+      Job queued = Queued;
+      job.compare_exchange_strong(queued, SoundFiles::Idle);
+
+      if (!*requested && SoundMenu::active) {
+        SoundMenu::notice = "Card unavailable   R scan";
+      }
+    }
+
+    return !current || !file || !*file;
+  }
+
+  if (file && *file && ready) {
+    submit(file);
+
+    return false;
+  }
+
+  if (SoundMenu::rescan && card != NoticeLog::Loading) {
+    SoundMenu::rescan = false;
+
+    if (ready) {
+      submit("");
+    } else {
+      SoundMenu::notice = "Card unavailable   R scan";
+    }
+  }
+
+  return true;
+}
+
 void update(bool online, bool quiet) {
   static int16_t samples[maxSamples];
+  static SoundFiles::Clip audio;
   static uint32_t started;
   static bool playing;
+  static AgentId owner;
   auto& speaker = M5Cardputer.Speaker;
 
   for (AgentId id : {Claude, Codex}) {
     if (!online || !Settings::volume(id)) {
-      watches[id].pending = false;
+      watches[id].pending = 0;
     }
   }
 
-  // Dictation takes ownership of the codec until the last samples have drained
+  // Recording ends the speaker before taking ownership of the codec
   if (M5Cardputer.Mic.isRunning()) {
     playing = false;
+    audio.samples.reset();
 
     return;
   }
 
   if (playing) {
-    if (millis() - started < 350 || speaker.isPlaying()) {
+    if (Settings::volume(owner) && !quiet && (millis() - started < 350 || speaker.isPlaying())) {
       return;
     }
 
     speaker.end();
     playing = false;
+    audio.samples.reset();
   }
 
   const bool test = Settings::preview >= 0;
 
   if (quiet || (!test && !watches[Claude].pending && !watches[Codex].pending)) {
+    prepare(nullptr, audio);
+
     return;
   }
 
-  const AgentId id = test ? AgentId(Settings::preview) : watches[Codex].pending ? Codex : Claude;
+  const AgentId id = test ? AgentId(Settings::preview / 3) : watches[Codex].pending ? Codex : Claude;
+  const auto mask = watches[id].pending;
+  const int kind = test ? Settings::preview % 3 : (mask & (1 << SoundFiles::Error)) ? SoundFiles::Error :
+    (mask & (1 << SoundFiles::Attention)) ? SoundFiles::Attention : SoundFiles::Completion;
+  const char* file = (test ? Settings::soundDraft : Settings::sounds).names[id][kind];
+  const auto volume = Settings::volume(id);
+  const bool off = !volume || !strcmp(file, "-");
+
+  if (!off && !prepare(file, audio)) {
+    return;
+  }
 
   if (test) {
     Settings::preview = -1;
+    SoundMenu::notice = off ? "Sound off" : *file && !audio.samples ? "WAV unavailable   Using default" : "";
   } else {
-    watches[id].pending = false;
+    watches[id].pending = 0;
   }
 
-  const auto volume = Settings::volume(id);
-
-  if (!volume) {
+  if (off) {
     return;
   }
 
-  const int count = render(id, samples);
+  const int count = audio.samples ? audio.length : render(id, samples);
   speaker.setVolume(volume);
 
-  if (speaker.playRaw(samples, count, sampleRate)) {
+  if (speaker.playRaw(audio.samples ? audio.samples.get() : samples, count, audio.samples ? audio.rate : sampleRate)) {
+    owner = id;
     started = millis();
     playing = true;
   } else {
     speaker.end();
+    audio.samples.reset();
   }
 }
 }
