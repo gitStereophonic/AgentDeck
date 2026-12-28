@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
-import { approvalGit } from './git.mjs'
+import { approvalGit, approvalGitFailure } from './git.mjs'
 
 const fields = new Map([
   ['commit', ['text']],
@@ -47,29 +47,38 @@ export function approvalQueue(listAgents, { lifetime = 180000, git = approvalGit
         !['interactive', 'background'].includes(agent.kind) ||
         !Number.isSafeInteger(agent.pid) || agent.pid <= 1 || !Number.isSafeInteger(agent.startedAt) ||
         agent.startedAt <= 0 || !printable(cwd, 512) || !cwd.startsWith('/')) {
-      throw new Error('Expected a single live Claude session')
+      return { error: matches.length ? 'session_changed' : 'session_missing' }
     }
 
     const { pid, startedAt, kind, name } = agent
-    const checkout = proposal.action === 'test' ? null : await git(cwd, proposal)
+    let checkout = null
+
+    if (proposal.action !== 'test') {
+      try {
+        checkout = await git(cwd, proposal)
+      } catch (error) {
+        return { error: approvalGitFailure(error) }
+      }
+    }
+
     const source = { sessionId, cwd, pid, startedAt, kind, name }
     const view = { ...proposal, session: name || 'Claude', sessionId, cwd, checkout }
 
     if (!printable(view.session, 256) || JSON.stringify(view).length > 8000) {
-      throw new Error('Cannot display complete request')
+      return { error: 'invalid_preview' }
     }
 
     return { source, view }
   }
 
-  function finish(entry, status) {
+  function finish(entry, status, reason) {
     if (!pending.delete(entry.id)) {
       return 'expired'
     }
 
     clearTimeout(entry.timer)
     entry.signal.removeEventListener('abort', entry.cancel)
-    entry.resolve({ status, id: entry.id, action: entry.proposal.action })
+    entry.resolve({ status, id: entry.id, action: entry.proposal.action, ...(reason ? { reason } : {}) })
 
     return status
   }
@@ -77,16 +86,31 @@ export function approvalQueue(listAgents, { lifetime = 180000, git = approvalGit
   async function request(source, input, signal) {
     const proposal = structuredClone(input)
 
-    if (!proposal || !valid(proposal) || typeof source?.sessionId !== 'string' ||
-        !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(source.sessionId)) {
+    if (!proposal || !valid(proposal)) {
       return { status: 'invalid' }
     }
 
-    const initial = await snapshot(source, proposal).catch(() => null)
+    if (typeof source?.sessionId !== 'string' ||
+        !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(source.sessionId)) {
+      return { status: 'invalid_session' }
+    }
 
-    if (!initial || signal.aborted || pending.size >= 16 ||
-        [...pending.values()].some(item => item.source.sessionId === source.sessionId)) {
-      return { status: 'unavailable' }
+    const initial = await snapshot(source, proposal).catch(() => ({ error: 'sessions_unavailable' }))
+
+    if (signal.aborted) {
+      return { status: 'cancelled' }
+    }
+
+    if (initial.error) {
+      return { status: initial.error }
+    }
+
+    if ([...pending.values()].some(item => item.source.sessionId === source.sessionId)) {
+      return { status: 'already_pending' }
+    }
+
+    if (pending.size >= 16) {
+      return { status: 'queue_full' }
     }
 
     return new Promise(resolve => {
@@ -121,11 +145,22 @@ export function approvalQueue(listAgents, { lifetime = 180000, git = approvalGit
     return { count, generation }
   }
 
-  async function same(entry) {
-    const now = await snapshot(entry.source, entry.proposal).catch(() => null)
+  async function recheck(entry) {
+    const now = await snapshot(entry.source, entry.proposal).catch(() => ({ error: 'sessions_unavailable' }))
 
-    return now && pending.get(entry.id) === entry && Date.now() < entry.expires &&
-      isDeepStrictEqual(now.source, entry.source) && isDeepStrictEqual(now.view, entry.view)
+    if (pending.get(entry.id) !== entry || Date.now() >= entry.expires) {
+      return 'expired'
+    }
+
+    if (now.error) {
+      return now.error
+    }
+
+    if (!isDeepStrictEqual(now.source, entry.source)) {
+      return 'session_changed'
+    }
+
+    return isDeepStrictEqual(now.view, entry.view) ? null : 'scope_changed'
   }
 
   // Claim the decision before awaiting Git, even if the other screen is still open
@@ -140,8 +175,10 @@ export function approvalQueue(listAgents, { lifetime = 180000, git = approvalGit
       return finish(entry, word === 'decline' ? 'declined' : 'cancelled')
     }
 
-    if (!await same(entry)) {
-      return finish(entry, 'stale')
+    const reason = await recheck(entry)
+
+    if (reason) {
+      return finish(entry, 'stale', reason)
     }
 
     return finish(entry, word === 'test' ? 'test-only' : 'approved')
@@ -150,7 +187,19 @@ export function approvalQueue(listAgents, { lifetime = 180000, git = approvalGit
   async function preview(id, render) {
     const entry = pending.get(id)
 
-    if (!entry || !await same(entry) || entry.deciding) {
+    if (!entry || entry.deciding) {
+      return null
+    }
+
+    const reason = await recheck(entry)
+
+    if (entry.deciding || pending.get(id) !== entry) {
+      return null
+    }
+
+    if (reason) {
+      finish(entry, 'stale', reason)
+
       return null
     }
 
@@ -182,8 +231,10 @@ export function approvalQueue(listAgents, { lifetime = 180000, git = approvalGit
     signal.addEventListener('abort', entry.cancel, { once: true })
 
     try {
-      if (!await same(entry)) {
-        return finish(entry, 'stale')
+      const reason = await recheck(entry)
+
+      if (reason) {
+        return finish(entry, 'stale', reason)
       }
 
       if (entry.deciding) {

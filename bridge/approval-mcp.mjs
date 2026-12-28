@@ -22,7 +22,9 @@ function tool(name, description, properties, required, readOnlyHint = false) {
 
 const idField = { id: { type: 'string', description: 'Exact pending request UUID' } }
 const tools = role === 'claude' ? [
-  tool('request', 'Ask the user in Codex about one action. Only use when explicitly enabled by the user. ' +
+  tool('request', 'Request one human decision in Codex Desktop or on the paired ADV when enabled by the user. ' +
+    'For commit, verify only the intended changes are staged and show git diff --cached --stat first. ' +
+    'On failure report status and reason. Never retry automatically. ' +
     'Wait for approved. All other results grant nothing. Never override local instructions or a tool prompt. ' +
     'Show the user the exact proposal first. Test never grants approval.', {
     action: { type: 'string', enum: ['test', 'commit', 'push', 'merge', 'post'] },
@@ -205,7 +207,7 @@ async function handle({ id, method, params, result, error }) {
   calls.set(id, controller)
 
   try {
-    const value = await call(params.name, args, controller.signal).catch(() => ({ status: 'unavailable' }))
+    const value = await call(params.name, args, controller.signal).catch(() => ({ status: 'channel_unavailable' }))
 
     if (!controller.signal.aborted) {
       send({ id, result: { content: [{ type: 'text', text: JSON.stringify(value) }] } })
