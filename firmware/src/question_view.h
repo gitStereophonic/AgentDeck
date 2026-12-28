@@ -4,6 +4,9 @@ namespace Questions {
 enum Page { Closed, List, Loading, Choose, Check, Result };
 Page page = Closed;
 Inbox::Transfer job;
+Inbox::Transfer probe;
+bool paused, checking, checkFailed;
+uint32_t lastLive;
 constexpr uint16_t accent = 0x67f9, muted = 0xb59c;
 constexpr int lines = 8;
 uint32_t started, deadline;
@@ -55,6 +58,8 @@ const Row* live(int index) {
 void finish(const char* message) {
   job.data.reset();
   memset(job.request, 0, sizeof(job.request));
+  memset(answers, 0, sizeof(answers));
+  paused = checking = checkFailed = false;
   notice = message;
   page = message ? Result : Closed;
 }
@@ -173,12 +178,64 @@ void show(int index) {
 }
 
 bool expired() {
-  return !linked || int32_t(deadline - millis()) <= 0 || !live(cursor);
+  return int32_t(deadline - millis()) <= 0;
+}
+
+bool online() {
+  return linked && WiFi.isConnected() && live(cursor);
+}
+
+void checkConnection() {
+  if (!online()) {
+    paused = true;
+    checking = checkFailed = displayed = false;
+
+    if (millis() - lastLive >= 10000) {
+      finish("Question offline - check Mac");
+    }
+
+    return;
+  }
+
+  lastLive = received;
+
+  if (!paused || probe.busy.load() || checkFailed) {
+    return;
+  }
+
+  // Keep the form buffer and its borrowed strings alive during the status check
+  if (!checking) {
+    probe.request[0] = Inbox::questionCheckOp;
+    memcpy(probe.request + 1, job.data.get() + 4, 16);
+    checking = probe.launch();
+    checkFailed = !checking;
+
+    return;
+  }
+
+  checking = false;
+  const auto* reply = probe.data.get();
+
+  if (!reply || probe.size != 4 || reply[3] > 1) {
+    checkFailed = true;
+  } else if (!reply[3]) {
+    finish("Question closed - check Mac");
+  } else {
+    paused = displayed = false;
+  }
+
+  probe.data.reset();
 }
 
 void update() {
-  if ((page == Choose || page == Check) && expired()) {
-    finish("Question closed - check Mac");
+  if (page == Choose || page == Check) {
+    if (expired()) {
+      finish("Question closed - check Mac");
+    } else {
+      checkConnection();
+    }
+
+    return;
   }
 
   if (page != Loading || job.busy.load()) {
@@ -204,7 +261,9 @@ void update() {
   }
 
   memset(answers, 0, sizeof(answers));
+  lastLive = received;
   show(0);
+  checkConnection();
 }
 
 void key(Keyboard_Class& keys, const Keyboard_Class::KeysState& state) {
@@ -239,6 +298,14 @@ void key(Keyboard_Class& keys, const Keyboard_Class::KeysState& state) {
 
   if (expired()) {
     finish("Question closed - check Mac");
+
+    return;
+  }
+
+  if (paused || !online()) {
+    if (c == 'r' && checkFailed && online()) {
+      checkFailed = false;
+    }
 
     return;
   }
@@ -418,6 +485,15 @@ void draw() {
     if (endLine > lines) {
       const int height = max(2, lines * 80 / endLine);
       box(237, 33 + min(top, endLine - lines) * (80 - height) / (endLine - lines), 2, height, accent);
+    }
+
+    if (paused || !online()) {
+      const char* hint = !online() ? "Reconnecting...  Picks kept  Esc exit" :
+        checkFailed ? "R check again  Picks kept  Esc exit" : "Checking question...  Esc exit";
+      text(hint, 120, 121, TFT_YELLOW);
+      displayed = false;
+
+      return;
     }
 
     const char* hint = check ? (top + lines >= endLine ? "Y send  Del edit  M Mac  Esc close" :
