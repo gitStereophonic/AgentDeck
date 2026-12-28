@@ -64,7 +64,7 @@ function putContext(packet, offset, context) {
 
 function pack(lists, version) {
   const count = lists.reduce((sum, list) => sum + Math.min(20, list?.length || 0), 0)
-  const modes = version === 'ADQ7'
+  const modes = version === 'ADQ7' || version === 'ADQ8'
   const context = modes || version === 'ADQ6'
   const header = modes ? 29 : context ? 28 : version === 'ADQ4' || version === 'ADQ5' ? 22 : 14
   const stride = Math.min(header + 81, Math.floor(1400 / Math.max(1, count)))
@@ -124,11 +124,17 @@ async function sessions(version = 'ADQ4') {
 
   const payload = pack(await response.json(), version)
 
-  if (version === 'ADQ5' || version === 'ADQ6' || version === 'ADQ7') {
-    const update = Buffer.alloc(4)
-    update.writeUInt32LE(offeredVersion())
+  if (['ADQ5', 'ADQ6', 'ADQ7', 'ADQ8'].includes(version)) {
+    const trailer = Buffer.alloc(version === 'ADQ8' ? 10 : 4)
+    trailer.writeUInt32LE(offeredVersion())
 
-    return Buffer.concat([payload, update])
+    if (version === 'ADQ8') {
+      const now = new Date()
+      trailer.writeUInt32LE(Math.floor(now.getTime() / 1000), 4)
+      trailer.writeInt16LE(-now.getTimezoneOffset(), 8)
+    }
+
+    return Buffer.concat([payload, trailer])
   }
 
   return payload
@@ -137,7 +143,7 @@ async function sessions(version = 'ADQ4') {
 socket.on('message', async (request, peer) => {
   const version = request.toString('latin1', 0, 4)
 
-  if (request.length !== 32 || !['ADQ2', 'ADQ3', 'ADQ4', 'ADQ5', 'ADQ6', 'ADQ7'].includes(version) ||
+  if (request.length !== 32 || !['ADQ2', 'ADQ3', 'ADQ4', 'ADQ5', 'ADQ6', 'ADQ7', 'ADQ8'].includes(version) ||
       performance.now() - last < 500 || !localPeer(peer.address)) {
     return
   }
