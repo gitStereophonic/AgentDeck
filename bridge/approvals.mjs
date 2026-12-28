@@ -64,7 +64,21 @@ export const approvalLifetime = 240_000
 
 export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = approvalGit, notify } = {}) {
   const pending = new Map()
+  const receipts = new Map()
   let generation = 0
+
+  // Store only the last preview ticket and its outcome, never a proposal or a grant
+  function remember(ticket, status) {
+    if (receipts.size >= 64) {
+      const oldest = receipts.keys().next().value
+      clearTimeout(receipts.get(oldest).timer)
+      receipts.delete(oldest)
+    }
+
+    const timer = setTimeout(() => receipts.delete(ticket), 300_000)
+    timer.unref()
+    receipts.set(ticket, { status, timer })
+  }
 
   async function snapshot({ sessionId, cwd, pid: requester }, proposal) {
     const matches = await step('claude_sessions', async () => {
@@ -123,6 +137,10 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
     if (Date.now() >= entry.expires) {
       status = 'expired'
       reason = undefined
+    }
+
+    if (entry.ticket) {
+      remember(entry.ticket, status)
     }
 
     entry.closed.resolve(status)
@@ -296,6 +314,20 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
     return decide(entry, word)
   }
 
+  function outcome(ticket) {
+    const entry = ticket && [...pending.values()].find(item => item.ticket === ticket)
+
+    if (!entry) {
+      return receipts.get(ticket)?.status ?? 'unknown'
+    }
+
+    if (Date.now() >= entry.expires) {
+      return 'expired'
+    }
+
+    return entry.deciding ? 'checking' : 'waiting'
+  }
+
   // Only the original request may act on the decision made on ADV
   async function otherResult(entry) {
     const status = await entry.closed.promise
@@ -373,5 +405,5 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
     }
   }
 
-  return { request, list, review, summary, preview, answer }
+  return { request, list, review, summary, preview, answer, outcome }
 }

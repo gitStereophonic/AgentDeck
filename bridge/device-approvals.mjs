@@ -1,6 +1,6 @@
 // This codec is used only by the verified Cardputer peer on the private socket
 const actions = ['', 'commit', 'push', 'merge', 'post', 'test', 'delete', 'approve full']
-const outcomes = ['unknown', 'approved', 'declined', 'test-only', 'expired', 'stale', 'cancelled']
+const outcomes = ['unknown', 'approved', 'declined', 'test-only', 'expired', 'stale', 'cancelled', 'waiting', 'checking']
 const uuid = bytes => bytes.toString('hex').replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/, '$1-$2-$3-$4-$5')
 const bytes = id => Buffer.from(id.replaceAll('-', ''), 'hex')
 
@@ -79,6 +79,12 @@ export async function deviceApproval(queue, data) {
 
       return frame(op, Math.max(0, outcomes.indexOf(status)))
     }
+  }
+
+  if (op === 27 && data.length === 17) {
+    const status = queue.outcome(uuid(data.subarray(1)))
+
+    return frame(op, Math.max(0, outcomes.indexOf(status)))
   }
 
   throw new Error('Invalid device review')

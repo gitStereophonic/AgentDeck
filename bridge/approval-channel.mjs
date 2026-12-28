@@ -142,9 +142,9 @@ async function serve(socket, queue, questions) {
       typeof request.body === 'string' && /^[a-f0-9]{2,48}$/.test(request.body) &&
       await verifyDevice('/approval', request.body, request.proof)) {
     const data = Buffer.from(request.body, 'hex')
-    const op = ['list', 'preview', 'decision', 'question', 'choices', 'handoff'][data[0] - 20]
+    const op = ['list', 'preview', 'decision', 'question', 'choices', 'handoff', null, 'outcome'][data[0] - 20]
     const reply = await step('device_' + (op ?? 'other'), () =>
-      data[0] >= 23 ? questions.device(data) : deviceApproval(queue, data))
+      data[0] >= 23 && data[0] <= 25 ? questions.device(data) : deviceApproval(queue, data))
     send({ result: reply.toString('base64') })
   } else if (peer.role === 'claude' && request.op === 'request') {
     const source = { sessionId: request.sessionId, cwd: request.cwd, pid: peer.pid }

@@ -1,13 +1,14 @@
 #pragma once
 
 namespace Reviews {
-enum Page { Closed, Loading, List, Reading, Confirm, Result };
+enum Page { Closed, Loading, List, Reading, Confirm, Result, Outcome };
 Page page = Closed;
 Inbox::Transfer job;
 constexpr uint8_t testAction = 5, deleteAction = 6, fullAction = 7;
 const char* actions[] = {"", "commit", "push", "merge", "post", "test", "delete", "approve full"};
 const char* results[] = {"Unknown - check Claude", "Approved", "Declined", "Test only",
-                         "Expired or already answered", "Scope changed", "Cancelled"};
+                         "Expired or already answered", "Scope changed", "Cancelled",
+                         "Still waiting for a decision", "Checking scope..."};
 const char* notice;
 constexpr uint16_t accent = 0x67df, muted = 0xb59c;
 uint32_t started, deadline;
@@ -16,6 +17,13 @@ uint16_t offsets[96];
 uint8_t action;
 char label[33];
 bool displayed;
+
+struct LastDecision {
+  uint32_t started;
+  uint8_t ticket[16], action;
+  char label[33];
+  bool checkOnce;
+} last;
 
 bool online() {
   return linked && WiFi.isConnected();
@@ -62,6 +70,12 @@ void fetch(uint8_t op, const uint8_t* id = nullptr, const char* decision = nullp
 
   if (!job.launch()) {
     finish("Cannot start transfer");
+  } else if (op == Inbox::answerOp) {
+    last.started = started;
+    last.action = action;
+    memcpy(last.label, label, sizeof(label));
+    memcpy(last.ticket, job.request + 1, sizeof(last.ticket));
+    last.checkOnce = false;
   }
 }
 
@@ -140,6 +154,20 @@ bool expired() {
 }
 
 void update() {
+  if (last.action && millis() - last.started >= 300000) {
+    last = {};
+
+    if (page == Outcome) {
+      finish("Check Claude for result");
+    }
+  }
+
+  // Read the outcome once after a lost reply, never send the decision again
+  if (page == Outcome && last.checkOnce && online()) {
+    last.checkOnce = false;
+    fetch(Inbox::outcomeOp, last.ticket);
+  }
+
   if ((page == Reading || page == Confirm) && expired()) {
     finish("Request expired");
   }
@@ -156,9 +184,15 @@ void update() {
   const uint8_t op = job.request[0];
   const auto* data = job.data.get();
 
-  if (op == Inbox::answerOp) {
-    const int status = data && job.size == 4 && data[3] <= 6 ? data[3] : 0;
+  if (op == Inbox::answerOp || op == Inbox::outcomeOp) {
+    const int limit = op == Inbox::answerOp ? 6 : 8;
+    const int status = data && job.size == 4 && data[3] <= limit ? data[3] : 0;
     finish(results[status]);
+
+    if (last.action && (op == Inbox::outcomeOp || !status)) {
+      page = Outcome;
+      last.checkOnce = op == Inbox::answerOp;
+    }
 
     return;
   }
@@ -239,9 +273,22 @@ void key(Keyboard_Class& keys, const Keyboard_Class::KeysState& state) {
     return;
   }
 
+  if (page == Outcome) {
+    if (c == 'r' && last.action && online()) {
+      last.checkOnce = false;
+      fetch(Inbox::outcomeOp, last.ticket);
+    } else if (state.enter) {
+      open();
+    }
+
+    return;
+  }
+
   if (page == List || page == Result) {
     if (c == 'r') {
       open();
+    } else if (c == 't' && last.action) {
+      fetch(Inbox::outcomeOp, last.ticket);
     } else if (page == List && count) {
       if (c == '.' || c == ';') {
         cursor = (cursor + count + (c == '.' ? 1 : -1)) % count;
@@ -344,14 +391,25 @@ void draw() {
   text("CLAUDE APPROVALS", 120, 20, TFT_WHITE);
 
   if (page == Loading) {
-    text(job.request[0] == Inbox::answerOp ? "Sending decision..." : "Loading...", 120, 68, accent);
+    text(job.request[0] == Inbox::answerOp ? "Sending decision..." :
+         job.request[0] == Inbox::outcomeOp ? "Checking result..." : "Loading...", 120, 68, accent);
+
+    return;
+  }
+
+  if (page == Outcome) {
+    text(String("Last request / ") + actions[last.action], 120, 42, accent);
+    caption(last.label, 120, 58, 32, 0, TFT_WHITE);
+    text(last.checkOnce ? "Waiting for Mac..." : notice, 120, 78, TFT_YELLOW);
+    text("Status only - no resend", 120, 96, muted);
+    text(online() ? "R check   Enter list   Esc exit" : "Offline    Esc exit", 120, 122, muted);
 
     return;
   }
 
   if (page == Result || !count) {
     text(page == Result ? notice : "No pending requests", 120, 67, TFT_YELLOW);
-    text("R refresh    Esc exit", 120, 122, muted);
+    text(last.action ? "T last result   R refresh   Esc" : "R refresh    Esc exit", 120, 122, muted);
 
     return;
   }
@@ -372,7 +430,8 @@ void draw() {
   }
 
   if (online()) {
-    text("Up/Down  Enter read  R refresh  Esc", 120, 122, muted);
+    text(last.action ? "Enter read  T last result  R list  Esc" :
+         "Up/Down  Enter read  R refresh  Esc", 120, 122, muted);
   } else {
     text("Reconnecting to Mac...   Esc exit", 120, 122, TFT_YELLOW);
   }
