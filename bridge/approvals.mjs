@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { approvalGit, approvalGitFailure } from './git.mjs'
+import { diagnostic, diagnosticError, record, step } from './approval-diagnostics.mjs'
 
 const fields = new Map([
   ['commit', ['text']],
@@ -66,7 +67,15 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
   let generation = 0
 
   async function snapshot({ sessionId, cwd, pid: requester }, proposal) {
-    const matches = (await listAgents()).filter(item => item.sessionId === sessionId)
+    const matches = await step('claude_sessions', async () => {
+      const agents = await listAgents()
+
+      if (!Array.isArray(agents)) {
+        throw diagnosticError('invalid_list')
+      }
+
+      return agents.filter(item => item.sessionId === sessionId)
+    })
     const [agent] = matches
 
     if (matches.length !== 1 || agent.cwd !== cwd || agent.pid !== requester ||
@@ -82,7 +91,7 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
 
     if (proposal.action !== 'test') {
       try {
-        const { registration, ...scope } = await git(cwd, proposal)
+        const { registration, ...scope } = await step('git_scope', () => git(cwd, proposal))
         checkout = scope
 
         if (registration) {
@@ -134,14 +143,15 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
       return { status: 'invalid_session' }
     }
 
-    const initial = await snapshot(source, proposal).catch(() => ({ error: 'sessions_unavailable' }))
+    const initial = await step('snapshot', () => snapshot(source, proposal), item => item.error ?? 'ok')
+      .catch(error => ({ error: 'sessions_unavailable', details: diagnostic(error) }))
 
     if (signal.aborted) {
       return { status: 'cancelled' }
     }
 
     if (initial.error) {
-      return { status: initial.error }
+      return { status: initial.error, ...initial.details }
     }
 
     if ([...pending.values()].some(item => item.source.sessionId === source.sessionId)) {
@@ -161,6 +171,7 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
       entry.timer = setTimeout(() => finish(entry, 'expired'), lifetime)
       signal.addEventListener('abort', entry.cancel, { once: true })
       pending.set(entry.id, entry)
+      record('queue', 'pending')
       generation = (generation + 1) & 255
 
       if (notify) {
@@ -172,7 +183,7 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
         const setRoute = direct => {
           entry.route ??= direct ? 'direct' : 'shared'
         }
-        Promise.resolve().then(() => notify(available, request, setRoute)).catch(() => {
+        step('notify', () => notify(available, request, setRoute)).catch(() => {
           console.error('AgentDeck approval notification unavailable, check the queue manually')
         }).finally(() => setRoute(false))
       }
@@ -193,7 +204,8 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
   }
 
   async function recheck(entry) {
-    const now = await snapshot(entry.source, entry.proposal).catch(() => ({ error: 'sessions_unavailable' }))
+    const now = await step('recheck', () => snapshot(entry.source, entry.proposal), item => item.error ?? 'ok')
+      .catch(() => ({ error: 'sessions_unavailable' }))
 
     if (pending.get(entry.id) !== entry || Date.now() >= entry.expires) {
       return 'expired'
@@ -204,10 +216,15 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
     }
 
     if (!isDeepStrictEqual(now.source, entry.source)) {
+      record('compare', 'session_changed')
+
       return 'session_changed'
     }
 
-    return isDeepStrictEqual(now.view, entry.view) ? null : 'scope_changed'
+    const same = isDeepStrictEqual(now.view, entry.view)
+    record('compare', same ? 'ok' : 'scope_changed')
+
+    return same ? null : 'scope_changed'
   }
 
   // Claim the decision before awaiting Git, even if the other screen is still open

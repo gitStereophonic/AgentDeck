@@ -9,12 +9,11 @@
 M5Canvas screen(&M5Cardputer.Display);
 WiFiUDP udp;
 mbedtls_gcm_context gcm;
-uint8_t request[32] = {'A','D','Q','A'};
 IPAddress macIP;
 uint8_t packet[1444], plain[1416];
 uint32_t offeredVersion;
-uint32_t sent, received, lastDraw;
-bool listening, pending, linked, detail;
+uint32_t received, lastDraw;
+bool listening, linked, detail;
 int selected, tick;
 Preferences layout;
 int leftAgent = 1;
@@ -172,54 +171,142 @@ bool loadSessions(const uint8_t* data, int length) {
 #include "control.h"
 #include "diagnostics.h"
 
-void pollMac() {
-  uint32_t now = millis();
-  static uint32_t localSince;
+namespace LocalPoll {
+constexpr uint32_t interval = 1250, retry = 1800, maxAge = 4600;
+struct Probe {
+  uint8_t bytes[32] = {'A','D','Q','A'};
+  uint32_t sent;
+};
 
-  if (!WiFi.isConnected()) {
+// Keep earlier challenges until their replies arrive or a newer reply supersedes them
+Probe probes[3];
+int pending;
+uint32_t last;
+
+void receive() {
+  const int size = udp.parsePacket();
+
+  if (!size) {
+    return;
+  }
+
+  const IPAddress source = udp.remoteIP();
+  const int n = udp.read(packet, sizeof(packet));
+  udp.flush();
+
+  if (n != size || n < 34 || n > int(sizeof(packet))) {
+    return;
+  }
+
+  for (int i = 0; i < pending; ++i) {
+    const auto& probe = probes[i];
+
+    if (millis() - probe.sent > maxAge ||
+        mbedtls_gcm_auth_decrypt(&gcm, n - 28, packet, 12, probe.bytes, sizeof(probe.bytes),
+                                packet + n - 16, 16, packet + 12, plain)) {
+      continue;
+    }
+
+    pending = i;
+
+    if (!Diagnostics::accept(plain, n - 28, millis(), probe.sent)) {
+      return;
+    }
+
+    Diagnostics::localIssue = nullptr;
+    macIP = source;
+
+    if (!linked || Remote::active) {
+      Serial.println("DECK local");
+    }
+
     Remote::enable(false);
-    linked = pending = false;
+    linked = true;
+
+    return;
+  }
+}
+
+void sendStatus(uint32_t now) {
+  const uint32_t wait = !pending ? interval : linked && Remote::active ? maxAge : retry;
+
+  if (now - last < wait) {
+    return;
+  }
+
+  last = now;
+  // Try the last known address again if discovery also missed a reply
+  const bool direct = linked && !Remote::active && (pending == 2 || (!pending && !Diagnostics::localIssue));
+  const IPAddress target = direct ? macIP : WiFi.broadcastIP();
+  Probe probe;
+  probe.sent = now;
+  auto& request = probe.bytes;
+  esp_fill_random(request + 4, 12);
+
+  if (mbedtls_gcm_crypt_and_tag(&gcm, MBEDTLS_GCM_ENCRYPT, 0, request + 4, 12,
+                               request, 4, plain, packet, 16, request + 16) ||
+      !udp.beginPacket(target, 8765) || udp.write(request, sizeof(request)) != sizeof(request) ||
+      !udp.endPacket()) {
+    Diagnostics::localIssue = "UDP send failed";
+    udp.stop();
+    listening = false;
+    pending = 0;
+
+    return;
+  }
+
+  if (pending) {
+    Diagnostics::localIssue = "No UDP reply";
+  }
+
+  pending = min(pending + 1, 3);
+
+  for (int i = pending - 1; i > 0; --i) {
+    probes[i] = probes[i - 1];
+  }
+
+  probes[0] = probe;
+}
+}
+
+void pollMac() {
+  const uint32_t now = millis();
+  static uint32_t localSince;
+  static IPAddress bound;
+  const bool wifi = WiFi.isConnected();
+  const IPAddress address = wifi ? WiFi.localIP() : IPAddress();
+
+  if (!wifi || !(bound == address)) {
+    Remote::enable(false);
+    linked = false;
+    LocalPoll::pending = 0;
+    LocalPoll::last = now - LocalPoll::interval;
+    localSince = now;
+    bound = address;
     Diagnostics::badFrame = false;
+    Diagnostics::localIssue = nullptr;
 
     if (listening) {
       udp.stop();
       listening = false;
     }
 
-    return;
-  }
-
-  if (!listening) {
-    listening = udp.begin(8766);
-    sent = now - 5000;
-    localSince = now;
-  }
-
-  if (linked && now - received > 6500) {
-    linked = false;
-    Serial.println("DECK offline");
-  }
-
-  int size = udp.parsePacket();
-
-  if (size) {
-    IPAddress source = udp.remoteIP();
-    int n = udp.read(packet, sizeof(packet));
-    udp.flush();
-
-    if (pending && n == size && n >= 34 && n <= sizeof(packet) &&
-        !mbedtls_gcm_auth_decrypt(&gcm, n - 28, packet, 12, request, 32, packet + n - 16, 16,
-                                  packet + 12, plain) && Diagnostics::accept(plain, n - 28, millis(), sent)) {
-      pending = false;
-      macIP = source;
-
-      if (!linked || Remote::active) {
-        Serial.println("DECK local");
-      }
-
-      Remote::enable(false);
-      linked = true;
+    if (!wifi) {
+      return;
     }
+  }
+
+  if (!listening && now - LocalPoll::last >= LocalPoll::interval) {
+    listening = udp.begin(8766);
+
+    if (!listening) {
+      LocalPoll::last = now;
+      Diagnostics::localIssue = "UDP bind failed";
+    }
+  }
+
+  if (listening) {
+    LocalPoll::receive();
   }
 
   if ((!linked || Remote::active) && now - localSince >= 2500) {
@@ -236,16 +323,14 @@ void pollMac() {
     }
   }
 
-  if (now - sent >= (pending ? 4600 : 1250)) {
-    sent = now;
-    esp_fill_random(request + 4, 12);
-    pending = !mbedtls_gcm_crypt_and_tag(&gcm, MBEDTLS_GCM_ENCRYPT, 0, request + 4, 12,
-                                        request, 4, plain, packet, 16, request + 16);
+  // Check for queued replies before declaring a timeout after a busy frame
+  if (linked && millis() - received > 6500) {
+    linked = false;
+    Serial.println("DECK offline");
+  }
 
-    if (pending && udp.beginPacket(WiFi.broadcastIP(), 8765)) {
-      udp.write(request, sizeof(request));
-      udp.endPacket();
-    }
+  if (listening) {
+    LocalPoll::sendStatus(millis());
   }
 }
 

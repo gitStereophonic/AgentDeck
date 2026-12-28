@@ -17,6 +17,10 @@ uint8_t action;
 char label[33];
 bool displayed;
 
+bool online() {
+  return linked && WiFi.isConnected();
+}
+
 void finish(const char* message) {
   job.data.reset();
   memset(job.request, 0, sizeof(job.request));
@@ -26,8 +30,10 @@ void finish(const char* message) {
 }
 
 void fetch(uint8_t op, const uint8_t* id = nullptr, const char* decision = nullptr) {
-  if (!linked) {
-    finish("Connect to Mac first");
+  if (!online()) {
+    if (page == Closed) {
+      finish("Connect to Mac first");
+    }
 
     return;
   }
@@ -130,12 +136,17 @@ int layout(int pos, bool draw) {
 }
 
 bool expired() {
-  return !linked || int32_t(deadline - millis()) <= 0;
+  return int32_t(deadline - millis()) <= 0;
 }
 
 void update() {
   if ((page == Reading || page == Confirm) && expired()) {
-    finish(linked ? "Request expired" : "Connection lost");
+    finish("Request expired");
+  }
+
+  // A decision requires a fresh key press after the buttons have been drawn online
+  if (page == Confirm && !online()) {
+    displayed = false;
   }
 
   if (page != Loading || job.busy.load()) {
@@ -152,7 +163,7 @@ void update() {
     return;
   }
 
-  if (!data || !linked) {
+  if (!data) {
     finish("Reviews unavailable");
 
     return;
@@ -192,6 +203,13 @@ void update() {
   }
 
   deadline = started + uint32_t(data[20]) * 1000;
+
+  if (expired()) {
+    finish("Request expired");
+
+    return;
+  }
+
   pages = part = 0;
 
   for (int pos = 0; pos < length; pos = layout(pos, false)) {
@@ -255,7 +273,7 @@ void key(Keyboard_Class& keys, const Keyboard_Class::KeysState& state) {
     } else if ((c == '/' || state.enter) && part + 1 < pages) {
       part++;
       displayed = false;
-    } else if (state.enter && part + 1 == pages) {
+    } else if (state.enter && part + 1 == pages && online()) {
       page = Confirm;
       displayed = false;
     }
@@ -263,10 +281,12 @@ void key(Keyboard_Class& keys, const Keyboard_Class::KeysState& state) {
     return;
   }
 
-  if (page == Confirm && displayed) {
+  if (page == Confirm) {
     if (state.del || c == ',') {
       page = Reading;
       displayed = false;
+    } else if (!displayed || !online()) {
+      return;
     } else if (c == 'y' || c == 'Y') {
       // Keep the full action visible and use the short name only on the wire
       fetch(Inbox::answerOp, job.data.get() + 4, action == fullAction ? "full" : actions[action]);
@@ -282,6 +302,7 @@ void draw() {
   box(0, 117, 240, 18, 0x2148);
 
   if (page == Reading || page == Confirm) {
+    const bool connected = online();
     const int seconds = max(0, int32_t(deadline - millis()) / 1000);
     text(String("Claude / ") + actions[action], 68, 20, TFT_WHITE);
     text(String(seconds) + "s", 218, 20, TFT_YELLOW);
@@ -289,14 +310,25 @@ void draw() {
     if (page == Reading) {
       text(String(part + 1) + "/" + pages, 154, 20, TFT_WHITE);
       layout(offsets[part], true);
-      text(part + 1 == pages ? "< Back   Enter decide   Esc exit" :
-           "< Back   Enter next   Esc exit", 120, 122, muted);
+      const char* hint = !connected ? "Offline   < > read   Esc exit" :
+        part + 1 == pages ? "< Back   Enter decide   Esc exit" : "< Back   Enter next   Esc exit";
+      text(hint, 120, 122, connected ? muted : TFT_YELLOW);
     } else {
       caption(label, 120, 41, 32, 0, TFT_WHITE);
       const char* warning = action == testAction ? "Test only - no approval" :
                             action == deleteAction ? "Delete listed items only" :
                             action == fullAction ? "One extra Codex review" : "One request only";
       text(warning, 120, 57, TFT_YELLOW);
+
+      if (!connected) {
+        text("Reconnecting to Mac...", 120, 80, TFT_YELLOW);
+        text("Decision paused", 120, 96, muted);
+        text("Del review    Esc exit", 120, 122, muted);
+        displayed = false;
+
+        return;
+      }
+
       box(6, 76, 111, 28, action == deleteAction ? 0x98c0 : 0x036b);
       box(123, 76, 111, 28, action == deleteAction ? 0x2148 : 0x9106);
       text(String("Y  ") + actions[action], 61, 86, TFT_WHITE);
@@ -339,6 +371,10 @@ void draw() {
     caption(name, wide ? 159 : 146, y, wide ? 25 : 29, i == cursor ? tick / 2 : 0, TFT_WHITE);
   }
 
-  text("Up/Down  Enter read  R refresh  Esc", 120, 122, muted);
+  if (online()) {
+    text("Up/Down  Enter read  R refresh  Esc", 120, 122, muted);
+  } else {
+    text("Reconnecting to Mac...   Esc exit", 120, 122, TFT_YELLOW);
+  }
 }
 }

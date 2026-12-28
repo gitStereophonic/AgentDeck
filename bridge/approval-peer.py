@@ -23,7 +23,10 @@ def executable(pid):
 
 
 def query(*args):
-  return subprocess.check_output(args, text=True, timeout=2).strip()
+  try:
+    return subprocess.check_output(args, text=True, timeout=2).strip()
+  except subprocess.TimeoutExpired:
+    raise SystemExit(124)
 
 
 def parent(pid):

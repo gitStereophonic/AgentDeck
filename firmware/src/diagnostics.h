@@ -2,6 +2,7 @@
 
 namespace Diagnostics {
 bool active, seen, badFrame;
+const char* localIssue;
 uint32_t elapsed;
 
 bool accept(const uint8_t* data, int size, uint32_t at, uint32_t started) {
@@ -128,8 +129,8 @@ void draw() {
   line(4, "Response", measured ? String(elapsed) + " ms" : "--", measured ? blue : muted);
   line(5, "Last reply", age(millis()), online ? TFT_WHITE : muted);
 
-  const char* hint = !wifi ? "W Wi-Fi setup" : !listening ? "Local UDP unavailable" :
-                     badFrame ? "Check Bridge version" : !online ? path.hint :
+  const char* hint = !wifi ? "W Wi-Fi setup" : badFrame ? "Check Bridge version" :
+                     !remote && localIssue ? localIssue : !online ? path.hint :
                      !checking && !controlOk ? "Check Mac service" :
                      partial ? "Check agents on Mac" : remote ? path.hint : "Direct link";
   box(0, 116, 240, 19, 0x2148);
