@@ -9,6 +9,7 @@ import { approvalLifetime, approvalQueue } from './approvals.mjs'
 import { notifyCodex } from './approval-notify.mjs'
 import { deviceApproval } from './device-approvals.mjs'
 import { verifyDevice } from './paired.mjs'
+import { diagnosticError, record, step, traceApproval } from './approval-diagnostics.mjs'
 
 const folder = join(homedir(), '.local', 'share', 'agentdeck', 'approvals')
 const helper = fileURLToPath(new URL('./approval-peer.py', import.meta.url))
@@ -21,7 +22,7 @@ async function directory(create = false) {
   const info = await lstat(folder)
 
   if (!info.isDirectory() || info.uid !== process.getuid() || (info.mode & 0o077)) {
-    throw new Error('Private approval directory required')
+    throw diagnosticError('unsafe_directory')
   }
 
   return folder
@@ -37,46 +38,59 @@ async function identify(socket) {
   // Node pauses a socket when passing it as a child stdio stream
   socket.resume()
 
-  if (signal === 'SIGTERM' && child.killed) {
-    console.error('AgentDeck approval peer verification timed out')
+  if (child.killed && signal === 'SIGTERM') {
+    throw diagnosticError('helper_timeout')
   }
 
-  return code === 0 && !socket.destroyed ? JSON.parse(data) : null
+  if (code !== 0) {
+    throw diagnosticError(code === 124 ? 'peer_query_timeout' : 'helper_failed')
+  }
+
+  if (socket.destroyed) {
+    throw diagnosticError('disconnected')
+  }
+
+  return JSON.parse(data)
 }
 
 // One operation per connection, with at most one outstanding question
 function channel(socket, signal) {
   const controller = new AbortController()
-  const close = () => socket.destroy()
+  let failure
+  const close = error => {
+    failure ??= error
+    socket.destroy()
+  }
+  const cancel = () => close(signal.reason)
   const frames = []
   let data = Buffer.alloc(0)
   let waiting
   socket.on('error', close)
-  socket.setTimeout(approvalLifetime + 60_000, close)
+  socket.setTimeout(approvalLifetime + 60_000, () => close(diagnosticError('idle_timeout')))
   socket.on('close', () => {
     controller.abort()
-    signal?.removeEventListener('abort', close)
-    waiting?.reject(new Error('Disconnected'))
+    signal?.removeEventListener('abort', cancel)
+    waiting?.reject(failure ?? diagnosticError('disconnected'))
   })
-  signal?.addEventListener('abort', close, { once: true })
+  signal?.addEventListener('abort', cancel, { once: true })
   socket.on('data', bytes => {
     data = Buffer.concat([data, bytes])
 
     if (data.length > 512 * 1024) {
-      return close()
+      return close(diagnosticError('frame_too_large'))
     }
 
     let end
 
     while ((end = data.indexOf(10)) >= 0) {
       if (frames.length >= 2) {
-        return close()
+        return close(diagnosticError('extra_frame'))
       }
 
       try {
         frames.push(JSON.parse(data.toString('utf8', 0, end)))
       } catch {
-        return close()
+        return close(diagnosticError('invalid_frame'))
       }
 
       data = data.subarray(end + 1)
@@ -90,7 +104,7 @@ function channel(socket, signal) {
 
   function read() {
     if (socket.destroyed || waiting) {
-      throw new Error('Unavailable')
+      throw failure ?? diagnosticError(waiting ? 'concurrent_read' : 'disconnected')
     }
 
     return frames.length ? frames.shift() : new Promise((resolve, reject) => {
@@ -107,25 +121,29 @@ function channel(socket, signal) {
 
 async function serve(socket, queue, questions) {
   const { read, send, signal } = channel(socket)
-  const peer = await identify(socket)
+  const peer = await step('verify_client', () => identify(socket))
 
   if (!peer || !['claude', 'codex', 'cardputer', 'question-hook'].includes(peer.role)) {
+    record('client_role', 'rejected')
+
     return
   }
 
-  const request = await read()
+  const request = await step('read_request', read)
 
   if (request.op === 'ask' && ['question-hook', 'codex'].includes(peer.role)) {
     const source = {
       agent: peer.role === 'codex' ? 1 : 0, id: request.sessionId,
       cwd: request.cwd, pid: peer.pid
     }
-    send({ result: await questions.ask(source, request.questions, signal) })
+    send({ result: await step('question', () => questions.ask(source, request.questions, signal), r => r.status) })
   } else if (peer.role === 'cardputer' && request.op === 'device' &&
       typeof request.body === 'string' && /^[a-f0-9]{2,48}$/.test(request.body) &&
       await verifyDevice('/approval', request.body, request.proof)) {
     const data = Buffer.from(request.body, 'hex')
-    const reply = data[0] >= 23 ? await questions.device(data) : await deviceApproval(queue, data)
+    const op = ['list', 'preview', 'decision', 'question', 'choices', 'handoff'][data[0] - 20]
+    const reply = await step('device_' + (op ?? 'other'), () =>
+      data[0] >= 23 ? questions.device(data) : deviceApproval(queue, data))
     send({ result: reply.toString('base64') })
   } else if (peer.role === 'claude' && request.op === 'request') {
     const source = { sessionId: request.sessionId, cwd: request.cwd, pid: peer.pid }
@@ -134,7 +152,7 @@ async function serve(socket, queue, questions) {
     const keepAlive = setTimeout(() => socket.write(' '), 120_000)
 
     try {
-      const result = await queue.request(source, request.proposal, signal)
+      const result = await step('request', () => queue.request(source, request.proposal, signal), r => r.status)
       send({ result })
     } finally {
       clearTimeout(keepAlive)
@@ -143,6 +161,7 @@ async function serve(socket, queue, questions) {
     // Older forms cannot show deletion inventories or the full review scope
     const items = queue.list(false, request.id).filter(item =>
       request.actionsVersion === 2 || !['delete', 'approve full'].includes(item.action))
+    record('list', items.length ? 'available' : 'empty')
     send({ result: items })
   } else if (peer.role === 'codex' && request.op === 'review') {
     if (request.actionsVersion !== 2 && queue.list(true).some(item =>
@@ -150,12 +169,14 @@ async function serve(socket, queue, questions) {
       return send({ result: { status: 'client_update_required' } })
     }
 
-    const status = await queue.review(request.id, async question => {
+    const status = await step('review', () => queue.review(request.id, async question => {
       send({ question })
 
-      return await read()
-    }, signal)
+      return await step('form_reply', read)
+    }, signal), value => value)
     send({ result: { status } })
+  } else {
+    record('dispatch', 'rejected')
   }
 }
 
@@ -165,7 +186,8 @@ export async function startApprovals(listAgents, questions) {
   })
   const path = join(await directory(true), process.pid + '.sock')
   const server = createServer(socket => {
-    serve(socket, queue, questions).catch(() => socket.destroy()).finally(() => socket.end())
+    traceApproval('bridge', () => serve(socket, queue, questions))
+      .catch(() => socket.destroy()).finally(() => socket.end())
   })
   server.maxConnections = 36
   server.listen(path)
@@ -191,34 +213,37 @@ async function findBridge() {
   })
 
   if (candidates.length !== 1) {
-    throw new Error('Expected one running Bridge')
+    throw diagnosticError(candidates.length ? 'multiple_bridges' : 'bridge_missing')
   }
 
   return join(dir, candidates[0])
 }
 
 export async function callApprovals(request, signal, ask) {
-  const socket = connect(await findBridge())
+  const path = await step('find_bridge', findBridge)
+  const socket = connect(path)
   const { read, send } = channel(socket, signal)
 
   try {
     signal.throwIfAborted()
-    await once(socket, 'connect', { signal })
-    const peer = await identify(socket)
+    await step('connect', () => once(socket, 'connect', { signal }))
+    await step('verify_bridge', async () => {
+      const peer = await identify(socket)
 
-    if (peer?.role !== 'bridge') {
-      throw new Error('Expected AgentDeck Bridge')
-    }
+      if (peer?.role !== 'bridge') {
+        throw diagnosticError('unexpected_peer')
+      }
+    })
 
     send(request)
-    let frame = await read()
+    let frame = await step('read_reply', read)
 
     if (request.op === 'review' && frame.question && frame.question.id === request.id && ask) {
       const form = new AbortController()
 
       try {
-        const answer = Promise.resolve(ask(frame.question, AbortSignal.any([signal, form.signal])))
-        const result = read()
+        const answer = step('desktop_form', () => ask(frame.question, AbortSignal.any([signal, form.signal])))
+        const result = step('decision_result', read)
         const first = await Promise.race([answer.then(reply => ({ reply })), result.then(done => ({ done }))])
 
         if (first.done) {

@@ -8,6 +8,7 @@ import { promisify } from 'node:util'
 import { setTimeout as delay } from 'node:timers/promises'
 import { approvalOrigin } from './approval-origin.mjs'
 import { trustedProject } from './approval-trust.mjs'
+import { record, step } from './approval-diagnostics.mjs'
 
 const run = promisify(execFile)
 const message = 'AgentDeck · Проверь ожидающие запросы Claude'
@@ -81,7 +82,8 @@ async function originTarget(folder, request, available) {
   let threadId = null
 
   for (let attempt = 0; attempt < 3 && available(); attempt++) {
-    threadId = await approvalOrigin(folder, request).catch(() => null)
+    threadId = await step('origin', () => approvalOrigin(folder, request), id => id ? 'matched' : 'unmatched')
+      .catch(() => null)
 
     if (threadId || attempt === 2) {
       break
@@ -116,14 +118,19 @@ export async function notifyCodex(folder, available, request, setRoute) {
   const config = await destination(folder)
 
   if (!config || !available()) {
+    record('route', config ? 'closed' : 'disabled')
+
     return
   }
 
   const origin = config.routeToOrigin && request
-    ? await originTarget(folder, request, available).catch(() => null) : null
+    ? await step('origin_target', () => originTarget(folder, request, available), item => item ? 'matched' : 'fallback')
+      .catch(() => null) : null
   const settings = await destination(folder)
 
   if (!settings || !available()) {
+    record('route', settings ? 'closed' : 'disabled')
+
     return
   }
 
@@ -133,6 +140,8 @@ export async function notifyCodex(folder, available, request, setRoute) {
   const before = threadInfo(target.threadId)
 
   if (before?.cwd !== target.cwd || !await trustedProject(target.cwd) || !available()) {
+    record('route', available() ? 'target_unavailable' : 'closed')
+
     return
   }
 
@@ -142,9 +151,10 @@ export async function notifyCodex(folder, available, request, setRoute) {
       ' и покажи предложение перед review'
     : message
   setRoute(Boolean(direct))
-  await run('codex', ['queue', '--thread', target.threadId, '--message=' + notice], {
+  record('route', direct ? 'direct' : 'shared')
+  await step('codex_queue', () => run('codex', ['queue', '--thread', target.threadId, '--message=' + notice], {
     cwd: target.cwd, timeout: 8000
-  })
+  }))
   await delay(12_000)
 
   if (!available()) {
@@ -167,5 +177,6 @@ export async function notifyCodex(folder, available, request, setRoute) {
     throw new Error('Desktop app unavailable')
   }
 
-  await run('/usr/bin/open', ['-g', '-a', app, 'codex://threads/' + target.threadId], { timeout: 8000 })
+  await step('wake_desktop', () =>
+    run('/usr/bin/open', ['-g', '-a', app, 'codex://threads/' + target.threadId], { timeout: 8000 }))
 }

@@ -3,6 +3,7 @@ import { createInterface } from 'node:readline'
 import { callApprovals } from './approval-channel.mjs'
 import { trustedProject } from './approval-trust.mjs'
 import { validQuestions } from './questions.mjs'
+import { diagnostic, diagnosticError, step, traceApproval } from './approval-diagnostics.mjs'
 
 const role = process.argv[2]
 const calls = new Map()
@@ -136,7 +137,7 @@ function prompt(view, signal) {
   const id = randomUUID()
 
   if (signal.aborted || forms.size || Date.now() >= view.expires) {
-    throw new Error('Form unavailable')
+    throw diagnosticError(signal.aborted ? 'cancelled' : forms.size ? 'form_busy' : 'expired')
   }
 
   // Bridge owns the deadline and aborts the form when the review ends
@@ -174,7 +175,7 @@ async function call(name, args, signal, meta) {
     }, signal)
   }
 
-  if (!await trustedProject(process.cwd())) {
+  if (!await step('project_trust', () => trustedProject(process.cwd()), ok => ok ? 'ok' : 'untrusted')) {
     previews.clear()
 
     return { status: 'untrusted_project' }
@@ -295,8 +296,9 @@ async function handle({ id, method, params, result, error }) {
   calls.set(id, controller)
 
   try {
-    const value = await call(params.name, args, controller.signal, params._meta)
-      .catch(() => ({ status: 'channel_unavailable' }))
+    const value = await traceApproval(role, () =>
+      step('mcp_call', () => call(params.name, args, controller.signal, params._meta)))
+      .catch(error => ({ status: 'channel_unavailable', ...diagnostic(error) }))
 
     if (!controller.signal.aborted) {
       send({ id, result: { content: [{ type: 'text', text: JSON.stringify(value) }] } })

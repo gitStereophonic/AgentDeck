@@ -17,6 +17,7 @@ import { screenTargets } from './screen.mjs'
 import { attachable } from './attach.mjs'
 import { startApprovals } from './approval-channel.mjs'
 import { questionQueue } from './questions.mjs'
+import { diagnosticError } from './approval-diagnostics.mjs'
 
 const run = promisify(execFile)
 const host = '127.0.0.1'
@@ -75,7 +76,13 @@ function isLiveClaudeAgent({ kind, pid, status }) {
 async function listAgents() {
   const { stdout } = await run('claude', ['agents', '--json'], { timeout: 4000 })
 
-  return JSON.parse(stdout).filter(isLiveClaudeAgent)
+  const agents = JSON.parse(stdout)
+
+  if (!Array.isArray(agents) || agents.some(agent => !agent || typeof agent !== 'object')) {
+    throw diagnosticError('invalid_list')
+  }
+
+  return agents.filter(isLiveClaudeAgent)
 }
 
 async function claude(lookup = false) {
