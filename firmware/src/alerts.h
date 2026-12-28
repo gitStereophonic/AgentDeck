@@ -41,7 +41,7 @@ struct Watch {
         if (last.state != NeedsInput && row.state == NeedsInput) {
           NoticeLog::record(id, NoticeLog::Input, row);
 
-          if (id == Claude) {
+          if (id == Claude || row.question) {
             enqueue(id, SoundFiles::Attention);
           }
 

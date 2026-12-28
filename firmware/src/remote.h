@@ -143,7 +143,7 @@ bool connect(WiFiClientSecure& client) {
 
 Phase fetchStatus(WiFiClientSecure& client, mbedtls_gcm_context& ctx, Snapshot& next, bool connected) {
   uint8_t aad[32], frame[1444];
-  const uint8_t poll = 19; // ADQ9 includes the approval count and generation
+  const uint8_t poll = 26; // ADQA signals that the device can accept questions
 
   if (!connected) {
     phase.store(Phase::Connecting);

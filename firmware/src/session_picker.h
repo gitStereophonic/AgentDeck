@@ -198,7 +198,7 @@ void drawRow(const Row& row, int y, bool focus, bool current) {
                        agent == 0 && row.state == 1 ? "Open" : poses[state];
   const uint16_t ink = state == 6 ? 0xfbae : state == 2 || state == 5 ? TFT_YELLOW :
                        state == 3 ? colors[1] : state == 4 ? 0xb59c : 0x8e3f;
-  label(status, 108, y + 18, 12, 0, ink);
+  label(row.question ? "Question" : status, 108, y + 18, 12, 0, ink);
   const unsigned minutes = row.seconds / 60;
   char timer[12] = "--";
 
