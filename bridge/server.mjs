@@ -226,22 +226,66 @@ const questions = questionQueue(async ({ agent, id, cwd, pid }) => {
   return { id, cwd, key: row.key, session: row.sessionName, pid, startedAt: item.startedAt }
 })
 
-let expires = 0
-let reading = false
-let snapshot
+// A slow CLI must not consume the entire Cardputer deadline or start duplicate reads
+function sessionReader(name, read) {
+  let snapshot
+  let expires = 0
+  let warnAfter = 0
 
-function sessions() {
-  if (!reading && Date.now() >= expires) {
-    reading = true
-    expires = Date.now() + 1000
-    snapshot = Promise.allSettled([claude(), codex()]).then(results =>
-      results.map(result => result.status === 'fulfilled' ? result.value : null)
-    ).then(withGit).finally(() => {
-      reading = false
+  return () => {
+    const start = performance.now()
+
+    if (start < expires) {
+      return snapshot
+    }
+
+    function warn(reason) {
+      const now = performance.now()
+
+      if (now >= warnAfter) {
+        warnAfter = now + 30000
+        console.warn(new Date().toISOString(), 'AgentDeck sessions', name, reason, Math.round(now - start), 'ms')
+      }
+    }
+
+    expires = Infinity
+    let timer
+    const deadline = new Promise(resolve => {
+      timer = setTimeout(() => {
+        warn('slow')
+        resolve(null)
+      }, 1500)
     })
-  }
+    const reading = Promise.resolve().then(read).catch(() => {
+      warn('failed')
 
-  return snapshot
+      return null
+    }).then(rows => {
+      clearTimeout(timer)
+      const now = performance.now()
+      const late = now - start >= 1500
+
+      if (late) {
+        warn('slow')
+      }
+
+      // Let the next poll use a recent late result, never an old pre-sleep list
+      expires = late ? now + 1000 : start + 1000
+      snapshot = now - start < 4200 ? rows : null
+
+      return snapshot
+    })
+    snapshot = Promise.race([reading, deadline])
+
+    return snapshot
+  }
+}
+
+const readClaude = sessionReader('Claude', claude)
+const readCodex = sessionReader('Codex', codex)
+
+async function sessions() {
+  return withGit(await Promise.all([readClaude(), readCodex()]))
 }
 
 let dictating = false
@@ -350,20 +394,21 @@ createServer(async (req, res) => {
 
     if (req.url === '/sessions' && req.headers['x-agentdeck'] === '1') {
       res.setHeader('Content-Type', 'application/json')
+      const poll = req.headers['x-agentdeck-question-poll']
+      const paired = typeof poll === 'string' && /^\d{13}$/.test(poll) && Math.abs(Date.now() - Number(poll)) < 5000 &&
+        await verifyDevice('/questions', poll, req.headers['x-agentdeck-proof'])
+      const lists = await sessions()
 
       if (approvalSummary) {
         const { count, generation } = approvalSummary()
         res.setHeader('X-AgentDeck-Reviews', count + ',' + generation)
       }
 
-      const poll = req.headers['x-agentdeck-question-poll']
-
-      if (typeof poll === 'string' && /^\d{13}$/.test(poll) && Math.abs(Date.now() - Number(poll)) < 5000 &&
-          await verifyDevice('/questions', poll, req.headers['x-agentdeck-proof'])) {
+      if (paired && Math.abs(Date.now() - Number(poll)) < 5000) {
         res.setHeader('X-AgentDeck-Questions', questions.poll().join(','))
       }
 
-      return res.end(JSON.stringify(await sessions()))
+      return res.end(JSON.stringify(lists))
     }
 
     const history = /^\/history\/([01])\/([a-f0-9]{16})$/.exec(req.url)
