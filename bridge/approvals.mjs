@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
-import { approvalGit } from './git.mjs'
+import { approvalGit, approvalGitFailure } from './git.mjs'
 
 const fields = new Map([
   ['commit', ['text']],
@@ -35,8 +35,12 @@ function valid({ action, target, text, ...other }) {
   return true
 }
 
-export function approvalQueue(listAgents, { lifetime = 180000, git = approvalGit, notify } = {}) {
+// The ADV preview carries the remaining lifetime in one byte of seconds
+export const approvalLifetime = 240_000
+
+export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = approvalGit, notify } = {}) {
   const pending = new Map()
+  let generation = 0
 
   async function snapshot({ sessionId, cwd, pid: requester }, proposal) {
     const matches = (await listAgents()).filter(item => item.sessionId === sessionId)
@@ -46,29 +50,46 @@ export function approvalQueue(listAgents, { lifetime = 180000, git = approvalGit
         !['interactive', 'background'].includes(agent.kind) ||
         !Number.isSafeInteger(agent.pid) || agent.pid <= 1 || !Number.isSafeInteger(agent.startedAt) ||
         agent.startedAt <= 0 || !printable(cwd, 512) || !cwd.startsWith('/')) {
-      throw new Error('Expected a single live Claude session')
+      return { error: matches.length ? 'session_changed' : 'session_missing' }
     }
 
     const { pid, startedAt, kind, name } = agent
-    const checkout = proposal.action === 'test' ? null : await git(cwd, proposal)
+    let checkout = null
+
+    if (proposal.action !== 'test') {
+      try {
+        checkout = await git(cwd, proposal)
+      } catch (error) {
+        return { error: approvalGitFailure(error) }
+      }
+    }
+
     const source = { sessionId, cwd, pid, startedAt, kind, name }
     const view = { ...proposal, session: name || 'Claude', sessionId, cwd, checkout }
 
     if (!printable(view.session, 256) || JSON.stringify(view).length > 8000) {
-      throw new Error('Cannot display complete request')
+      return { error: 'invalid_preview' }
     }
 
     return { source, view }
   }
 
-  function finish(entry, status) {
+  function finish(entry, status, reason) {
     if (!pending.delete(entry.id)) {
       return 'expired'
     }
 
     clearTimeout(entry.timer)
     entry.signal.removeEventListener('abort', entry.cancel)
-    entry.resolve({ status, id: entry.id, action: entry.proposal.action })
+
+    // A slow Git check can cross the deadline before the timer callback runs
+    if (Date.now() >= entry.expires) {
+      status = 'expired'
+      reason = undefined
+    }
+
+    entry.closed.resolve(status)
+    entry.resolve({ status, id: entry.id, action: entry.proposal.action, ...(reason ? { reason } : {}) })
 
     return status
   }
@@ -76,29 +97,47 @@ export function approvalQueue(listAgents, { lifetime = 180000, git = approvalGit
   async function request(source, input, signal) {
     const proposal = structuredClone(input)
 
-    if (!proposal || !valid(proposal) || typeof source?.sessionId !== 'string' ||
-        !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(source.sessionId)) {
+    if (!proposal || !valid(proposal)) {
       return { status: 'invalid' }
     }
 
-    const initial = await snapshot(source, proposal).catch(() => null)
+    if (typeof source?.sessionId !== 'string' ||
+        !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(source.sessionId)) {
+      return { status: 'invalid_session' }
+    }
 
-    if (!initial || signal.aborted || pending.size >= 16 ||
-        [...pending.values()].some(item => item.source.sessionId === source.sessionId)) {
-      return { status: 'unavailable' }
+    const initial = await snapshot(source, proposal).catch(() => ({ error: 'sessions_unavailable' }))
+
+    if (signal.aborted) {
+      return { status: 'cancelled' }
+    }
+
+    if (initial.error) {
+      return { status: initial.error }
+    }
+
+    if ([...pending.values()].some(item => item.source.sessionId === source.sessionId)) {
+      return { status: 'already_pending' }
+    }
+
+    if (pending.size >= 16) {
+      return { status: 'queue_full' }
     }
 
     return new Promise(resolve => {
       const entry = {
-        id: randomUUID(), ...initial, proposal, signal, resolve, expires: Date.now() + lifetime
+        id: randomUUID(), ...initial, proposal, signal, resolve, closed: Promise.withResolvers(),
+        expires: Date.now() + lifetime
       }
       entry.cancel = () => finish(entry, 'cancelled')
       entry.timer = setTimeout(() => finish(entry, 'expired'), lifetime)
       signal.addEventListener('abort', entry.cancel, { once: true })
       pending.set(entry.id, entry)
+      generation = (generation + 1) & 255
 
       if (notify) {
-        const available = () => pending.has(entry.id) && !entry.reviewing && Date.now() < entry.expires
+        const available = () => pending.has(entry.id) && !entry.reviewing && !entry.deciding &&
+          Date.now() < entry.expires
         // A failed or delayed notification must never decide or resubmit the request
         Promise.resolve().then(() => notify(available)).catch(() => {
           console.error('AgentDeck approval notification unavailable, check the queue manually')
@@ -107,51 +146,160 @@ export function approvalQueue(listAgents, { lifetime = 180000, git = approvalGit
     })
   }
 
-  function list() {
-    return [...pending.values()].filter(entry => !entry.reviewing && entry.expires > Date.now())
+  function list(device = false) {
+    return [...pending.values()].filter(entry =>
+      !entry.deciding && (device || !entry.reviewing) && entry.expires > Date.now())
       .map(({ id, expires, view }) => structuredClone({ id, expires, ...view }))
+  }
+
+  function summary() {
+    const count = [...pending.values()].filter(e => !e.deciding && e.expires > Date.now()).length
+
+    return { count, generation }
+  }
+
+  async function recheck(entry) {
+    const now = await snapshot(entry.source, entry.proposal).catch(() => ({ error: 'sessions_unavailable' }))
+
+    if (pending.get(entry.id) !== entry || Date.now() >= entry.expires) {
+      return 'expired'
+    }
+
+    if (now.error) {
+      return now.error
+    }
+
+    if (!isDeepStrictEqual(now.source, entry.source)) {
+      return 'session_changed'
+    }
+
+    return isDeepStrictEqual(now.view, entry.view) ? null : 'scope_changed'
+  }
+
+  // Claim the decision before awaiting Git, even if the other screen is still open
+  async function decide(entry, word) {
+    if (!entry || entry.deciding || pending.get(entry.id) !== entry || Date.now() >= entry.expires) {
+      return 'expired'
+    }
+
+    entry.deciding = true
+
+    if (word !== entry.proposal.action) {
+      return finish(entry, word === 'decline' ? 'declined' : 'cancelled')
+    }
+
+    const reason = await recheck(entry)
+
+    if (reason) {
+      return finish(entry, 'stale', reason)
+    }
+
+    return finish(entry, word === 'test' ? 'test-only' : 'approved')
+  }
+
+  async function preview(id, render) {
+    const entry = pending.get(id)
+
+    if (!entry || entry.deciding) {
+      return null
+    }
+
+    const reason = await recheck(entry)
+
+    if (entry.deciding || pending.get(id) !== entry) {
+      return null
+    }
+
+    if (reason) {
+      finish(entry, 'stale', reason)
+
+      return null
+    }
+
+    const body = render(structuredClone(entry.view))
+
+    if (!body) {
+      return null
+    }
+
+    entry.ticket = randomUUID()
+
+    return { ticket: entry.ticket, action: entry.proposal.action, expires: entry.expires, body }
+  }
+
+  function answer(ticket, word) {
+    const entry = ticket && [...pending.values()].find(item => item.ticket === ticket)
+
+    return decide(entry, word)
+  }
+
+  // Only the original request may act on the decision made on ADV
+  async function otherResult(entry) {
+    const status = await entry.closed.promise
+
+    switch (status) {
+      case 'approved': return 'approved_on_adv'
+      case 'declined': return 'declined_on_adv'
+      case 'test-only': return 'test_only_on_adv'
+      default: return status
+    }
   }
 
   async function review(id, ask, signal) {
     const entry = pending.get(id)
 
-    if (!entry || entry.reviewing || signal.aborted) {
+    if (!entry || entry.reviewing || entry.deciding || signal.aborted) {
       return 'unavailable'
     }
 
     entry.reviewing = true
-    signal.addEventListener('abort', entry.cancel, { once: true })
+    // Losing the Desktop transport ends only this review. Do not reopen it
+    // automatically or withdraw the original request from the paired ADV
+    const disconnected = Promise.withResolvers()
+    signal.addEventListener('abort', disconnected.resolve, { once: true })
 
     try {
-      const same = async () => {
-        const now = await snapshot(entry.source, entry.proposal).catch(() => null)
+      const reason = await recheck(entry)
 
-        return now && pending.has(id) && Date.now() < entry.expires &&
-          isDeepStrictEqual(now.source, entry.source) && isDeepStrictEqual(now.view, entry.view)
+      if (entry.deciding || !pending.has(id)) {
+        return otherResult(entry)
       }
 
-      if (!await same()) {
-        return finish(entry, 'stale')
+      if (reason) {
+        return finish(entry, 'stale', reason)
       }
 
-      const reply = await ask(structuredClone({ id, expires: entry.expires, ...entry.view }))
+      if (signal.aborted) {
+        return 'unavailable'
+      }
+
+      // A decision on ADV or expiry must also release the waiting Desktop review
+      const reply = await Promise.race([
+        ask(structuredClone({ id, expires: entry.expires, ...entry.view })),
+        entry.closed.promise,
+        disconnected.promise
+      ])
+
+      if (entry.deciding || !pending.has(id)) {
+        return otherResult(entry)
+      }
+
+      if (signal.aborted) {
+        return 'unavailable'
+      }
 
       if (reply?.action !== 'accept' ||
           !isDeepStrictEqual(reply.content, { confirmation: entry.proposal.action })) {
-        return finish(entry, reply?.action === 'decline' ? 'declined' : 'cancelled')
+        return decide(entry, reply?.action === 'decline' ? 'decline' : null)
       }
 
-      if (!pending.has(id) || !await same()) {
-        return finish(entry, 'stale')
-      }
-
-      return finish(entry, entry.proposal.action === 'test' ? 'test-only' : 'approved')
+      return await decide(entry, reply.content.confirmation)
     } catch {
-      return finish(entry, 'unavailable')
+      return 'unavailable'
     } finally {
-      signal.removeEventListener('abort', entry.cancel)
+      signal.removeEventListener('abort', disconnected.resolve)
     }
   }
 
-  return { request, list, review }
+  return { request, list, review, summary, preview, answer }
 }

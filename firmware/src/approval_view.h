@@ -1,0 +1,330 @@
+#pragma once
+
+namespace Reviews {
+enum Page { Closed, Loading, List, Reading, Confirm, Result };
+Page page = Closed;
+Inbox::Transfer job;
+const char* actions[] = {"", "commit", "push", "merge", "post", "test"};
+const char* results[] = {"Unknown - check Claude", "Approved", "Declined", "Test only",
+                         "Expired or already answered", "Scope changed", "Cancelled"};
+const char* notice;
+constexpr uint16_t accent = 0x67df, muted = 0xb59c;
+uint32_t started, deadline;
+int count, cursor, length, part, pages;
+uint16_t offsets[96];
+uint8_t action;
+char label[33];
+bool displayed;
+
+void finish(const char* message) {
+  job.data.reset();
+  memset(job.request, 0, sizeof(job.request));
+  memset(label, 0, sizeof(label));
+  notice = message;
+  page = message ? Result : Closed;
+}
+
+void fetch(uint8_t op, const uint8_t* id = nullptr, const char* decision = nullptr) {
+  if (!linked) {
+    finish("Connect to Mac first");
+
+    return;
+  }
+
+  memset(job.request, 0, sizeof(job.request));
+  job.request[0] = op;
+
+  if (id) {
+    memcpy(job.request + 1, id, 16);
+  }
+
+  if (decision) {
+    memcpy(job.request + 17, decision, min(strlen(decision), sizeof(job.request) - 17));
+  }
+
+  started = millis();
+  page = Loading;
+
+  if (!job.launch()) {
+    finish("Cannot start transfer");
+  }
+}
+
+void open() {
+  if (!job.busy.load()) {
+    fetch(Inbox::reviewsOp);
+  }
+}
+
+// The standard caption folds Cyrillic to uppercase, which would change the proposal
+void lowercase(uint8_t c, int x, int y, uint16_t color) {
+  static const uint8_t glyphs[33][7] = {
+    {0,0,14,1,15,17,15}, {3,12,16,30,17,17,14}, {0,0,30,17,30,17,30}, {0,0,31,16,16,16,16},
+    {0,0,14,10,10,31,17}, {0,0,14,17,31,16,14}, {0,0,21,21,14,21,21}, {0,0,30,1,6,1,30},
+    {0,0,17,19,21,25,17}, {10,4,17,19,21,25,17}, {0,0,17,18,28,18,17}, {0,0,7,9,9,9,17},
+    {0,0,17,27,21,17,17}, {0,0,17,17,31,17,17}, {0,0,14,17,17,17,14}, {0,0,31,17,17,17,17},
+    {0,0,30,17,17,30,16}, {0,0,15,16,16,16,15}, {0,0,31,4,4,4,4}, {0,0,17,17,15,1,14},
+    {0,4,14,21,21,14,4}, {0,0,17,10,4,10,17}, {0,0,18,18,18,31,1}, {0,0,17,17,15,1,1},
+    {0,0,21,21,21,21,31}, {0,0,21,21,21,31,1}, {0,0,24,8,14,9,14}, {0,0,17,17,29,21,29},
+    {0,0,16,16,30,17,30}, {0,0,14,1,7,1,14}, {0,0,18,21,29,21,18}, {0,0,15,17,15,9,17},
+    {10,0,14,17,31,16,14}
+  };
+
+  for (int i = 0; i < 7; i++) {
+    for (int j = 0; j < 5; j++) {
+      if (glyphs[c == 193 ? 32 : c - 160][i] & (16 >> j)) {
+        screen.drawPixel(x + j, y + i, color);
+      }
+    }
+  }
+}
+
+int layout(int pos, bool draw) {
+  const auto* body = job.data.get() + 21;
+
+  for (int line = 0; line < 8 && pos < length; line++) {
+    const int y = 36 + line * 10;
+    const bool field = !pos || body[pos - 1] == '\n';
+    bool key = field;
+
+    if (draw && field) {
+      box(1, y, 2, 7, accent);
+    }
+
+    for (int col = 0; col < 38 && pos < length && body[pos] != '\n'; col++, pos++) {
+      if (!draw) {
+        continue;
+      }
+
+      const int x = 6 + col * 6;
+      uint8_t c = body[pos];
+      const uint16_t color = key ? accent : TFT_WHITE;
+
+      if (c == ' ') {
+        key = false;
+      }
+
+      if ((c >= 160 && c < 192) || c == 193) {
+        lowercase(c, x, y, color);
+      } else {
+        const char glyph[] = {char(c), 0};
+        caption(glyph, x + 3, y, 1, 0, color);
+      }
+    }
+
+    if (pos < length && body[pos] == '\n') {
+      pos++;
+    }
+  }
+
+  return pos;
+}
+
+bool expired() {
+  return !linked || int32_t(deadline - millis()) <= 0;
+}
+
+void update() {
+  if ((page == Reading || page == Confirm) && expired()) {
+    finish(linked ? "Request expired" : "Connection lost");
+  }
+
+  if (page != Loading || job.busy.load()) {
+    return;
+  }
+
+  const uint8_t op = job.request[0];
+  const auto* data = job.data.get();
+
+  if (op == Inbox::answerOp) {
+    const int status = data && job.size == 4 && data[3] <= 6 ? data[3] : 0;
+    finish(results[status]);
+
+    return;
+  }
+
+  if (!data || !linked) {
+    finish("Reviews unavailable");
+
+    return;
+  }
+
+  if (op == Inbox::reviewsOp) {
+    count = data[3];
+
+    if (count > 16 || job.size != 4 + count * 49) {
+      finish("Invalid review list");
+
+      return;
+    }
+
+    for (int i = 0; i < count; i++) {
+      const int code = data[20 + 49 * i];
+
+      if (code < 1 || code > 5) {
+        finish("Invalid action");
+
+        return;
+      }
+    }
+
+    cursor = 0;
+    page = List;
+
+    return;
+  }
+
+  length = job.size - 21;
+
+  if (length <= 0 || data[3] != action || !data[20]) {
+    finish("Unavailable - check Desktop");
+
+    return;
+  }
+
+  deadline = started + uint32_t(data[20]) * 1000;
+  pages = part = 0;
+
+  for (int pos = 0; pos < length; pos = layout(pos, false)) {
+    if (pages >= int(sizeof(offsets) / sizeof(offsets[0]))) {
+      finish("Too long - use Desktop");
+
+      return;
+    }
+
+    offsets[pages++] = pos;
+  }
+
+  page = Reading;
+  displayed = false;
+}
+
+void key(Keyboard_Class& keys, const Keyboard_Class::KeysState& state) {
+  if (page == Loading || keys.isPressed() != 1) {
+    return;
+  }
+
+  const char c = state.word.empty() ? 0 : state.word.back();
+
+  if (keys.isKeyPressed('`')) {
+    finish(nullptr);
+
+    return;
+  }
+
+  if (page == List || page == Result) {
+    if (c == 'r') {
+      open();
+    } else if (page == List && count) {
+      if (c == '.' || c == ';') {
+        cursor = (cursor + count + (c == '.' ? 1 : -1)) % count;
+      } else if (state.enter) {
+        const auto* row = job.data.get() + 4 + 49 * cursor;
+        action = row[16];
+        memcpy(label, row + 17, 32);
+        fetch(Inbox::previewOp, row);
+      }
+    }
+
+    return;
+  }
+
+  if (expired()) {
+    finish("Review expired");
+
+    return;
+  }
+
+  if (page == Reading) {
+    if (!displayed) {
+      return;
+    }
+
+    if ((c == ',' || state.del) && part) {
+      part--;
+      displayed = false;
+    } else if ((c == '/' || state.enter) && part + 1 < pages) {
+      part++;
+      displayed = false;
+    } else if (state.enter && part + 1 == pages) {
+      page = Confirm;
+      displayed = false;
+    }
+
+    return;
+  }
+
+  if (page == Confirm && displayed) {
+    if (state.del || c == ',') {
+      page = Reading;
+      displayed = false;
+    } else if (c == 'y' || c == 'Y') {
+      fetch(Inbox::answerOp, job.data.get() + 4, actions[action]);
+    } else if (c == 'n' || c == 'N') {
+      fetch(Inbox::answerOp, job.data.get() + 4, "decline");
+    }
+  }
+}
+
+void draw() {
+  box(0, 16, 240, 119, 0x0863);
+  box(0, 16, 240, 16, page == Confirm ? 0xb124 : 0x19aa);
+  box(0, 117, 240, 18, 0x2148);
+
+  if (page == Reading || page == Confirm) {
+    const int seconds = max(0, int32_t(deadline - millis()) / 1000);
+    text(String("Claude / ") + actions[action], 61, 20, TFT_WHITE);
+    text(String(seconds) + "s", 218, 20, TFT_YELLOW);
+
+    if (page == Reading) {
+      text(String(part + 1) + "/" + pages, 154, 20, TFT_WHITE);
+      layout(offsets[part], true);
+      text(part + 1 == pages ? "< Back   Enter decide   Esc exit" :
+           "< Back   Enter next   Esc exit", 120, 122, muted);
+    } else {
+      caption(label, 120, 41, 32, 0, TFT_WHITE);
+      text(action == 5 ? "Test only - no approval" : "One request only", 120, 57, TFT_YELLOW);
+      box(6, 76, 111, 28, 0x036b);
+      box(123, 76, 111, 28, 0x9106);
+      text(String("Y  ") + actions[action], 61, 86, TFT_WHITE);
+      text("N  decline", 178, 86, TFT_WHITE);
+      text("Del review    Esc exit", 120, 122, muted);
+    }
+
+    displayed = true;
+
+    return;
+  }
+
+  text("CLAUDE APPROVALS", 120, 20, TFT_WHITE);
+
+  if (page == Loading) {
+    text(job.request[0] == Inbox::answerOp ? "Sending decision..." : "Loading...", 120, 68, accent);
+
+    return;
+  }
+
+  if (page == Result || !count) {
+    text(page == Result ? notice : "No pending requests", 120, 67, TFT_YELLOW);
+    text("R refresh    Esc exit", 120, 122, muted);
+
+    return;
+  }
+
+  for (int i = cursor / 5 * 5; i < count && i < cursor / 5 * 5 + 5; i++) {
+    const auto* row = job.data.get() + 4 + i * 49;
+    const int y = 38 + (i % 5) * 16;
+    char name[33] = {};
+    memcpy(name, row + 17, 32);
+
+    if (i == cursor) {
+      box(2, y - 3, 236, 14, 0x21ec);
+    }
+
+    text(actions[row[16]], 29, y, TFT_YELLOW);
+    caption(name, 146, y, 29, i == cursor ? tick / 2 : 0, TFT_WHITE);
+  }
+
+  text("Up/Down  Enter read  R refresh  Esc", 120, 122, muted);
+}
+}

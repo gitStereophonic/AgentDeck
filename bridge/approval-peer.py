@@ -1,6 +1,7 @@
 """Identify the peer on an inherited macOS Unix socket without trusting request fields"""
 
 import ctypes
+import ipaddress
 import json
 import os
 import socket
@@ -78,6 +79,15 @@ def identify(pid):
 
   if args == f'{node} {folder}/server.mjs':
     return {'role': 'bridge', 'pid': pid}
+
+  command, _, address = args.rpartition(' ')
+
+  if command in ('node bridge/cardputer.mjs', f'{node} bridge/cardputer.mjs', f'{node} {folder}/cardputer.mjs'):
+    ipaddress.IPv4Address(address)
+    cwd = query('/usr/sbin/lsof', '-a', '-p', str(pid), '-d', 'cwd', '-Fn')
+
+    if 'n' + str(folder.parent) in cwd.splitlines():
+      return {'role': 'cardputer', 'pid': pid}
 
   return None
 

@@ -4,6 +4,7 @@
 
 namespace Inbox {
 constexpr uint8_t listOp = 16, bodyOp = 10, cacheOp = 18;
+constexpr uint8_t reviewsOp = 20, previewOp = 21, answerOp = 22;
 constexpr int cacheBytes = 4096;
 constexpr int maxRows = 20, maxBody = 12032;
 
@@ -19,7 +20,7 @@ static_assert(sizeof(Entry) == 155, "Inbox record size");
 struct Transfer {
   IPAddress ip;
   bool remote;
-  uint8_t request[13];
+  uint8_t request[24];
   std::unique_ptr<uint8_t[]> data;
   int size;
   std::atomic<bool> busy{false};
@@ -28,9 +29,12 @@ struct Transfer {
     uint8_t aad[32], frame[1054], clear[1024];
     const bool list = request[0] == listOp;
     const bool cache = request[0] == cacheOp;
+    const uint8_t op = request[0];
+    const int requestSize = op == reviewsOp ? 1 : op == previewOp ? 17 :
+                            op == answerOp ? 24 : list || cache ? 10 : 13;
 
     if (!DeckWire::challenge(client, aad, 5000) ||
-        !DeckWire::send(client, ctx, aad, frame, request, list || cache ? 10 : 13, 0)) {
+        !DeckWire::send(client, ctx, aad, frame, request, requestSize, 0)) {
       return false;
     }
 
@@ -38,7 +42,8 @@ struct Transfer {
     int offset = 0;
 
     do {
-      const int n = DeckWire::receive(client, ctx, aad, frame, clear, sizeof(clear), 7000, offset / 1024);
+      const int timeout = op >= reviewsOp ? 13000 : 7000;
+      const int n = DeckWire::receive(client, ctx, aad, frame, clear, sizeof(clear), timeout, offset / 1024);
 
       if (!n || millis() - start > 14000) {
         return false;
@@ -51,7 +56,11 @@ struct Transfer {
 
         size = clear[1] | (int(clear[2]) << 8);
 
-        if (cache) {
+        if (op >= reviewsOp) {
+          if (size < 4 || size > 21 + maxBody) {
+            return false;
+          }
+        } else if (cache) {
           if (size != 3 + cacheBytes) {
             return false;
           }
@@ -115,9 +124,6 @@ struct Transfer {
       return false;
     }
 
-    data.reset();
-    ip = macIP;
-    remote = Remote::active;
     request[0] = cache ? cacheOp : id ? bodyOp : listOp;
 
     if (id) {
@@ -127,6 +133,13 @@ struct Transfer {
       memcpy(request + 2, key, 8);
     }
 
+    return launch();
+  }
+
+  bool launch() {
+    data.reset();
+    ip = macIP;
+    remote = Remote::active;
     busy.store(true);
 
     if (xTaskCreate(worker, "deck-inbox", 14336, this, 1, nullptr) != pdPASS) {

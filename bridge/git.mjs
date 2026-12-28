@@ -122,17 +122,35 @@ async function inspect({ root, repository, worktree }) {
   return { state: 'ready', repository, worktree, ...parseStatus(output), checkedAt: Date.now() }
 }
 
+// Only deliberate, fixed codes can cross the approval channel
+const gitFailures = new Set([
+  'checkout_missing', 'detached_head', 'invalid_remote', 'git_busy', 'dirty_worktree',
+  'already_merged', 'empty_index', 'empty_diff', 'unreadable_diff', 'diff_changed'
+])
+
+class ApprovalGitError extends Error {}
+
+export function approvalGitFailure(error) {
+  return error instanceof ApprovalGitError && gitFailures.has(error.message) ? error.message : 'git_unavailable'
+}
+
 // Always read the live checkout, never the cached dashboard summary
 export async function approvalGit(cwd, { action, target }) {
   const tree = await locate(cwd)
 
   if (!tree) {
-    throw new Error('Expected a checkout')
+    throw new ApprovalGitError('checkout_missing')
   }
 
   const { root } = tree
   const read = async (...args) => (await git(root, ...args)).trimEnd()
-  const branch = await read('symbolic-ref', 'HEAD')
+  const branch = await read('symbolic-ref', '--quiet', 'HEAD').catch(error => {
+    if (error.code === 1) {
+      throw new ApprovalGitError('detached_head')
+    }
+
+    throw error
+  })
   const head = await read('rev-parse', '--verify', 'HEAD^{commit}')
   const scope = { root, branch, head }
 
@@ -142,10 +160,16 @@ export async function approvalGit(cwd, { action, target }) {
 
   if (action === 'push') {
     // A single non-force push of the current branch to the same branch name
-    const remote = await read('remote', 'get-url', '--push', '--all', target)
+    const remote = await read('remote', 'get-url', '--push', '--all', target).catch(error => {
+      if (error.code === 2) {
+        throw new ApprovalGitError('invalid_remote')
+      }
+
+      throw error
+    })
 
     if (!/^(?:https:\/\/|ssh:\/\/(?:git@)?|git@)[\w.-]+[:/][\w./-]+$/.test(remote)) {
-      throw new Error('Expected one credential-free remote')
+      throw new ApprovalGitError('invalid_remote')
     }
 
     return { ...scope, remote }
@@ -155,7 +179,7 @@ export async function approvalGit(cwd, { action, target }) {
 
   if (['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-apply', 'rebase-merge', 'sequencer']
     .some(name => metadata.includes(name))) {
-    throw new Error('Another Git operation is in progress')
+    throw new ApprovalGitError('git_busy')
   }
 
   let range
@@ -164,14 +188,14 @@ export async function approvalGit(cwd, { action, target }) {
     const status = await inspect(tree)
 
     if (status.changed || status.untracked || status.conflicts) {
-      throw new Error('Merge requires a clean worktree')
+      throw new ApprovalGitError('dirty_worktree')
     }
 
     scope.source = await read('rev-parse', '--verify', '--end-of-options', target + '^{commit}')
     const base = await read('merge-base', head, scope.source)
 
     if (base === scope.source) {
-      throw new Error('Already merged')
+      throw new ApprovalGitError('already_merged')
     }
 
     range = [base, scope.source]
@@ -184,11 +208,20 @@ export async function approvalGit(cwd, { action, target }) {
   const args = ['diff', '--no-ext-diff', '--no-textconv', '--no-color', '--no-renames',
     '--ignore-submodules=none', ...range]
   const raw = await git(root, ...args, '--raw', '--no-abbrev', '-z', '--')
+
+  if (!raw) {
+    throw new ApprovalGitError(action === 'commit' ? 'empty_index' : 'empty_diff')
+  }
+
   const stat = await read(...args, '--stat=120', '--')
   const names = await git(root, ...args, '--name-only', '-z', '--')
 
-  if (!raw || !stat || raw.includes('\ufffd') || raw !== await git(root, ...args, '--raw', '--no-abbrev', '-z', '--')) {
-    throw new Error('Empty or changing diff')
+  if (raw.includes('\ufffd')) {
+    throw new ApprovalGitError('unreadable_diff')
+  }
+
+  if (!stat || raw !== await git(root, ...args, '--raw', '--no-abbrev', '-z', '--')) {
+    throw new ApprovalGitError('diff_changed')
   }
 
   return { ...scope, files: names.split('\0').slice(0, -1), stat,

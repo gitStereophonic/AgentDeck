@@ -22,6 +22,7 @@ const host = '127.0.0.1'
 const port = 8764
 const origin = `http://${host}:${port}`
 const salt = randomBytes(32)
+let approvalSummary
 // Paired devices remember rows across restarts, while revisions remain process-local
 const [codexSalt, claudeSalt] = await readFile(new URL('../firmware/.agentdeck/key', import.meta.url))
   .then(key => ['codex-visibility', 'claude-cache'].map(domain =>
@@ -320,6 +321,11 @@ createServer(async (req, res) => {
     if (req.url === '/sessions' && req.headers['x-agentdeck'] === '1') {
       res.setHeader('Content-Type', 'application/json')
 
+      if (approvalSummary) {
+        const { count, generation } = approvalSummary()
+        res.setHeader('X-AgentDeck-Reviews', count + ',' + generation)
+      }
+
       return res.end(JSON.stringify(await sessions()))
     }
 
@@ -358,7 +364,9 @@ createServer(async (req, res) => {
     res.writeHead(500).end()
   }
 }).listen(port, host, () => {
-  startApprovals(listAgents).catch(() => console.error('Local approval channel unavailable'))
+  startApprovals(listAgents).then(({ summary }) => {
+    approvalSummary = summary
+  }).catch(() => console.error('Local approval channel unavailable'))
   startWhisper()
   console.log('AgentDeck · ' + origin)
 })
