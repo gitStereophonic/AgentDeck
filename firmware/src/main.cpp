@@ -9,9 +9,9 @@
 M5Canvas screen(&M5Cardputer.Display);
 WiFiUDP udp;
 mbedtls_gcm_context gcm;
-uint8_t request[32] = {'A','D','Q','7'};
+uint8_t request[32] = {'A','D','Q','8'};
 IPAddress macIP;
-uint8_t packet[1438], plain[1410];
+uint8_t packet[1444], plain[1416];
 uint32_t offeredVersion;
 uint32_t sent, received, lastDraw;
 bool listening, pending, linked, detail;
@@ -71,7 +71,7 @@ struct Row {
 } __attribute__((packed));
 
 constexpr int rowHeader = offsetof(Row, project);
-static_assert(rowHeader == 29, "ADQ7 wire header size");
+static_assert(rowHeader == 29, "ADQ8 wire header size");
 
 struct Agent {
   Row rows[20];
@@ -127,11 +127,12 @@ void drawInputMode(InputMode mode, int x, int y) {
 #include "wifi_menu.h"
 #include "remote.h"
 #include "settings.h"
+#include "notification_log.h"
 #include "alerts.h"
 #include "codex_visibility.h"
 
 bool loadSessions(const uint8_t* data, int length) {
-  if (length < 10 || data[0] != 'A' || data[1] != 'I') {
+  if (length < 16 || data[0] != 'A' || data[1] != 'I') {
     return false;
   }
 
@@ -141,7 +142,7 @@ bool loadSessions(const uint8_t* data, int length) {
   const int titleSize = stride - rowHeader - projectSize;
 
   if (a > 20 || b > 20 || projectSize > 17 || titleSize <= 0 || titleSize > 64 ||
-      length != 10 + (a + b) * stride) {
+      length != 16 + (a + b) * stride) {
     return false;
   }
 
@@ -149,8 +150,9 @@ bool loadSessions(const uint8_t* data, int length) {
   agents[0].load(next, data[2], stride, projectSize);
   CodexVisibility::source.load(next, data[3], stride, projectSize);
   CodexVisibility::apply();
+  NoticeLog::syncClock(data + length - 6);
   Alerts::observe(agents, linked);
-  memcpy(&offeredVersion, data + length - 4, 4);
+  memcpy(&offeredVersion, data + length - 10, 4);
 
   return true;
 }
@@ -237,6 +239,7 @@ void pollMac() {
 
 #include "inbox.h"
 #include "session_picker.h"
+#include "notification_view.h"
 void draw();
 #include "ota.h"
 #include "git.h"
@@ -254,6 +257,12 @@ void keyboard() {
   }
 
   auto state = keys.keysState();
+
+  if (NoticeView::active) {
+    NoticeView::key(keys, state);
+
+    return;
+  }
 
   if (Settings::active) {
     Settings::key(keys, state);
@@ -309,7 +318,9 @@ void keyboard() {
     return;
   }
 
-  if (count == 1 && keys.isKeyPressed('f')) {
+  if (count == 1 && keys.isKeyPressed('j')) {
+    NoticeView::open();
+  } else if (count == 1 && keys.isKeyPressed('f')) {
     GitMonitor::active = !GitMonitor::active;
   } else if (count == 1 && keys.isKeyPressed('o')) {
     Settings::open();
@@ -599,7 +610,9 @@ void draw() {
     text(String("WAIT ") + waiting, 170, 4, waiting ? TFT_YELLOW : muted);
   }
 
-  if (Settings::active) {
+  if (NoticeView::active) {
+    NoticeView::draw();
+  } else if (Settings::active) {
     Settings::draw();
   } else if (Ota::page != Ota::Closed) {
     Ota::render();
@@ -715,7 +728,7 @@ void draw() {
       text("U  UPDATE AVAILABLE", 120, 120, TFT_YELLOW);
     } else {
       text(!WiFi.isConnected() ? "W Wi-Fi setup   2.4 GHz   H link" : !linked ? Remote::hint() :
-         detail ? "Enter chat  F Git  L list  Esc back" : "Enter chat  I info  L list  K keys",120,120,muted);
+         detail ? "Enter chat  F Git  L list  Esc back" : "Enter chat  I info  L list  J log",120,120,muted);
     }
   }
 
@@ -730,6 +743,7 @@ void setup() {
   Serial.println(otaTag);
   layout.begin("agentdeck", false);
   CodexVisibility::begin();
+  NoticeLog::begin();
   leftAgent = layout.getBool("codexLeft", true) ? 1 : 0;
   selected = leftAgent;
   Settings::begin();
