@@ -16,6 +16,7 @@ import { inbox, sessionHistory } from './inbox.mjs'
 import { screenTargets } from './screen.mjs'
 import { attachable } from './attach.mjs'
 import { startApprovals } from './approval-channel.mjs'
+import { questionQueue } from './questions.mjs'
 
 const run = promisify(execFile)
 const host = '127.0.0.1'
@@ -196,6 +197,35 @@ async function codex(lookup = false) {
   }
 }
 
+const questions = questionQueue(async ({ agent, id, cwd, pid }) => {
+  if (typeof id !== 'string' || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(id)) {
+    return null
+  }
+
+  if (agent === 1) {
+    const matches = (await codex(true)).filter(row => row[address].id === id)
+    const [row] = matches
+
+    if (matches.length !== 1 || row[address].cwd !== cwd || row.status !== 'inProgress' || !row[address].version) {
+      return null
+    }
+
+    return { id, cwd, key: row.key, session: row.sessionName, turn: row[address].version }
+  }
+
+  const matches = (await listAgents()).filter(item => item.sessionId === id)
+  const [item] = matches
+
+  if (matches.length !== 1 || !Number.isSafeInteger(pid) || pid <= 1 || item.pid !== pid ||
+      item.cwd !== cwd || !Number.isSafeInteger(item.startedAt) || !['interactive', 'background'].includes(item.kind)) {
+    return null
+  }
+
+  const row = session(id, cwd, '', 0, null, item.name, null, { keySalt: claudeSalt })
+
+  return { id, cwd, key: row.key, session: row.sessionName, pid, startedAt: item.startedAt }
+})
+
 let expires = 0
 let reading = false
 let snapshot
@@ -326,6 +356,13 @@ createServer(async (req, res) => {
         res.setHeader('X-AgentDeck-Reviews', count + ',' + generation)
       }
 
+      const poll = req.headers['x-agentdeck-question-poll']
+
+      if (typeof poll === 'string' && /^\d{13}$/.test(poll) && Math.abs(Date.now() - Number(poll)) < 5000 &&
+          await verifyDevice('/questions', poll, req.headers['x-agentdeck-proof'])) {
+        res.setHeader('X-AgentDeck-Questions', questions.poll().join(','))
+      }
+
       return res.end(JSON.stringify(await sessions()))
     }
 
@@ -364,7 +401,7 @@ createServer(async (req, res) => {
     res.writeHead(500).end()
   }
 }).listen(port, host, () => {
-  startApprovals(listAgents).then(({ summary }) => {
+  startApprovals(listAgents, questions).then(({ summary }) => {
     approvalSummary = summary
   }).catch(() => console.error('Local approval channel unavailable'))
   startWhisper()

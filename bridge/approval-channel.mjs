@@ -105,20 +105,27 @@ function channel(socket, signal) {
   return { read, send, signal: controller.signal }
 }
 
-async function serve(socket, queue) {
+async function serve(socket, queue, questions) {
   const { read, send, signal } = channel(socket)
   const peer = await identify(socket)
 
-  if (!peer || !['claude', 'codex', 'cardputer'].includes(peer.role)) {
+  if (!peer || !['claude', 'codex', 'cardputer', 'question-hook'].includes(peer.role)) {
     return
   }
 
   const request = await read()
 
-  if (peer.role === 'cardputer' && request.op === 'device' &&
+  if (request.op === 'ask' && ['question-hook', 'codex'].includes(peer.role)) {
+    const source = {
+      agent: peer.role === 'codex' ? 1 : 0, id: request.sessionId,
+      cwd: request.cwd, pid: peer.pid
+    }
+    send({ result: await questions.ask(source, request.questions, signal) })
+  } else if (peer.role === 'cardputer' && request.op === 'device' &&
       typeof request.body === 'string' && /^[a-f0-9]{2,48}$/.test(request.body) &&
       await verifyDevice('/approval', request.body, request.proof)) {
-    const reply = await deviceApproval(queue, Buffer.from(request.body, 'hex'))
+    const data = Buffer.from(request.body, 'hex')
+    const reply = data[0] >= 23 ? await questions.device(data) : await deviceApproval(queue, data)
     send({ result: reply.toString('base64') })
   } else if (peer.role === 'claude' && request.op === 'request') {
     const source = { sessionId: request.sessionId, cwd: request.cwd, pid: peer.pid }
@@ -152,13 +159,13 @@ async function serve(socket, queue) {
   }
 }
 
-export async function startApprovals(listAgents) {
+export async function startApprovals(listAgents, questions) {
   const queue = approvalQueue(listAgents, {
     notify: (available, request, setRoute) => notifyCodex(folder, available, request, setRoute)
   })
   const path = join(await directory(true), process.pid + '.sock')
   const server = createServer(socket => {
-    serve(socket, queue).catch(() => socket.destroy()).finally(() => socket.end())
+    serve(socket, queue, questions).catch(() => socket.destroy()).finally(() => socket.end())
   })
   server.maxConnections = 36
   server.listen(path)
