@@ -81,7 +81,14 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
 
     clearTimeout(entry.timer)
     entry.signal.removeEventListener('abort', entry.cancel)
-    entry.closed.resolve()
+
+    // A slow Git check can cross the deadline before the timer callback runs
+    if (Date.now() >= entry.expires) {
+      status = 'expired'
+      reason = undefined
+    }
+
+    entry.closed.resolve(status)
     entry.resolve({ status, id: entry.id, action: entry.proposal.action, ...(reason ? { reason } : {}) })
 
     return status
@@ -226,6 +233,18 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
     return decide(entry, word)
   }
 
+  // Only the original request may act on the decision made on ADV
+  async function otherResult(entry) {
+    const status = await entry.closed.promise
+
+    switch (status) {
+      case 'approved': return 'approved_on_adv'
+      case 'declined': return 'declined_on_adv'
+      case 'test-only': return 'test_only_on_adv'
+      default: return status
+    }
+  }
+
   async function review(id, ask, signal) {
     const entry = pending.get(id)
 
@@ -242,11 +261,15 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
     try {
       const reason = await recheck(entry)
 
+      if (entry.deciding || !pending.has(id)) {
+        return otherResult(entry)
+      }
+
       if (reason) {
         return finish(entry, 'stale', reason)
       }
 
-      if (entry.deciding || signal.aborted) {
+      if (signal.aborted) {
         return 'unavailable'
       }
 
@@ -257,8 +280,8 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
         disconnected.promise
       ])
 
-      if (pending.get(id) !== entry) {
-        return 'expired'
+      if (entry.deciding || !pending.has(id)) {
+        return otherResult(entry)
       }
 
       if (signal.aborted) {
