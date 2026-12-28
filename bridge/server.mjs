@@ -47,6 +47,11 @@ function session(id, cwd, label, pose, time, name, version, screen = null) {
   }
 }
 
+// Background state can outlive the process, but Claude reports pid and status only while it runs
+function isLiveClaudeAgent({ kind, pid, status }) {
+  return kind !== 'background' || (Number.isSafeInteger(pid) && pid > 0) || Boolean(status)
+}
+
 async function claude(lookup = false) {
   const { stdout } = await run('claude', ['agents', '--json'], { timeout: 4000 })
   const labels = new Map([
@@ -59,7 +64,7 @@ async function claude(lookup = false) {
 
   const root = process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude')
   const active = new Map()
-  const agents = JSON.parse(stdout)
+  const agents = JSON.parse(stdout).filter(isLiveClaudeAgent)
   const targets = await screenTargets(agents)
   const rows = await Promise.all(agents.map(async item => {
     const status = item.status || item.state
