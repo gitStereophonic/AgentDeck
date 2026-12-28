@@ -7,6 +7,8 @@ const fields = new Map([
   ['push', ['target']],
   ['merge', ['target', 'text']],
   ['post', ['target', 'text']],
+  ['delete', ['target', 'text']],
+  ['approve full', ['target', 'text']],
   ['test', []]
 ])
 
@@ -15,8 +17,13 @@ function printable(value, limit, multiline = false) {
     !/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u.test(multiline ? value.replaceAll('\n', '') : value)
 }
 
-function valid({ action, target, text, ...other }) {
+function valid({ action, target, text, worktree, ...other }) {
   const required = fields.get(action)
+
+  if (worktree !== undefined && (!['commit', 'push', 'merge', 'delete', 'approve full'].includes(action) ||
+      !printable(worktree, 512) || !worktree.startsWith('/'))) {
+    return false
+  }
 
   if (!required || Object.keys(other).length ||
       (required.includes('text') ? !printable(text, 4000, true) : text !== undefined) ||
@@ -30,6 +37,22 @@ function valid({ action, target, text, ...other }) {
 
   if (action === 'merge') {
     return /^refs\/(heads|remotes)\/[\w./-]+$/.test(target) && !target.includes('..')
+  }
+
+  if (action === 'delete') {
+    if (target === 'paths') {
+      return text.split('\n').every(path => path.startsWith('/') && path.length <= 1024)
+    }
+
+    if (target === 'branch') {
+      return /^refs\/heads\/[^\n]+$/.test(text)
+    }
+
+    return target === 'remote-branch' && /^refs\/remotes\/[a-zA-Z0-9][\w.-]{0,63}\/[^\n]+$/.test(text)
+  }
+
+  if (action === 'approve full') {
+    return /^origin\/[\w./-]+$/.test(target) && !target.includes('..') && text.startsWith('STATUS: BLOCKED\n')
   }
 
   return true
@@ -54,17 +77,22 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
     }
 
     const { pid, startedAt, kind, name } = agent
+    const source = { sessionId, cwd, pid, startedAt, kind, name }
     let checkout = null
 
     if (proposal.action !== 'test') {
       try {
-        checkout = await git(cwd, proposal)
+        const { registration, ...scope } = await git(cwd, proposal)
+        checkout = scope
+
+        if (registration) {
+          source.registration = registration
+        }
       } catch (error) {
         return { error: approvalGitFailure(error) }
       }
     }
 
-    const source = { sessionId, cwd, pid, startedAt, kind, name }
     const view = { ...proposal, session: name || 'Claude', sessionId, cwd, checkout }
 
     if (!printable(view.session, 256) || JSON.stringify(view).length > 8000) {
@@ -127,7 +155,7 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
     return new Promise(resolve => {
       const entry = {
         id: randomUUID(), ...initial, proposal, signal, resolve, closed: Promise.withResolvers(),
-        expires: Date.now() + lifetime
+        expires: Date.now() + lifetime, route: notify ? null : 'shared'
       }
       entry.cancel = () => finish(entry, 'cancelled')
       entry.timer = setTimeout(() => finish(entry, 'expired'), lifetime)
@@ -139,16 +167,22 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
         const available = () => pending.has(entry.id) && !entry.reviewing && !entry.deciding &&
           Date.now() < entry.expires
         // A failed or delayed notification must never decide or resubmit the request
-        Promise.resolve().then(() => notify(available)).catch(() => {
+        const request = { id: entry.id, source: entry.source, proposal, created: Date.now() }
+        // Keep the shared inbox closed until the destination is known
+        const setRoute = direct => {
+          entry.route ??= direct ? 'direct' : 'shared'
+        }
+        Promise.resolve().then(() => notify(available, request, setRoute)).catch(() => {
           console.error('AgentDeck approval notification unavailable, check the queue manually')
-        })
+        }).finally(() => setRoute(false))
       }
     })
   }
 
-  function list(device = false) {
+  function list(device = false, id) {
     return [...pending.values()].filter(entry =>
-      !entry.deciding && (device || !entry.reviewing) && entry.expires > Date.now())
+      !entry.deciding && entry.expires > Date.now() &&
+      (device || (!entry.reviewing && (id === undefined ? entry.route === 'shared' : entry.id === id))))
       .map(({ id, expires, view }) => structuredClone({ id, expires, ...view }))
   }
 
@@ -248,7 +282,11 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
   async function review(id, ask, signal) {
     const entry = pending.get(id)
 
-    if (!entry || entry.reviewing || entry.deciding || signal.aborted) {
+    if (entry?.reviewing) {
+      return 'review_in_progress'
+    }
+
+    if (!entry || entry.deciding || signal.aborted) {
       return 'unavailable'
     }
 

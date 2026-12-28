@@ -6,6 +6,8 @@ import { isAbsolute, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { promisify } from 'node:util'
 import { setTimeout as delay } from 'node:timers/promises'
+import { approvalOrigin } from './approval-origin.mjs'
+import { trustedProject } from './approval-trust.mjs'
 
 const run = promisify(execFile)
 const message = 'AgentDeck · Проверь ожидающие запросы Claude'
@@ -29,7 +31,7 @@ async function destination(folder) {
       throw new Error('Expected a private notification configuration')
     }
 
-    const { enabled, threadId, cwd } = JSON.parse(await file.readFile('utf8'))
+    const { enabled, threadId, cwd, routeToOrigin } = JSON.parse(await file.readFile('utf8'))
 
     if (enabled !== true) {
       return null
@@ -40,41 +42,107 @@ async function destination(folder) {
       throw new Error('Expected a Codex thread UUID and project path')
     }
 
-    return { threadId, cwd }
+    return { threadId, cwd, routeToOrigin: routeToOrigin === true }
   } finally {
     await file.close()
   }
 }
 
-function threadActivity(target) {
+function threadInfo(threadId) {
   const root = process.env.CODEX_HOME || join(homedir(), '.codex')
   const db = new DatabaseSync(join(root, 'state_5.sqlite'), { readOnly: true })
 
   try {
-    const thread = db.prepare(`
+    return db.prepare(`
       SELECT cwd, updated_at FROM threads WHERE id = ? AND archived = 0 AND source IN ('vscode', 'appServer')
-    `).get(target.threadId)
-
-    if (thread?.cwd !== target.cwd) {
-      throw new Error('Notification thread unavailable')
-    }
-
-    return thread.updated_at
+    `).get(threadId)
   } finally {
     db.close()
   }
 }
 
-export async function notifyCodex(folder, available) {
-  const target = await destination(folder)
+function busy(threadId) {
+  const root = process.env.CODEX_HOME || join(homedir(), '.codex')
+  const db = new DatabaseSync(join(root, 'thread_history_1.sqlite'), { readOnly: true })
 
-  if (!target || !available()) {
+  try {
+    const turn = db.prepare(`
+      SELECT status FROM thread_turns WHERE thread_id = ? ORDER BY rollout_ordinal DESC LIMIT 1
+    `).get(threadId)
+
+    return !['completed', 'interrupted', 'failed'].includes(turn?.status)
+  } finally {
+    db.close()
+  }
+}
+
+async function originTarget(folder, request, available) {
+  // The relay may still be waiting for the first transcript entry
+  let threadId = null
+
+  for (let attempt = 0; attempt < 3 && available(); attempt++) {
+    threadId = await approvalOrigin(folder, request).catch(() => null)
+
+    if (threadId || attempt === 2) {
+      break
+    }
+
+    await delay(1500)
+  }
+
+  if (!threadId || !available()) {
+    return null
+  }
+
+  // Give Codex time to finish the send before falling back to the review chat
+  for (let attempt = 0; attempt < 6 && available() && busy(threadId); attempt++) {
+    await delay(1500)
+  }
+
+  const thread = threadInfo(threadId)
+
+  if (!thread || !available() || busy(threadId) || !await trustedProject(thread.cwd)) {
+    return null
+  }
+
+  if (await approvalOrigin(folder, request) !== threadId) {
+    return null
+  }
+
+  return { threadId, cwd: thread.cwd }
+}
+
+export async function notifyCodex(folder, available, request, setRoute) {
+  const config = await destination(folder)
+
+  if (!config || !available()) {
     return
   }
 
-  const before = threadActivity(target)
-  // Never put proposal data in a user message or process arguments
-  await run('codex', ['queue', '--thread', target.threadId, '--message=' + message], {
+  const origin = config.routeToOrigin && request
+    ? await originTarget(folder, request, available).catch(() => null) : null
+  const settings = await destination(folder)
+
+  if (!settings || !available()) {
+    return
+  }
+
+  const direct = settings.routeToOrigin && origin && origin.threadId !== settings.threadId &&
+    threadInfo(origin.threadId)?.cwd === origin.cwd
+  const target = direct ? origin : settings
+  const before = threadInfo(target.threadId)
+
+  if (before?.cwd !== target.cwd || !await trustedProject(target.cwd) || !available()) {
+    return
+  }
+
+  // An ambiguous queue result may already have posted. Never send a second message
+  const notice = direct
+    ? 'AgentDeck · Проверь запрос Claude через agentdeck_approvals.pending по ID ' + request.id +
+      ' и покажи предложение перед review'
+    : message
+  setRoute(Boolean(direct))
+  await run('codex', ['queue', '--thread', target.threadId, '--message=' + notice], {
     cwd: target.cwd, timeout: 8000
   })
   await delay(12_000)
@@ -83,12 +151,13 @@ export async function notifyCodex(folder, available) {
     return
   }
 
-  // Queueing does not load a dormant Desktop thread. Wake the original
-  // destination once, without resubmitting the message or changing focus
+  // Wake a dormant Desktop thread once, without resubmitting the message
   const current = await destination(folder)
+  const after = threadInfo(target.threadId)
 
-  if (current?.threadId !== target.threadId || current.cwd !== target.cwd ||
-      !available() || threadActivity(target) !== before) {
+  if (current?.threadId !== settings.threadId || current.cwd !== settings.cwd ||
+      (direct && !current.routeToOrigin) || after?.cwd !== target.cwd || after.updated_at !== before.updated_at ||
+      !await trustedProject(target.cwd) || !available()) {
     return
   }
 

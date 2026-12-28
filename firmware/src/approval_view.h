@@ -4,7 +4,8 @@ namespace Reviews {
 enum Page { Closed, Loading, List, Reading, Confirm, Result };
 Page page = Closed;
 Inbox::Transfer job;
-const char* actions[] = {"", "commit", "push", "merge", "post", "test"};
+constexpr uint8_t testAction = 5, deleteAction = 6, fullAction = 7;
+const char* actions[] = {"", "commit", "push", "merge", "post", "test", "delete", "approve full"};
 const char* results[] = {"Unknown - check Claude", "Approved", "Declined", "Test only",
                          "Expired or already answered", "Scope changed", "Cancelled"};
 const char* notice;
@@ -34,12 +35,20 @@ void fetch(uint8_t op, const uint8_t* id = nullptr, const char* decision = nullp
   memset(job.request, 0, sizeof(job.request));
   job.request[0] = op;
 
-  if (id) {
+  if (op == Inbox::reviewsOp) {
+    job.request[1] = Inbox::reviewsVersion;
+  } else if (id) {
     memcpy(job.request + 1, id, 16);
   }
 
   if (decision) {
-    memcpy(job.request + 17, decision, min(strlen(decision), sizeof(job.request) - 17));
+    if (strlen(decision) > sizeof(job.request) - 17) {
+      finish("Invalid decision");
+
+      return;
+    }
+
+    memcpy(job.request + 17, decision, strlen(decision));
   }
 
   started = millis();
@@ -161,7 +170,7 @@ void update() {
     for (int i = 0; i < count; i++) {
       const int code = data[20 + 49 * i];
 
-      if (code < 1 || code > 5) {
+      if (code < 1 || code > fullAction) {
         finish("Invalid action");
 
         return;
@@ -259,7 +268,8 @@ void key(Keyboard_Class& keys, const Keyboard_Class::KeysState& state) {
       page = Reading;
       displayed = false;
     } else if (c == 'y' || c == 'Y') {
-      fetch(Inbox::answerOp, job.data.get() + 4, actions[action]);
+      // Keep the full action visible and use the short name only on the wire
+      fetch(Inbox::answerOp, job.data.get() + 4, action == fullAction ? "full" : actions[action]);
     } else if (c == 'n' || c == 'N') {
       fetch(Inbox::answerOp, job.data.get() + 4, "decline");
     }
@@ -273,7 +283,7 @@ void draw() {
 
   if (page == Reading || page == Confirm) {
     const int seconds = max(0, int32_t(deadline - millis()) / 1000);
-    text(String("Claude / ") + actions[action], 61, 20, TFT_WHITE);
+    text(String("Claude / ") + actions[action], 68, 20, TFT_WHITE);
     text(String(seconds) + "s", 218, 20, TFT_YELLOW);
 
     if (page == Reading) {
@@ -283,9 +293,12 @@ void draw() {
            "< Back   Enter next   Esc exit", 120, 122, muted);
     } else {
       caption(label, 120, 41, 32, 0, TFT_WHITE);
-      text(action == 5 ? "Test only - no approval" : "One request only", 120, 57, TFT_YELLOW);
-      box(6, 76, 111, 28, 0x036b);
-      box(123, 76, 111, 28, 0x9106);
+      const char* warning = action == testAction ? "Test only - no approval" :
+                            action == deleteAction ? "Delete listed items only" :
+                            action == fullAction ? "One extra Codex review" : "One request only";
+      text(warning, 120, 57, TFT_YELLOW);
+      box(6, 76, 111, 28, action == deleteAction ? 0x98c0 : 0x036b);
+      box(123, 76, 111, 28, action == deleteAction ? 0x2148 : 0x9106);
       text(String("Y  ") + actions[action], 61, 86, TFT_WHITE);
       text("N  decline", 178, 86, TFT_WHITE);
       text("Del review    Esc exit", 120, 122, muted);
@@ -321,8 +334,9 @@ void draw() {
       box(2, y - 3, 236, 14, 0x21ec);
     }
 
-    text(actions[row[16]], 29, y, TFT_YELLOW);
-    caption(name, 146, y, 29, i == cursor ? tick / 2 : 0, TFT_WHITE);
+    const bool wide = row[16] == fullAction;
+    text(actions[row[16]], wide ? 42 : 29, y, TFT_YELLOW);
+    caption(name, wide ? 159 : 146, y, wide ? 25 : 29, i == cursor ? tick / 2 : 0, TFT_WHITE);
   }
 
   text("Up/Down  Enter read  R refresh  Esc", 120, 122, muted);
