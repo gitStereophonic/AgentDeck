@@ -35,7 +35,10 @@ function valid({ action, target, text, ...other }) {
   return true
 }
 
-export function approvalQueue(listAgents, { lifetime = 180000, git = approvalGit, notify } = {}) {
+// The ADV preview carries the remaining lifetime in one byte of seconds
+export const approvalLifetime = 240_000
+
+export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = approvalGit, notify } = {}) {
   const pending = new Map()
   let generation = 0
 
@@ -78,6 +81,7 @@ export function approvalQueue(listAgents, { lifetime = 180000, git = approvalGit
 
     clearTimeout(entry.timer)
     entry.signal.removeEventListener('abort', entry.cancel)
+    entry.closed.resolve()
     entry.resolve({ status, id: entry.id, action: entry.proposal.action, ...(reason ? { reason } : {}) })
 
     return status
@@ -115,7 +119,8 @@ export function approvalQueue(listAgents, { lifetime = 180000, git = approvalGit
 
     return new Promise(resolve => {
       const entry = {
-        id: randomUUID(), ...initial, proposal, signal, resolve, expires: Date.now() + lifetime
+        id: randomUUID(), ...initial, proposal, signal, resolve, closed: Promise.withResolvers(),
+        expires: Date.now() + lifetime
       }
       entry.cancel = () => finish(entry, 'cancelled')
       entry.timer = setTimeout(() => finish(entry, 'expired'), lifetime)
@@ -124,7 +129,8 @@ export function approvalQueue(listAgents, { lifetime = 180000, git = approvalGit
       generation = (generation + 1) & 255
 
       if (notify) {
-        const available = () => pending.has(entry.id) && !entry.reviewing && Date.now() < entry.expires
+        const available = () => pending.has(entry.id) && !entry.reviewing && !entry.deciding &&
+          Date.now() < entry.expires
         // A failed or delayed notification must never decide or resubmit the request
         Promise.resolve().then(() => notify(available)).catch(() => {
           console.error('AgentDeck approval notification unavailable, check the queue manually')
@@ -228,7 +234,10 @@ export function approvalQueue(listAgents, { lifetime = 180000, git = approvalGit
     }
 
     entry.reviewing = true
-    signal.addEventListener('abort', entry.cancel, { once: true })
+    // Losing the Desktop transport ends only this review. Do not reopen it
+    // automatically or withdraw the original request from the paired ADV
+    const disconnected = Promise.withResolvers()
+    signal.addEventListener('abort', disconnected.resolve, { once: true })
 
     try {
       const reason = await recheck(entry)
@@ -237,11 +246,24 @@ export function approvalQueue(listAgents, { lifetime = 180000, git = approvalGit
         return finish(entry, 'stale', reason)
       }
 
-      if (entry.deciding) {
+      if (entry.deciding || signal.aborted) {
         return 'unavailable'
       }
 
-      const reply = await ask(structuredClone({ id, expires: entry.expires, ...entry.view }))
+      // A decision on ADV or expiry must also release the waiting Desktop review
+      const reply = await Promise.race([
+        ask(structuredClone({ id, expires: entry.expires, ...entry.view })),
+        entry.closed.promise,
+        disconnected.promise
+      ])
+
+      if (pending.get(id) !== entry) {
+        return 'expired'
+      }
+
+      if (signal.aborted) {
+        return 'unavailable'
+      }
 
       if (reply?.action !== 'accept' ||
           !isDeepStrictEqual(reply.content, { confirmation: entry.proposal.action })) {
@@ -250,9 +272,9 @@ export function approvalQueue(listAgents, { lifetime = 180000, git = approvalGit
 
       return await decide(entry, reply.content.confirmation)
     } catch {
-      return finish(entry, 'unavailable')
+      return 'unavailable'
     } finally {
-      signal.removeEventListener('abort', entry.cancel)
+      signal.removeEventListener('abort', disconnected.resolve)
     }
   }
 

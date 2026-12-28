@@ -83,14 +83,17 @@ function question(view) {
 
 function prompt(view, signal) {
   const id = randomUUID()
-  const timeout = Math.min(95000, view.expires - Date.now())
+  const timeout = view.expires - Date.now()
 
   if (signal.aborted || timeout <= 0 || forms.size) {
     return { action: 'cancel' }
   }
 
   return new Promise(resolve => {
-    const cancel = () => finish({ action: 'cancel' })
+    const cancel = () => {
+      send({ method: 'notifications/cancelled', params: { requestId: id, reason: 'Review closed' } })
+      finish({ action: 'cancel' })
+    }
     const finish = reply => {
       clearTimeout(timer)
       forms.delete(id)
@@ -149,12 +152,12 @@ async function call(name, args, signal) {
   const preview = previews.get(args.id)
   previews.delete(args.id)
 
-  return await callApprovals({ op: 'review', id: args.id }, signal, view => {
+  return await callApprovals({ op: 'review', id: args.id }, signal, (view, formSignal) => {
     if (JSON.stringify(view) !== preview) {
       return { action: 'cancel' }
     }
 
-    return prompt(view, signal)
+    return prompt(view, formSignal)
   })
 }
 

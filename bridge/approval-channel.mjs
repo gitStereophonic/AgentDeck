@@ -5,7 +5,7 @@ import { connect, createServer } from 'node:net'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { approvalQueue } from './approvals.mjs'
+import { approvalLifetime, approvalQueue } from './approvals.mjs'
 import { notifyCodex } from './approval-notify.mjs'
 import { deviceApproval } from './device-approvals.mjs'
 import { verifyDevice } from './paired.mjs'
@@ -52,7 +52,7 @@ function channel(socket, signal) {
   let data = Buffer.alloc(0)
   let waiting
   socket.on('error', close)
-  socket.setTimeout(200000, close)
+  socket.setTimeout(approvalLifetime + 60_000, close)
   socket.on('close', () => {
     controller.abort()
     signal?.removeEventListener('abort', close)
@@ -122,8 +122,16 @@ async function serve(socket, queue) {
     send({ result: reply.toString('base64') })
   } else if (peer.role === 'claude' && request.op === 'request') {
     const source = { sessionId: request.sessionId, cwd: request.cwd, pid: peer.pid }
-    const result = await queue.request(source, request.proposal, signal)
-    send({ result })
+    // Existing Claude MCP clients have a 200 s idle limit. Leading JSON
+    // whitespace keeps their read alive without sending a second frame
+    const keepAlive = setTimeout(() => socket.write(' '), 120_000)
+
+    try {
+      const result = await queue.request(source, request.proposal, signal)
+      send({ result })
+    } finally {
+      clearTimeout(keepAlive)
+    }
   } else if (peer.role === 'codex' && request.op === 'list') {
     send({ result: queue.list() })
   } else if (peer.role === 'codex' && request.op === 'review') {
@@ -189,10 +197,23 @@ export async function callApprovals(request, signal, ask) {
     let frame = await read()
 
     if (request.op === 'review' && frame.question && frame.question.id === request.id && ask) {
-      const answer = await ask(frame.question)
-      signal.throwIfAborted()
-      send(answer)
-      frame = await read()
+      const form = new AbortController()
+
+      try {
+        const answer = Promise.resolve(ask(frame.question, AbortSignal.any([signal, form.signal])))
+        const result = read()
+        const first = await Promise.race([answer.then(reply => ({ reply })), result.then(done => ({ done }))])
+
+        if (first.done) {
+          frame = first.done
+        } else {
+          signal.throwIfAborted()
+          send(first.reply)
+          frame = await result
+        }
+      } finally {
+        form.abort()
+      }
     }
 
     return frame.result ?? { status: 'unavailable' }

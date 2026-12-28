@@ -1,10 +1,11 @@
 import { execFile } from 'node:child_process'
-import { constants } from 'node:fs'
+import { constants, existsSync } from 'node:fs'
 import { open } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { promisify } from 'node:util'
+import { setTimeout as delay } from 'node:timers/promises'
 
 const run = promisify(execFile)
 const message = 'AgentDeck · Проверь ожидающие запросы Claude'
@@ -45,6 +46,25 @@ async function destination(folder) {
   }
 }
 
+function threadActivity(target) {
+  const root = process.env.CODEX_HOME || join(homedir(), '.codex')
+  const db = new DatabaseSync(join(root, 'state_5.sqlite'), { readOnly: true })
+
+  try {
+    const thread = db.prepare(`
+      SELECT cwd, updated_at FROM threads WHERE id = ? AND archived = 0 AND source IN ('vscode', 'appServer')
+    `).get(target.threadId)
+
+    if (thread?.cwd !== target.cwd) {
+      throw new Error('Notification thread unavailable')
+    }
+
+    return thread.updated_at
+  } finally {
+    db.close()
+  }
+}
+
 export async function notifyCodex(folder, available) {
   const target = await destination(folder)
 
@@ -52,25 +72,31 @@ export async function notifyCodex(folder, available) {
     return
   }
 
-  const root = process.env.CODEX_HOME || join(homedir(), '.codex')
-  const db = new DatabaseSync(join(root, 'state_5.sqlite'), { readOnly: true })
+  const before = threadActivity(target)
+  // Never put proposal data in a user message or process arguments
+  await run('codex', ['queue', '--thread', target.threadId, '--message=' + message], {
+    cwd: target.cwd, timeout: 8000
+  })
+  await delay(12_000)
 
-  try {
-    const thread = db.prepare(`
-      SELECT cwd FROM threads WHERE id = ? AND archived = 0 AND source IN ('vscode', 'appServer')
-    `).get(target.threadId)
-
-    if (thread?.cwd !== target.cwd) {
-      throw new Error('Notification thread unavailable')
-    }
-  } finally {
-    db.close()
+  if (!available()) {
+    return
   }
 
-  if (available()) {
-    // Never put proposal data in a user message or process arguments
-    await run('codex', ['queue', '--thread', target.threadId, '--message=' + message], {
-      cwd: target.cwd, timeout: 8000
-    })
+  // Queueing does not load a dormant Desktop thread. Wake the original
+  // destination once, without resubmitting the message or changing focus
+  const current = await destination(folder)
+
+  if (current?.threadId !== target.threadId || current.cwd !== target.cwd ||
+      !available() || threadActivity(target) !== before) {
+    return
   }
+
+  const app = ['/Applications/ChatGPT.app', '/Applications/Codex.app'].find(existsSync)
+
+  if (!app) {
+    throw new Error('Desktop app unavailable')
+  }
+
+  await run('/usr/bin/open', ['-g', '-a', app, 'codex://threads/' + target.threadId], { timeout: 8000 })
 }
