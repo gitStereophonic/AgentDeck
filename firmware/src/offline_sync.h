@@ -1,0 +1,246 @@
+#pragma once
+
+#include "offline_cache.h"
+
+namespace Offline {
+constexpr char preference[] = "offlineCache";
+enum Page { Closed, List, Reading, Confirm };
+Page page = Closed;
+bool enabled, scanned, failed, fetching, discard, wasLinked, retrying;
+int cursor, attempted, chosen = -1;
+Inbox::Transfer network;
+std::unique_ptr<Snapshot> reader;
+uint32_t nextFetch;
+
+struct Version {
+  uint8_t key[8], revision[8], state;
+  uint32_t checked, interval;
+} seen[capacity];
+
+bool hidden(const Header& h) {
+  return h.agent == Alerts::Codex && CodexVisibility::saved.find(h.key) >= 0;
+}
+
+void reset() {
+  scanned = failed = false;
+  retrying = false;
+  chosen = -1;
+  discard = fetching;
+  memset(seen, 0, sizeof(seen));
+  snapshot.reset();
+  reader.reset();
+
+  if (page != Closed) {
+    page = List;
+  }
+}
+
+// Keep one unreferenced slot so an interrupted replacement leaves the last good copy
+void compact() {
+  int count = 0, oldest = -1;
+
+  for (int i = 0; i < slots; i++) {
+    Header& row = catalog[i];
+
+    if (!row.saved) {
+      continue;
+    }
+
+    for (int j = 0; j < slots; j++) {
+      const Header& other = catalog[j];
+
+      if (other.matches(row.agent, row.key) && (other.saved > row.saved ||
+          (other.saved == row.saved && j > i))) {
+        row = {};
+        break;
+      }
+    }
+
+    if (row.saved) {
+      count++;
+
+      if (oldest < 0 || row.saved < catalog[oldest].saved) {
+        oldest = i;
+      }
+    }
+  }
+
+  if (count > capacity) {
+    catalog[oldest] = {};
+  }
+}
+
+void install() {
+  const Header& fresh = snapshot->header;
+  int victim = -1, count = 0;
+
+  for (int i = 0; i < slots; i++) {
+    const Header& row = catalog[i];
+
+    count += row.saved != 0;
+
+    if (row.matches(fresh.agent, fresh.key)) {
+      victim = i;
+      break;
+    }
+
+    if (row.saved && !Control::liveRow(row.agent, row.key) &&
+        (victim < 0 || row.saved < catalog[victim].saved)) {
+      victim = i;
+    }
+  }
+
+  if (victim >= 0 && (count >= capacity || catalog[victim].matches(fresh.agent, fresh.key))) {
+    catalog[victim] = {};
+
+    if (chosen == victim) {
+      chosen = target;
+    }
+  }
+
+  catalog[target] = fresh;
+  compact();
+}
+
+void completed() {
+  if (!success) {
+    reset();
+    failed = true;
+  } else if (pendingJob == Scan) {
+    compact();
+    scanned = true;
+  } else if (pendingJob == Save) {
+    install();
+    retrying = false;
+    Version& last = seen[attempted];
+    last.interval = last.state == Alerts::Working ? 60000 : 600000;
+  } else if (pendingJob == Clear) {
+    reset();
+    enabled = !layout.putBool(preference, false);
+    failed = enabled;
+  } else if (page == List && chosen == target && !hidden(snapshot->header)) {
+    reader = std::move(snapshot);
+    page = Reading;
+  }
+
+  snapshot.reset();
+  job.store(Idle);
+}
+
+void schedule() {
+  const uint32_t now = millis();
+
+  if (!linked || int32_t(now - nextFetch) < 0 || ESP.getFreeHeap() < (Remote::active ? 74000 : 27000)) {
+    return;
+  }
+
+  for (int i = 0; i < capacity; i++) {
+    const int pos = cursor;
+    cursor = (cursor + 1) % capacity;
+    const int id = pos % 2, index = pos / 2;
+
+    if (index >= agents[id].count) {
+      continue;
+    }
+
+    const Row& row = agents[id].rows[index];
+    Version& last = seen[pos];
+
+    if (last.checked && now - last.checked < last.interval && row.state == last.state &&
+        !memcmp(last.key, row.key, 8) && !memcmp(last.revision, row.revision, 8)) {
+      continue;
+    }
+
+    nextFetch = now + 2000;
+
+    if (network.start(id, row.key, nullptr, true)) {
+      fetching = true;
+      discard = false;
+      memcpy(last.key, row.key, 8);
+      memcpy(last.revision, row.revision, 8);
+      last.state = row.state;
+      last.checked = now;
+      last.interval = 60000;
+      attempted = pos;
+    }
+
+    return;
+  }
+
+  nextFetch = now + 1000;
+}
+
+void update(bool available) {
+  if (linked != wasLinked) {
+    wasLinked = linked;
+    memset(seen, 0, sizeof(seen));
+    discard = fetching;
+  }
+
+  if (job.load() == Done) {
+    completed();
+  }
+
+  if (job.load() != Idle) {
+    return;
+  }
+
+  if (scanned && mounted != NoticeLog::mountId.load()) {
+    reset();
+  }
+
+  if (NoticeLog::state.load() != NoticeLog::Ready || !enabled || failed) {
+    if (scanned) {
+      reset();
+    }
+
+    if (fetching && !network.busy.load()) {
+      network.data.reset();
+      fetching = false;
+    }
+
+    return;
+  }
+
+  if (!scanned) {
+    mounted = NoticeLog::mountId.load();
+    memset(catalog, 0, sizeof(catalog));
+    damaged = false;
+    submit(Scan);
+
+    return;
+  }
+
+  if (page == Confirm) {
+    return;
+  }
+
+  if (fetching) {
+    if (network.busy.load()) {
+      return;
+    }
+
+    fetching = false;
+    const uint8_t* request = network.request;
+
+    if (!discard && network.data && Control::liveRow(request[1], request + 2)) {
+      for (int i = 0; i < slots; i++) {
+        if (!catalog[i].saved) {
+          memcpy(expected, request + 1, sizeof(expected));
+          encrypted = std::move(network.data);
+          submit(Save, i);
+
+          return;
+        }
+      }
+    }
+
+    retrying = linked && !discard;
+    network.data.reset();
+  }
+
+  if (available && !Inbox::transfer.busy.load() && !GitMonitor::transfer.busy.load()) {
+    schedule();
+  }
+}
+}

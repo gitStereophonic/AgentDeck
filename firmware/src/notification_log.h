@@ -5,6 +5,14 @@
 #include <esp_crc.h>
 #include <esp_timer.h>
 
+namespace Offline {
+void serviceCard();
+}
+
+namespace SoundFiles {
+void serviceCard();
+}
+
 namespace NoticeLog {
 enum Kind : uint8_t { Input, Finished, Failure };
 enum State : uint8_t { Loading, Ready, NoCard, FileError, Unavailable };
@@ -30,6 +38,7 @@ uint16_t next;
 QueueHandle_t incoming;
 SemaphoreHandle_t lock;
 std::atomic<State> state{Loading};
+std::atomic<uint32_t> mountId{0};
 std::atomic<uint32_t> epoch{0};
 std::atomic<uint8_t> retention{7};
 std::atomic<bool> missed{false};
@@ -169,6 +178,7 @@ void worker(void*) {
     State failure = mounted ? FileError : NoCard;
 
     if (mounted && card.card()->readCID(&mountedId) && load() && prune()) {
+      mountId++;
       state.store(Ready);
       Serial.println("DECK log=ready");
       uint32_t checked = 0;
@@ -181,7 +191,10 @@ void worker(void*) {
           break;
         }
 
-        if (xQueueReceive(incoming, &event, pdMS_TO_TICKS(500)) == pdTRUE) {
+        SoundFiles::serviceCard();
+        Offline::serviceCard();
+
+        if (xQueueReceive(incoming, &event, pdMS_TO_TICKS(100)) == pdTRUE) {
           event.sequence = next;
           event.crc = checksum(event);
 
