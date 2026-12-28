@@ -8,7 +8,10 @@ import { release } from './ota.mjs'
 
 const origin = 'http://127.0.0.1:8764'
 const headers = { 'X-AgentDeck': '1' }
-const statusVersions = new Map([[6, 'ADQ4'], [7, 'ADQ5'], [11, 'ADQ6'], [15, 'ADQ7'], [17, 'ADQ8'], [19, 'ADQ9']])
+const statusVersions = new Map([
+  [6, 'ADQ4'], [7, 'ADQ5'], [11, 'ADQ6'], [15, 'ADQ7'], [17, 'ADQ8'], [19, 'ADQ9'], [26, 'ADQA']
+])
+const reviewOps = [20, 21, 22, 23, 24, 25]
 const alphabet = Array.from({ length: 64 }, (_, i) => String.fromCharCode(1040 + i)).join('') + 'Ёё'
 
 function encode(text) {
@@ -88,7 +91,7 @@ async function gitSnapshot(request) {
 }
 
 export async function command(data, audio, post, pairingKey) {
-  if (!audio.length && [20, 21, 22].includes(data[0]) && data.length <= 24) {
+  if (!audio.length && reviewOps.includes(data[0]) && data.length <= 24) {
     const body = data.toString('hex')
     const proof = deviceProof(pairingKey, '/approval', body)
     const result = await callApprovals({ op: 'device', body, proof }, AbortSignal.timeout(12000))
@@ -364,7 +367,7 @@ export function controlServer(key, allowed, handle = command, snapshot = null) {
 
         const payload = reply ?? Buffer.from('uncertain')
 
-        if (!audio.length && [9, 10, 16, 18, 20, 21, 22].includes(data[0])) {
+        if (!audio.length && ([9, 10, 16, 18].includes(data[0]) || reviewOps.includes(data[0]))) {
           for (let offset = 0; offset < payload.length; offset += 1024) {
             const chunk = payload.subarray(offset, offset + 1024)
             socket.write(encryptReply(key, aad, frame.subarray(0, 12), chunk, offset / 1024))

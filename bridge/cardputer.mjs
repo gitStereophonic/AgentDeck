@@ -4,6 +4,7 @@ import { existsSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { networkInterfaces } from 'node:os'
 import { controlServer } from './device-control.mjs'
+import { deviceProof } from './paired.mjs'
 import { offeredVersion } from './ota.mjs'
 
 const key = await readFile(new URL('../firmware/.agentdeck/key', import.meta.url))
@@ -62,7 +63,7 @@ function putContext(packet, offset, context) {
   }
 }
 
-function pack(lists, version) {
+function pack(lists, version, questions) {
   const count = lists.reduce((sum, list) => sum + Math.min(20, list?.length || 0), 0)
   const modes = ['ADQ7', 'ADQ8', 'ADQ9'].includes(version)
   const context = modes || version === 'ADQ6'
@@ -100,6 +101,10 @@ function pack(lists, version) {
         packet[offset + 28] = inputModes.get(row.inputMode) ?? 0
       }
 
+      if (questions?.has(row.key)) {
+        packet[offset + 28] |= 128
+      }
+
       putLabel(packet, offset + header, projectSize, row.project)
       putLabel(packet, offset + header + projectSize, stride - header - projectSize, row.sessionName || row.project)
       offset += stride
@@ -115,15 +120,27 @@ function localPeer(ip) {
 }
 
 async function sessions(version = 'ADQ4') {
+  const headers = { 'X-AgentDeck': '1' }
+  const choices = version === 'ADQA'
+
+  if (choices) {
+    // ADQA reuses the ADQ9 layout, with the question bit above the input mode
+    version = 'ADQ9'
+    const time = String(Date.now())
+    headers['X-AgentDeck-Question-Poll'] = time
+    headers['X-AgentDeck-Proof'] = deviceProof(key, '/questions', time)
+  }
+
   const response = await fetch('http://127.0.0.1:8764/sessions', {
-    headers: { 'X-AgentDeck': '1' }, signal: AbortSignal.timeout(4200)
+    headers, signal: AbortSignal.timeout(4200)
   })
 
   if (!response.ok) {
     throw new Error('Local bridge unavailable')
   }
 
-  const payload = pack(await response.json(), version)
+  const questions = choices ? new Set(response.headers.get('X-AgentDeck-Questions')?.split(',')) : null
+  const payload = pack(await response.json(), version, questions)
 
   if (['ADQ5', 'ADQ6', 'ADQ7', 'ADQ8', 'ADQ9'].includes(version)) {
     const trailer = Buffer.alloc(version === 'ADQ9' ? 12 : version === 'ADQ8' ? 10 : 4)
@@ -151,7 +168,7 @@ async function sessions(version = 'ADQ4') {
 socket.on('message', async (request, peer) => {
   const version = request.toString('latin1', 0, 4)
 
-  if (request.length !== 32 || !['ADQ2', 'ADQ3', 'ADQ4', 'ADQ5', 'ADQ6', 'ADQ7', 'ADQ8', 'ADQ9'].includes(version) ||
+  if (request.length !== 32 || !['ADQ2', 'ADQ3', 'ADQ4', 'ADQ5', 'ADQ6', 'ADQ7', 'ADQ8', 'ADQ9', 'ADQA'].includes(version) ||
       performance.now() - last < 500 || !localPeer(peer.address)) {
     return
   }

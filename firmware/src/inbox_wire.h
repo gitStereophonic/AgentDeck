@@ -5,6 +5,7 @@
 namespace Inbox {
 constexpr uint8_t listOp = 16, bodyOp = 10, cacheOp = 18;
 constexpr uint8_t reviewsOp = 20, previewOp = 21, answerOp = 22;
+constexpr uint8_t questionOp = 23, choicesOp = 24, handoffOp = 25;
 constexpr uint8_t reviewsVersion = 2;
 constexpr int cacheBytes = 4096;
 constexpr int maxRows = 20, maxBody = 12032;
@@ -31,8 +32,9 @@ struct Transfer {
     const bool list = request[0] == listOp;
     const bool cache = request[0] == cacheOp;
     const uint8_t op = request[0];
-    const int requestSize = op == reviewsOp ? 2 : op == previewOp ? 17 :
-                            op == answerOp ? 24 : list || cache ? 10 : 13;
+    const int requestSize = op == reviewsOp ? 2 : op == previewOp || op == handoffOp ? 17 :
+                            op == choicesOp ? 21 : op == answerOp ? 24 :
+                            list || cache || op == questionOp ? 10 : 13;
 
     if (!DeckWire::challenge(client, aad, 5000) ||
         !DeckWire::send(client, ctx, aad, frame, request, requestSize, 0)) {

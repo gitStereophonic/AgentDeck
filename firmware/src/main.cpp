@@ -9,7 +9,7 @@
 M5Canvas screen(&M5Cardputer.Display);
 WiFiUDP udp;
 mbedtls_gcm_context gcm;
-uint8_t request[32] = {'A','D','Q','9'};
+uint8_t request[32] = {'A','D','Q','A'};
 IPAddress macIP;
 uint8_t packet[1444], plain[1416];
 uint32_t offeredVersion;
@@ -68,6 +68,7 @@ struct Row {
   InputMode inputMode;
   char project[18];
   char title[65];
+  bool question;
 } __attribute__((packed));
 
 constexpr int rowHeader = offsetof(Row, project);
@@ -95,6 +96,13 @@ struct Agent {
     for (int i = 0; i < count; i++) {
       Row& row = rows[i];
       memcpy(&row, next, rowHeader + projectSize);
+      row.question = (uint8_t(row.inputMode) & 128) != 0;
+      row.inputMode = InputMode(uint8_t(row.inputMode) & 127);
+
+      if (row.question) {
+        row.state = row.pose = 2;
+      }
+
       row.project[projectSize] = 0;
       memcpy(row.title, next + rowHeader + projectSize, titleSize);
       row.title[titleSize] = 0;
@@ -263,6 +271,7 @@ void draw();
 #include "offline_view.h"
 #include "voice_outbox.h"
 #include "approval_view.h"
+#include "question_view.h"
 
 void keyboard() {
   auto& keys = M5Cardputer.Keyboard;
@@ -277,6 +286,12 @@ void keyboard() {
   }
 
   auto state = keys.keysState();
+
+  if (Questions::page != Questions::Closed) {
+    Questions::key(keys, state);
+
+    return;
+  }
 
   if (Reviews::page != Reviews::Closed) {
     Reviews::key(keys, state);
@@ -348,6 +363,13 @@ void keyboard() {
 
   if (Inbox::page != Inbox::Closed && Control::page == Control::Closed) {
     Inbox::key(keys, state);
+
+    return;
+  }
+
+  if (count == 2 && state.fn && keys.isKeyPressed('q') && Control::page == Control::Closed) {
+    GitMonitor::active = false;
+    Questions::open();
 
     return;
   }
@@ -672,7 +694,9 @@ void draw() {
     text(String("WAIT ") + waiting, 170, 4, waiting ? TFT_YELLOW : muted);
   }
 
-  if (Reviews::page != Reviews::Closed) {
+  if (Questions::page != Questions::Closed) {
+    Questions::draw();
+  } else if (Reviews::page != Reviews::Closed) {
     Reviews::draw();
   } else if (Outbox::page != Outbox::Closed) {
     Outbox::draw();
@@ -744,7 +768,8 @@ void draw() {
       }
 
       character(i,x,pose);
-      const char* label = !linked ? "Offline" : a.unavailable ? "Unavailable" : valid ? poses[pose] : "No session";
+      const char* label = !linked ? "Offline" : a.unavailable ? "Unavailable" :
+        valid && row.question ? "Question" : valid ? poses[pose] : "No session";
       text(label,detail ? 120 : x,valid && !detail ? 102 : 93,
            pose == 2 || pose == 5 ? TFT_YELLOW : pose == 6 ? 0xfbae : TFT_WHITE);
 
@@ -794,7 +819,17 @@ void draw() {
 
     box(0,113,240,22,0x2148);
 
-    if (linked && Reviews::pendingCount && Reviews::pendingCount <= 16) {
+    const int questions = linked ? Questions::count() : 0;
+
+    if (questions) {
+      String hint = String("Fn+Q Questions ") + questions;
+
+      if (Reviews::pendingCount && Reviews::pendingCount <= 16) {
+        hint += String("   Fn+A Approvals ") + int(Reviews::pendingCount);
+      }
+
+      text(hint, 120, 120, TFT_YELLOW);
+    } else if (linked && Reviews::pendingCount && Reviews::pendingCount <= 16) {
       text(String("Fn+A   Claude approvals   ") + int(Reviews::pendingCount), 120, 120, TFT_YELLOW);
     } else if (Ota::available()) {
       text("U  UPDATE AVAILABLE", 120, 120, TFT_YELLOW);
@@ -842,7 +877,9 @@ void loop() {
   Inbox::update();
   GitMonitor::update();
   Reviews::update();
-  const bool reviewing = Reviews::page != Reviews::Closed || Reviews::job.busy.load();
+  Questions::update();
+  const bool reviewing = Reviews::page != Reviews::Closed || Reviews::job.busy.load() ||
+                         Questions::page != Questions::Closed || Questions::job.busy.load();
   const bool available = !reviewing && Control::page == Control::Closed && Inbox::page == Inbox::Closed &&
     WifiMenu::page == WifiMenu::Closed && Ota::page == Ota::Closed && !GitMonitor::active;
   Outbox::update(available && !Offline::fetching && !Inbox::transfer.busy.load() &&
@@ -855,7 +892,8 @@ void loop() {
   }
 
   Alerts::update(linked, Control::page == Control::Recording || Ota::page != Ota::Closed);
-  const bool busy = Reviews::page == Reviews::Loading || Control::page == Control::Recording || Control::page == Control::Recognizing ||
+  const bool busy = Questions::page == Questions::Loading || Reviews::page == Reviews::Loading ||
+                    Control::page == Control::Recording || Control::page == Control::Recognizing ||
                     Control::page == Control::Sending || WifiMenu::page == WifiMenu::Joining ||
                     Ota::page != Ota::Closed;
   Settings::update(busy, Alerts::updates);
