@@ -243,6 +243,7 @@ void pollMac() {
 void draw();
 #include "ota.h"
 #include "git.h"
+#include "offline_view.h"
 
 void keyboard() {
   auto& keys = M5Cardputer.Keyboard;
@@ -257,6 +258,12 @@ void keyboard() {
   }
 
   auto state = keys.keysState();
+
+  if (Offline::page != Offline::Closed) {
+    Offline::key(keys, state);
+
+    return;
+  }
 
   if (NoticeView::active) {
     NoticeView::key(keys, state);
@@ -318,7 +325,10 @@ void keyboard() {
     return;
   }
 
-  if (count == 1 && keys.isKeyPressed('j')) {
+  if (count == 1 && (keys.isKeyPressed('q') || (!linked && state.enter))) {
+    GitMonitor::active = false;
+    Offline::open();
+  } else if (count == 1 && keys.isKeyPressed('j')) {
     NoticeView::open();
   } else if (count == 1 && keys.isKeyPressed('f')) {
     GitMonitor::active = !GitMonitor::active;
@@ -610,7 +620,9 @@ void draw() {
     text(String("WAIT ") + waiting, 170, 4, waiting ? TFT_YELLOW : muted);
   }
 
-  if (NoticeView::active) {
+  if (Offline::page != Offline::Closed) {
+    Offline::draw();
+  } else if (NoticeView::active) {
     NoticeView::draw();
   } else if (Settings::active) {
     Settings::draw();
@@ -727,8 +739,8 @@ void draw() {
     if (Ota::available()) {
       text("U  UPDATE AVAILABLE", 120, 120, TFT_YELLOW);
     } else {
-      text(!WiFi.isConnected() ? "W Wi-Fi setup   2.4 GHz   H link" : !linked ? Remote::hint() :
-         detail ? "Enter chat  F Git  L list  Esc back" : "Enter chat  I info  L list  J log",120,120,muted);
+      text(!WiFi.isConnected() ? "W Wi-Fi 2.4 GHz  Q cache  H link" : !linked ? Remote::hint() :
+         detail ? "Enter chat  F Git  L list  Esc back" : "Enter chat  I info  L list  J log  Q SD",120,120,muted);
     }
   }
 
@@ -743,6 +755,7 @@ void setup() {
   Serial.println(otaTag);
   layout.begin("agentdeck", false);
   CodexVisibility::begin();
+  Offline::enabled = layout.getBool(Offline::preference, false);
   NoticeLog::begin();
   leftAgent = layout.getBool("codexLeft", true) ? 1 : 0;
   selected = leftAgent;
@@ -765,6 +778,8 @@ void loop() {
 
   Inbox::update();
   GitMonitor::update();
+  Offline::update(Control::page == Control::Closed && Inbox::page == Inbox::Closed &&
+    WifiMenu::page == WifiMenu::Closed && Ota::page == Ota::Closed && !GitMonitor::active);
 
   if (Ota::page == Ota::Closed && !SessionPicker::active && !Settings::active &&
       (Inbox::page == Inbox::Closed || Control::page != Control::Closed)) {
