@@ -316,7 +316,9 @@ void keyboard() {
   } else if (keys.isPressed() == 1 && keys.isKeyPressed('l')) {
     SessionPicker::open();
   } else if (keys.isPressed() == 1 && keys.isKeyPressed('i')) {
-    Inbox::open();
+    detail = GitMonitor::active || !detail;
+    GitMonitor::active = false;
+    agent.changed = tick;
   } else if (keys.isPressed() == 1 && keys.isKeyPressed('u')) {
     Ota::open();
   } else if (state.tab && keys.isPressed() == 1) {
@@ -330,10 +332,9 @@ void keyboard() {
     selected = keys.isKeyPressed('1') ? leftAgent : 1 - leftAgent;
   } else if (keys.isKeyPressed(',') || keys.isKeyPressed('/')) {
     selected ^= 1;
-  } else if (state.enter) {
-    detail = GitMonitor::active || !detail;
+  } else if (count == 1 && state.enter) {
     GitMonitor::active = false;
-    agent.changed = tick;
+    Inbox::open();
   } else if (state.del || keys.isKeyPressed('`')) {
     if (GitMonitor::active) {
       GitMonitor::active = false;
@@ -591,6 +592,11 @@ void draw() {
   text(status, 121, 4, !linked ? TFT_YELLOW : Remote::active ? 0x67df : colors[1]);
   text(String(M5Cardputer.Power.getBatteryLevel())+"%",215,4,colors[1]);
 
+  if (linked) {
+    const int waiting = Inbox::waiting();
+    text(String("WAIT ") + waiting, 170, 4, waiting ? TFT_YELLOW : muted);
+  }
+
   if (Settings::active) {
     Settings::draw();
   } else if (Ota::page != Ota::Closed) {
@@ -609,9 +615,6 @@ void draw() {
     GitMonitor::draw();
   } else {
     Settings::indicator();
-    const int unread = Inbox::unread();
-    const String badge = Inbox::changed() ? "I +" : Inbox::loaded ? String("I ") + unread : "I";
-    text(badge, 168, 4, Inbox::changed() || unread ? TFT_YELLOW : muted);
 
     for (int y = 16; y < 85; y++) {
       int t = y-16;
@@ -710,7 +713,7 @@ void draw() {
       text("U  UPDATE AVAILABLE", 120, 120, TFT_YELLOW);
     } else {
       text(!WiFi.isConnected() ? "W Wi-Fi setup   2.4 GHz   H link" : !linked ? Remote::hint() :
-         detail ? "F Git  Esc back  L list  H link" : "L list  F Git  I inbox  K keys  H link",120,120,muted);
+         detail ? "Enter chat  F Git  L list  Esc back" : "Enter chat  I info  L list  K keys",120,120,muted);
     }
   }
 
