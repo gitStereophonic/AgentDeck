@@ -69,7 +69,7 @@ export async function deviceApproval(queue, data) {
   }
 
   if (op === 22 && data.length === 24) {
-    const word = data.toString('latin1', 17).replace(/\0+$/, '')
+    const word = data.toString('latin1', 17).replace(/\0+$/, '').toLowerCase()
 
     // The fixed seven-byte answer slot carries the short wire name only
     const decision = word === 'full' ? 'approve full' : word

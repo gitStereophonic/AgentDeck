@@ -391,12 +391,15 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
         return decide(entry, reply.action === 'decline' ? 'decline' : null)
       }
 
-      if (reply?.action !== 'accept' ||
-          !isDeepStrictEqual(reply.content, { confirmation: entry.proposal.action })) {
+      const confirmation = reply?.content?.confirmation
+
+      if (reply?.action !== 'accept' || typeof confirmation !== 'string' ||
+          !/^[A-Za-z ]+$/.test(confirmation) || confirmation.toLowerCase() !== entry.proposal.action ||
+          !isDeepStrictEqual(reply.content, { confirmation })) {
         return 'invalid_reply'
       }
 
-      return await decide(entry, reply.content.confirmation)
+      return await decide(entry, entry.proposal.action)
     } catch {
       return 'unavailable'
     } finally {
