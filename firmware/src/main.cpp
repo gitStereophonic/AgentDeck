@@ -9,9 +9,9 @@
 M5Canvas screen(&M5Cardputer.Display);
 WiFiUDP udp;
 mbedtls_gcm_context gcm;
-uint8_t request[32] = {'A','D','Q','7'};
+uint8_t request[32] = {'A','D','Q','8'};
 IPAddress macIP;
-uint8_t packet[1438], plain[1410];
+uint8_t packet[1444], plain[1416];
 uint32_t offeredVersion;
 uint32_t sent, received, lastDraw;
 bool listening, pending, linked, detail;
@@ -71,7 +71,7 @@ struct Row {
 } __attribute__((packed));
 
 constexpr int rowHeader = offsetof(Row, project);
-static_assert(rowHeader == 29, "ADQ7 wire header size");
+static_assert(rowHeader == 29, "ADQ8 wire header size");
 
 struct Agent {
   Row rows[20];
@@ -126,12 +126,16 @@ void drawInputMode(InputMode mode, int x, int y) {
 
 #include "wifi_menu.h"
 #include "remote.h"
+#include "notification_log.h"
+#include "voice_store.h"
+#include "sound_files.h"
 #include "settings.h"
+#include "sound_menu.h"
 #include "alerts.h"
 #include "codex_visibility.h"
 
 bool loadSessions(const uint8_t* data, int length) {
-  if (length < 10 || data[0] != 'A' || data[1] != 'I') {
+  if (length < 16 || data[0] != 'A' || data[1] != 'I') {
     return false;
   }
 
@@ -141,7 +145,7 @@ bool loadSessions(const uint8_t* data, int length) {
   const int titleSize = stride - rowHeader - projectSize;
 
   if (a > 20 || b > 20 || projectSize > 17 || titleSize <= 0 || titleSize > 64 ||
-      length != 10 + (a + b) * stride) {
+      length != 16 + (a + b) * stride) {
     return false;
   }
 
@@ -149,8 +153,9 @@ bool loadSessions(const uint8_t* data, int length) {
   agents[0].load(next, data[2], stride, projectSize);
   CodexVisibility::source.load(next, data[3], stride, projectSize);
   CodexVisibility::apply();
+  NoticeLog::syncClock(data + length - 6);
   Alerts::observe(agents, linked);
-  memcpy(&offeredVersion, data + length - 4, 4);
+  memcpy(&offeredVersion, data + length - 10, 4);
 
   return true;
 }
@@ -237,9 +242,12 @@ void pollMac() {
 
 #include "inbox.h"
 #include "session_picker.h"
+#include "notification_view.h"
 void draw();
 #include "ota.h"
 #include "git.h"
+#include "offline_view.h"
+#include "voice_outbox.h"
 
 void keyboard() {
   auto& keys = M5Cardputer.Keyboard;
@@ -255,8 +263,32 @@ void keyboard() {
 
   auto state = keys.keysState();
 
+  if (Outbox::page != Outbox::Closed) {
+    Outbox::key(keys, state);
+
+    return;
+  }
+
+  if (Offline::page != Offline::Closed) {
+    Offline::key(keys, state);
+
+    return;
+  }
+
+  if (NoticeView::active) {
+    NoticeView::key(keys, state);
+
+    return;
+  }
+
   if (Settings::active) {
-    Settings::key(keys, state);
+    if (SoundMenu::active) {
+      SoundMenu::key(keys, state);
+    } else if (count == 1 && keys.isKeyPressed('s')) {
+      SoundMenu::open();
+    } else {
+      Settings::key(keys, state);
+    }
 
     return;
   }
@@ -305,11 +337,24 @@ void keyboard() {
     return;
   }
 
+  if (count == 1 && Control::page == Control::Closed &&
+      (keys.isKeyPressed('r') || (!linked && keys.isKeyPressed('v')))) {
+    GitMonitor::active = false;
+    Outbox::open(keys.isKeyPressed('v'));
+
+    return;
+  }
+
   if (Control::key(keys, state)) {
     return;
   }
 
-  if (count == 1 && keys.isKeyPressed('f')) {
+  if (count == 1 && (keys.isKeyPressed('q') || (!linked && state.enter))) {
+    GitMonitor::active = false;
+    Offline::open();
+  } else if (count == 1 && keys.isKeyPressed('j')) {
+    NoticeView::open();
+  } else if (count == 1 && keys.isKeyPressed('f')) {
     GitMonitor::active = !GitMonitor::active;
   } else if (count == 1 && keys.isKeyPressed('o')) {
     Settings::open();
@@ -599,7 +644,15 @@ void draw() {
     text(String("WAIT ") + waiting, 170, 4, waiting ? TFT_YELLOW : muted);
   }
 
-  if (Settings::active) {
+  if (Outbox::page != Outbox::Closed) {
+    Outbox::draw();
+  } else if (Offline::page != Offline::Closed) {
+    Offline::draw();
+  } else if (NoticeView::active) {
+    NoticeView::draw();
+  } else if (SoundMenu::active) {
+    SoundMenu::draw();
+  } else if (Settings::active) {
     Settings::draw();
   } else if (Ota::page != Ota::Closed) {
     Ota::render();
@@ -713,9 +766,12 @@ void draw() {
 
     if (Ota::available()) {
       text("U  UPDATE AVAILABLE", 120, 120, TFT_YELLOW);
+    } else if (!detail && Outbox::count()) {
+      text(String("R voice ") + Outbox::count() + (linked ? "   Enter chat  L list  Q SD" : "  V record  Q cache  W Wi-Fi"),
+        120, 120, TFT_YELLOW);
     } else {
-      text(!WiFi.isConnected() ? "W Wi-Fi setup   2.4 GHz   H link" : !linked ? Remote::hint() :
-         detail ? "Enter chat  F Git  L list  Esc back" : "Enter chat  I info  L list  K keys",120,120,muted);
+      text(!WiFi.isConnected() ? "W Wi-Fi  Q cache  V record  R queue" : !linked ? Remote::hint() :
+         detail ? "Enter chat  F Git  L list  Esc back" : "Enter chat  I info  L list  J log  Q SD",120,120,muted);
     }
   }
 
@@ -730,6 +786,8 @@ void setup() {
   Serial.println(otaTag);
   layout.begin("agentdeck", false);
   CodexVisibility::begin();
+  Offline::enabled = layout.getBool(Offline::preference, false);
+  NoticeLog::begin();
   leftAgent = layout.getBool("codexLeft", true) ? 1 : 0;
   selected = leftAgent;
   Settings::begin();
@@ -751,8 +809,13 @@ void loop() {
 
   Inbox::update();
   GitMonitor::update();
+  const bool available = Control::page == Control::Closed && Inbox::page == Inbox::Closed &&
+    WifiMenu::page == WifiMenu::Closed && Ota::page == Ota::Closed && !GitMonitor::active;
+  Outbox::update(available && !Offline::fetching && !Inbox::transfer.busy.load() &&
+    !GitMonitor::transfer.busy.load());
+  Offline::update(available && Outbox::task == Outbox::None && Outbox::page == Outbox::Closed);
 
-  if (Ota::page == Ota::Closed && !SessionPicker::active && !Settings::active &&
+  if (Outbox::page == Outbox::Closed && Ota::page == Ota::Closed && !SessionPicker::active && !Settings::active &&
       (Inbox::page == Inbox::Closed || Control::page != Control::Closed)) {
     Control::update();
   }

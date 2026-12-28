@@ -3,7 +3,8 @@
 #include <memory>
 
 namespace Inbox {
-constexpr uint8_t listOp = 16, bodyOp = 10;
+constexpr uint8_t listOp = 16, bodyOp = 10, cacheOp = 18;
+constexpr int cacheBytes = 4096;
 constexpr int maxRows = 20, maxBody = 12032;
 
 struct Entry {
@@ -26,9 +27,10 @@ struct Transfer {
   bool receive(WiFiClient& client, mbedtls_gcm_context& ctx) {
     uint8_t aad[32], frame[1054], clear[1024];
     const bool list = request[0] == listOp;
+    const bool cache = request[0] == cacheOp;
 
     if (!DeckWire::challenge(client, aad, 5000) ||
-        !DeckWire::send(client, ctx, aad, frame, request, list ? 10 : 13, 0)) {
+        !DeckWire::send(client, ctx, aad, frame, request, list || cache ? 10 : 13, 0)) {
       return false;
     }
 
@@ -49,7 +51,11 @@ struct Transfer {
 
         size = clear[1] | (int(clear[2]) << 8);
 
-        if (list) {
+        if (cache) {
+          if (size != 3 + cacheBytes) {
+            return false;
+          }
+        } else if (list) {
           if (size < 4 || size > int(4 + maxRows * sizeof(Entry)) || (size - 4) % sizeof(Entry)) {
             return false;
           }
@@ -104,7 +110,7 @@ struct Transfer {
     vTaskDelete(nullptr);
   }
 
-  bool start(uint8_t agent, const uint8_t* key, const uint8_t* id) {
+  bool start(uint8_t agent, const uint8_t* key, const uint8_t* id, bool cache = false) {
     if (busy.load() || !linked) {
       return false;
     }
@@ -112,7 +118,7 @@ struct Transfer {
     data.reset();
     ip = macIP;
     remote = Remote::active;
-    request[0] = id ? bodyOp : listOp;
+    request[0] = cache ? cacheOp : id ? bodyOp : listOp;
 
     if (id) {
       memcpy(request + 1, id, 12);

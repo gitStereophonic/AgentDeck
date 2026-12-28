@@ -5,7 +5,12 @@ enum Field { Brightness, Timeout, Wake, Profile, CodexVolume, ClaudeVolume, Fiel
 enum Mode { Normal, Silent, Night };
 constexpr uint16_t seconds[] = {15, 30, 60, 120, 300, 0};
 constexpr uint8_t upper[] = {10, 5, 1, 2, 10, 10};
-constexpr char storageKey[] = "panel-v1";
+constexpr char storageKey[] = "panel-v2";
+struct Panel {
+  uint8_t fields[Fields];
+  SoundFiles::Choices sounds;
+};
+SoundFiles::Choices sounds, soundDraft;
 uint8_t saved[Fields] = {6, 2, 1, Normal, 5, 5};
 uint8_t draft[Fields];
 bool active, failed, dark, waitRelease;
@@ -18,10 +23,17 @@ const uint8_t* values() {
 }
 
 void begin() {
-  uint8_t data[Fields];
+  Panel panel = {};
+  auto& data = panel.fields;
+  const bool current = layout.getBytesLength(storageKey) == sizeof(panel) &&
+    layout.getBytes(storageKey, &panel, sizeof(panel)) == sizeof(panel);
 
-  if (layout.getBytesLength(storageKey) == sizeof(data) &&
-      layout.getBytes(storageKey, data, sizeof(data)) == sizeof(data) && data[Brightness]) {
+  if (!current && (layout.getBytesLength("panel-v1") != sizeof(data) ||
+      layout.getBytes("panel-v1", data, sizeof(data)) != sizeof(data))) {
+    return;
+  }
+
+  if (data[Brightness]) {
     for (int i = 0; i < Fields; ++i) {
       if (data[i] > upper[i]) {
         return;
@@ -29,6 +41,16 @@ void begin() {
     }
 
     memcpy(saved, data, sizeof(saved));
+
+    for (auto& agent : panel.sounds.names) {
+      for (const auto& file : agent) {
+        if (*file && strncmp(file, "-", sizeof(file)) && !SoundFiles::valid(file)) {
+          return;
+        }
+      }
+    }
+
+    sounds = panel.sounds;
   }
 }
 
@@ -109,6 +131,7 @@ void update(bool busy, uint32_t events) {
 
 void open() {
   memcpy(draft, saved, sizeof(draft));
+  soundDraft = sounds;
   active = true;
   failed = false;
   cursor = Brightness;
@@ -126,14 +149,19 @@ void key(Keyboard_Class& keys, const Keyboard_Class::KeysState& state) {
   if (keys.isKeyPressed('`') || state.del || c == 'o') {
     active = false;
   } else if (state.enter) {
-    if (memcmp(saved, draft, sizeof(saved)) &&
-        layout.putBytes(storageKey, draft, sizeof(draft)) != sizeof(draft)) {
+    Panel panel;
+    memcpy(panel.fields, draft, sizeof(draft));
+    panel.sounds = soundDraft;
+
+    if ((memcmp(saved, draft, sizeof(saved)) || memcmp(&sounds, &soundDraft, sizeof(sounds))) &&
+        layout.putBytes(storageKey, &panel, sizeof(panel)) != sizeof(panel)) {
       failed = true;
 
       return;
     }
 
     memcpy(saved, draft, sizeof(saved));
+    sounds = soundDraft;
     active = false;
   } else if (c == ';' || c == '.') {
     cursor = (cursor + (c == ';' ? Fields - 1 : 1)) % Fields;
@@ -141,7 +169,7 @@ void key(Keyboard_Class& keys, const Keyboard_Class::KeysState& state) {
     const int step = c == ',' ? -1 : 1;
     draft[cursor] = constrain(draft[cursor] + step, cursor == Brightness ? 1 : 0, int(upper[cursor]));
   } else if (state.space && cursor >= CodexVolume && shown(cursor)) {
-    preview = cursor == CodexVolume ? 1 : 0;
+    preview = (cursor == CodexVolume ? 3 : 0) + SoundFiles::Completion;
   }
 }
 
@@ -153,7 +181,7 @@ void draw() {
   const uint16_t accent = colors[1];
   box(0, 0, 240, 17, 0x2148);
   text("SETTINGS", 32, 4, accent);
-  text("Enter save  Esc cancel", 164, 4, muted);
+  text("S sounds  Enter save  Esc", 157, 4, muted);
 
   for (int i = 0; i < Fields; ++i) {
     const int y = 18 + 16 * i;

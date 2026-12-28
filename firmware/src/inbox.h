@@ -82,9 +82,7 @@ bool acceptList(const uint8_t* data, int size) {
 }
 
 // The display font stores one byte per glyph, including Cyrillic
-int layout(int pos, bool render = false) {
-  const char* body = reinterpret_cast<const char*>(message.get() + 15);
-
+int layoutText(const char* body, int length, int pos, bool render) {
   for (int line = 0; line < 7 && pos < length; line++) {
     int end = pos;
 
@@ -118,6 +116,10 @@ int layout(int pos, bool render = false) {
   }
 
   return pos;
+}
+
+int layout(int pos, bool render = false) {
+  return layoutText(reinterpret_cast<const char*>(message.get() + 15), length, pos, render);
 }
 
 void update() {
