@@ -44,6 +44,12 @@ async function processes(pids) {
   return entries
 }
 
+export async function foregroundClaude(pid) {
+  const child = (await processes([pid])).get(pid)
+
+  return child?.name === 'claude' && child.foreground && child.tty !== '??'
+}
+
 // Bind the live process tree, never a project name, tab position or focused window
 export async function screenTargets(agents) {
   const targets = new Map()
@@ -105,8 +111,38 @@ export async function screenTargets(agents) {
   return targets
 }
 
+export async function attachedScreen(owner, name, id) {
+  const onlyChild = async parent => {
+    const { stdout } = await run('/usr/bin/pgrep', ['-P', String(parent)], { timeout: 1000 })
+
+    return Number(stdout.trim())
+  }
+
+  try {
+    const first = await onlyChild(owner)
+    const wrapper = (await processes([first])).get(first)
+    const pid = wrapper?.name === 'login' ? await onlyChild(first) : first
+    const screen = (await screenTargets([{ kind: 'interactive', pid }])).get(pid)
+
+    if (screen?.slot !== owner + '.' + name) {
+      return null
+    }
+
+    const { stdout } = await run('/bin/ps', ['-ww', '-p', String(pid), '-o', 'args='], { timeout: 1000 })
+
+    return stdout.trim() === 'claude attach ' + id ? { pid, ...screen } : null
+  } catch {
+    return null
+  }
+}
+
 export function supportedSlash(text) {
   return text === '/compact' || text === '/context'
+}
+
+export function supportedInput(text) {
+  return typeof text === 'string' && /^[ -~А-Яа-яЁё]{1,768}$/u.test(text) &&
+    text === text.trim() && !/^[!/]/.test(text)
 }
 
 // Older macOS Screen writes the low byte of each Unicode cell in a hardcopy
@@ -117,16 +153,43 @@ function matchesPrompt(bytes, expected) {
   const last = lines.findLastIndex(line => border.test(line))
 
   // A named Claude session puts its title into the top divider
-  const top = lines[last - 2]
   const bottom = lines[last]
+  const prompt = utf8 ? /^❯[ \xa0]/ : /^o[ \xa0]/
+  let first = last - 1
+
+  while (first > 0 && lines[first].startsWith('  ')) {
+    first--
+  }
+
+  const top = lines[first - 1]
 
   if (!top || top.length !== bottom.length || !top.startsWith(bottom.slice(0, 3)) || !top.endsWith(bottom[0])) {
     return false
   }
 
-  const prompt = utf8 ? /^❯[ \xa0]/ : /^o[ \xa0]/
+  if (!prompt.test(lines[first])) {
+    return false
+  }
 
-  return prompt.test(lines[last - 1]) && lines[last - 1].slice(2) === expected
+  const wanted = utf8 ? expected : Buffer.from(expected, 'latin1').toString('latin1')
+  let pos = 0
+
+  for (let i = first; i < last; i++) {
+    const part = lines[i].slice(2)
+
+    // A soft wrap can consume the space between two words
+    if (i !== first && wanted[pos] === ' ' && !wanted.startsWith(part, pos)) {
+      pos++
+    }
+
+    if ((!part && last - first > 1) || !wanted.startsWith(part, pos)) {
+      return false
+    }
+
+    pos += part.length
+  }
+
+  return pos === wanted.length
 }
 
 async function checkPrompt(send, expected) {
@@ -170,8 +233,8 @@ async function checkPrompt(send, expected) {
   }
 }
 
-export async function typeSlash({ slot }, text, recheck) {
-  if (!supportedSlash(text) || !/^\d+\.deck-[a-f0-9]{20}$/.test(slot)) {
+export async function typeInput({ slot }, text, recheck, direct = false, readyBy = 0) {
+  if (!(direct ? supportedInput(text) : supportedSlash(text)) || !/^\d+\.deck-[a-f0-9]{20}$/.test(slot)) {
     return 'unsupported'
   }
 
@@ -179,11 +242,30 @@ export async function typeSlash({ slot }, text, recheck) {
   const send = (action, value) => run(screenProgram, ['-S', slot, '-p', '0', '-X', action, value],
     { env, timeout: 1000 })
 
-  if (!await checkPrompt(send, '')) {
+  // A fresh attach client needs time to render the first prompt
+  while (!await checkPrompt(send, '')) {
+    if (Date.now() >= readyBy) {
+      return 'unavailable'
+    }
+
+    await sleep(120)
+  }
+
+  if (readyBy && (!await recheck() || !await checkPrompt(send, ''))) {
     return 'unavailable'
   }
 
-  await send('stuff', text)
+  if (direct) {
+    // Keep every Screen command small, with one bracketed paste around the entire draft
+    for (let i = 0; i < text.length; i += 120) {
+      const start = i === 0 ? '\x1b[200~' : ''
+      const end = i + 120 >= text.length ? '\x1b[201~' : ''
+      await send('stuff', start + text.slice(i, i + 120) + end)
+    }
+  } else {
+    await send('stuff', text)
+  }
+
   await sleep(400)
 
   if (!await recheck() || !await checkPrompt(send, text)) {

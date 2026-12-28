@@ -115,7 +115,23 @@ void drawRow(const Row& row, int y, bool focus, bool current) {
 
   const int age = focus ? tick - started : 0;
   const String usage = row.context.label();
-  label(row.title, 18, y + 3, 29, age, TFT_WHITE);
+  const bool showMode = agent == Alerts::Claude;
+  const size_t length = strlen(row.title);
+
+  if (showMode && length > 20 && age < 9) {
+    char compact[21] = {};
+    memcpy(compact, row.title, 13);
+    compact[13] = '~';
+    memcpy(compact + 14, row.title + length - 6, 6);
+    label(compact, 18, y + 3, 20, 0, TFT_WHITE);
+  } else {
+    label(row.title, 18, y + 3, showMode ? 20 : 29, age, TFT_WHITE);
+  }
+
+  if (showMode) {
+    drawInputMode(row.inputMode, 169, y + 3);
+  }
+
   text(usage, 235 - int(usage.length()) * 3, y + 3, row.context.color());
   label(row.project, 18, y + 18, 14, age, 0xb59c);
   const bool unknown = agent == 1 && row.state == 4;

@@ -19,6 +19,7 @@ if (!lan || key.length !== 32) {
 const socket = createSocket('udp4')
 const poses = { working: 0, thinking: 1, edited: 7, searched: 8 }
 const operationPoses = { commit: 9, push: 10, pr: 11, post: 12, send: 13, deploy: 14, commitPush: 15 }
+const inputModes = new Map([['direct', 1], ['relay', 2], ['readOnly', 3]])
 const algorithm = 'aes-256-gcm'
 const seen = new Set()
 let last = -Infinity
@@ -63,13 +64,14 @@ function putContext(packet, offset, context) {
 
 function pack(lists, version) {
   const count = lists.reduce((sum, list) => sum + Math.min(20, list?.length || 0), 0)
-  const context = version === 'ADQ6'
-  const header = context ? 28 : version === 'ADQ4' || version === 'ADQ5' ? 22 : 14
+  const modes = version === 'ADQ7'
+  const context = modes || version === 'ADQ6'
+  const header = modes ? 29 : context ? 28 : version === 'ADQ4' || version === 'ADQ5' ? 22 : 14
   const stride = Math.min(header + 81, Math.floor(1400 / Math.max(1, count)))
   const projectSize = Math.min(17, Math.floor((stride - header) / 3))
   const packet = Buffer.alloc(6 + count * stride)
   let offset = 6
-  packet.write(context ? 'AC' : 'AN')
+  packet.write(modes ? 'AI' : context ? 'AC' : 'AN')
   packet[4] = stride
   packet[5] = projectSize
 
@@ -91,6 +93,10 @@ function pack(lists, version) {
 
       if (context) {
         putContext(packet, offset + 22, row.context)
+      }
+
+      if (modes && index === 0) {
+        packet[offset + 28] = inputModes.get(row.inputMode) ?? 0
       }
 
       putLabel(packet, offset + header, projectSize, row.project)
@@ -118,7 +124,7 @@ async function sessions(version = 'ADQ4') {
 
   const payload = pack(await response.json(), version)
 
-  if (version === 'ADQ5' || version === 'ADQ6') {
+  if (version === 'ADQ5' || version === 'ADQ6' || version === 'ADQ7') {
     const update = Buffer.alloc(4)
     update.writeUInt32LE(offeredVersion())
 
@@ -131,7 +137,7 @@ async function sessions(version = 'ADQ4') {
 socket.on('message', async (request, peer) => {
   const version = request.toString('latin1', 0, 4)
 
-  if (request.length !== 32 || !['ADQ2', 'ADQ3', 'ADQ4', 'ADQ5', 'ADQ6'].includes(version) ||
+  if (request.length !== 32 || !['ADQ2', 'ADQ3', 'ADQ4', 'ADQ5', 'ADQ6', 'ADQ7'].includes(version) ||
       performance.now() - last < 500 || !localPeer(peer.address)) {
     return
   }

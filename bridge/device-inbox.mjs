@@ -56,7 +56,8 @@ export function deviceIndex({ items, partial }, lists) {
     history.set(item.id, item)
     const offset = 4 + i * rowBytes
     const writable = !item.question && current.has(item.id) && item.revision &&
-      lists[item.agent]?.some(row => row.key === item.key && row.revision === item.revision && row.canSend)
+      lists[item.agent]?.some(row => row.key === item.key && row.revision === item.revision &&
+        (row.canSend || row.canDirect))
     packet.write(item.id, offset, 12, 'hex')
     packet.write(item.key, offset + 12, 8, 'hex')
 

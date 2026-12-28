@@ -1,10 +1,12 @@
 import { createCipheriv, createDecipheriv, randomBytes, randomUUID } from 'node:crypto'
 import { createServer } from 'node:net'
+import { deviceProof } from './paired.mjs'
 import { deviceIndex, deviceMessage } from './device-inbox.mjs'
 import { release } from './ota.mjs'
 
 const origin = 'http://127.0.0.1:8764'
 const headers = { 'X-AgentDeck': '1' }
+const statusVersions = new Map([[6, 'ADQ4'], [7, 'ADQ5'], [11, 'ADQ6'], [15, 'ADQ7']])
 const alphabet = Array.from({ length: 64 }, (_, i) => String.fromCharCode(1040 + i)).join('') + 'Ёё'
 
 function encode(text) {
@@ -125,14 +127,10 @@ export async function command(data, audio, post) {
     return Buffer.from('invalid')
   }
 
-  let text = ''
+  const text = decodeText(data.subarray(18))
 
-  for (const c of data.subarray(18)) {
-    if (c < 32 || c === 127 || c >= 128 + alphabet.length) {
-      return Buffer.from('invalid')
-    }
-
-    text += c < 128 ? String.fromCharCode(c) : alphabet[c - 128]
+  if (!text) {
+    return Buffer.from('invalid')
   }
 
   const key = data.toString('hex', 2, 10)
@@ -151,11 +149,53 @@ export async function command(data, audio, post) {
   return Buffer.from(state)
 }
 
-async function post(path, body) {
+function decodeText(bytes) {
+  let text = ''
+
+  for (const c of bytes) {
+    if (c < 32 || c === 127 || c >= 128 + alphabet.length) {
+      return null
+    }
+
+    text += c < 128 ? String.fromCharCode(c) : alphabet[c - 128]
+  }
+
+  return text
+}
+
+async function requestClaude(data, pairKey) {
+  const direct = data[0] === 14
+  const text = direct && data.length <= 786 ? decodeText(data.subarray(18)) : null
+
+  if (data[1] !== 0 || (direct ? !text : data.length !== 18)) {
+    return Buffer.from('invalid')
+  }
+
+  const key = data.toString('hex', 2, 10)
+  const version = data.toString('hex', 10, 18)
+  const [claude] = await readLocal('/sessions')
+  const matches = claude?.filter(row => row.key === key)
+
+  if (matches?.length !== 1 || !matches[0].revision.startsWith(version)) {
+    return Buffer.from('stale')
+  }
+
+  const path = direct ? '/direct' : '/close'
+  const body = JSON.stringify({
+    key, revision: matches[0].revision, requestId: randomUUID(), at: Date.now(),
+    ...(direct ? { agent: 'Claude', text } : {})
+  })
+  const result = await post(path, body, deviceProof(pairKey, path, body))
+
+  return Buffer.from(result.state)
+}
+
+async function post(path, body, proof) {
   const response = await fetch(origin + path, {
     method: 'POST', body, signal: AbortSignal.timeout(35000),
     headers: {
       ...headers, Origin: origin, 'Sec-Fetch-Site': 'same-origin',
+      ...(proof ? { [path === '/direct' ? 'X-AgentDeck-Direct' : 'X-AgentDeck-Close']: proof } : {}),
       'Content-Type': typeof body === 'string' ? 'application/json' : 'application/octet-stream'
     }
   })
@@ -279,7 +319,8 @@ export function controlServer(key, allowed, handle = command, snapshot = null) {
           return
         }
 
-        const poll = snapshot && !audio.length && data.length === 1 && [6, 7, 11].includes(data[0])
+        const version = statusVersions.get(data[0])
+        const poll = snapshot && !audio.length && data.length === 1 && version
 
         if (poll && (buffer.length || performance.now() - lastPoll < 500)) {
           socket.destroy()
@@ -288,8 +329,9 @@ export function controlServer(key, allowed, handle = command, snapshot = null) {
         }
 
         lastPoll = performance.now()
-        const version = data[0] === 11 ? 'ADQ6' : data[0] === 7 ? 'ADQ5' : 'ADQ4'
-        const reply = await (poll ? snapshot(version) : handle(data, audio, post)).catch(() => null)
+        const paired = !audio.length && (data[0] === 13 || data[0] === 14)
+        const reply = await (paired ? requestClaude(data, key) : poll ? snapshot(version) : handle(data, audio, post))
+          .catch(() => null)
 
         if (socket.destroyed || (poll && !reply)) {
           socket.destroy()

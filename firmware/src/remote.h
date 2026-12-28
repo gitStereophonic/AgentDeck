@@ -143,7 +143,7 @@ bool connect(WiFiClientSecure& client) {
 
 Phase fetchStatus(WiFiClientSecure& client, mbedtls_gcm_context& ctx, Snapshot& next, bool connected) {
   uint8_t aad[32], frame[1438];
-  const uint8_t poll = 11; // ADQ6 with per-session context
+  const uint8_t poll = 15; // ADQ7 with Claude input modes
 
   if (!connected) {
     phase.store(Phase::Connecting);

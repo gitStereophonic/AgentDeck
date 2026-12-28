@@ -8,11 +8,13 @@ import { DatabaseSync } from 'node:sqlite'
 import { promisify } from 'node:util'
 import { activity, claudeActivity, claudeVersion, retainActive } from './activity.mjs'
 import { claudeContext, codexContext } from './context.mjs'
-import { address, deliver } from './delivery.mjs'
+import { verifyDevice } from './paired.mjs'
+import { address, closeClaude, deliver } from './delivery.mjs'
 import { startWhisper, transcribe } from './dictation.mjs'
 import { withGit } from './git.mjs'
 import { inbox } from './inbox.mjs'
 import { screenTargets } from './screen.mjs'
+import { attachable } from './attach.mjs'
 
 const run = promisify(execFile)
 const host = '127.0.0.1'
@@ -29,9 +31,13 @@ const pages = new Map([
   ['/app.js', ['app.js', 'text/javascript']]
 ])
 
-function session(id, cwd, label, pose, time, name, version, screen = null) {
+function session(id, cwd, label, pose, time, name, version, screen = null, processInfo = null) {
   const key = createHmac('sha256', salt).update(id).digest('hex').slice(0, 16)
   const identity = [id, cwd, name, version]
+
+  if (processInfo) {
+    identity.push(processInfo)
+  }
 
   if (screen) {
     identity.push(screen)
@@ -41,7 +47,7 @@ function session(id, cwd, label, pose, time, name, version, screen = null) {
   const project = basename(cwd || '') || '—'
 
   return {
-    key, project, revision, [address]: { id, cwd, version, screen },
+    key, project, revision, [address]: { id, cwd, version, screen, processInfo },
     sessionName: name?.replace(/\s+/g, ' ').trim() || project + ' #' + key.slice(0, 4),
     label, pose, time
   }
@@ -75,16 +81,25 @@ async function claude(lookup = false) {
       active.set(id, claudeActivity(root, id, item.cwd))
     }
 
-    const version = await claudeVersion(root, id, item.cwd)
+    const background = attachable(item, agents)
+    const version = await claudeVersion(root, id, item.cwd, background)
     const target = targets.get(item.pid)
-    const screen = target ? { pid: item.pid, ...target } : null
+    const screen = target && item.kind === 'interactive' ? { pid: item.pid, ...target } : null
     const canSend = version !== null && item.kind === 'interactive' && status === 'idle'
+    const attach = background && version !== null
+    const ready = attach && item.status === 'idle' && !item.waitingFor
+    const processInfo = { kind: item.kind, pid: item.pid, job: item.id, attach }
 
     return {
-      ...session(id, item.cwd, label, pose, item.startedAt, item.name, [item.startedAt, version], screen),
+      ...session(id, item.cwd, label, pose, item.startedAt, item.name, [item.startedAt, version], screen, processInfo),
       context: lookup ? null : await claudeContext(root, id, item.cwd),
+      // The input route is independent of whether Claude is ready for a new turn
+      inputMode: screen || attach ? 'direct' : item.kind === 'interactive' ? 'relay' : 'readOnly',
       canSend,
-      canSlash: canSend && Boolean(screen),
+      canSlash: ready || (canSend && Boolean(screen)),
+      canDirect: ready || (canSend && Boolean(screen) && !item.waitingFor),
+      canClose: status === 'idle' && !item.waitingFor && Boolean(version) &&
+        (item.kind === 'interactive' || (item.kind === 'background' && item.state === 'done')),
       status,
       activity: pose === 0 ? await active.get(id) : null
     }
@@ -228,7 +243,7 @@ createServer(async (req, res) => {
   }
 
   try {
-    if (req.method === 'POST' && ['/send', '/dictate'].includes(req.url)) {
+    if (req.method === 'POST' && ['/send', '/dictate', '/close', '/direct'].includes(req.url)) {
       if (req.headers.origin !== origin || req.headers['sec-fetch-site'] !== 'same-origin' ||
           req.headers['x-agentdeck'] !== '1') {
         return res.writeHead(403).end()
@@ -261,7 +276,19 @@ createServer(async (req, res) => {
         return res.writeHead(400).end()
       }
 
-      const state = await deliver(body, agent => agent === 'Claude' ? claude(true) : codex(true))
+      const direct = req.url === '/direct'
+
+      if (direct || req.url === '/close') {
+        const header = direct ? 'x-agentdeck-direct' : 'x-agentdeck-close'
+
+        if (!await verifyDevice(req.url, raw, req.headers[header])) {
+          return res.writeHead(403).end()
+        }
+      }
+
+      const state = req.url === '/close'
+        ? await closeClaude(body, () => claude(true))
+        : await deliver(body, agent => agent === 'Claude' ? claude(true) : codex(true), direct)
       res.setHeader('Content-Type', 'application/json')
 
       return res.end(JSON.stringify({ state }))

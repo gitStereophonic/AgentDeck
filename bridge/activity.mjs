@@ -1,5 +1,5 @@
-import { open, realpath, stat } from 'node:fs/promises'
-import { join, sep } from 'node:path'
+import { lstat, open, realpath, stat } from 'node:fs/promises'
+import { basename, dirname, join, sep } from 'node:path'
 import { callOperation, commandOperation, toolOperation } from './operations.mjs'
 
 const cursors = new Map()
@@ -132,12 +132,30 @@ export function fileVersion(info) {
   return info.isFile() ? [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join(':') : null
 }
 
-export async function claudeVersion(root, id, cwd) {
+export async function claudeVersion(root, id, cwd, allowNew = false) {
   try {
     const file = await claudeFile(root, id, cwd)
 
     return file && fileVersion(await stat(file, { bigint: true }))
-  } catch {
+  } catch (error) {
+    // A newly backgrounded chat has no transcript until its first turn
+    if (allowNew && error.code === 'ENOENT') {
+      const { directory, path } = claudeTranscript(root, id, cwd)
+
+      try {
+        const parent = dirname(path)
+
+        if (await realpath(parent) !== join(await realpath(directory), basename(parent))) {
+          return null
+        }
+
+        // Only an absent file is new, never a broken link or an inaccessible transcript
+        return await lstat(path).then(() => null, err => err.code === 'ENOENT' ? '' : null)
+      } catch {
+        return null
+      }
+    }
+
     return null
   }
 }

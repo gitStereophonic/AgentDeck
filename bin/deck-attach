@@ -1,0 +1,34 @@
+#!/usr/bin/env node
+import { execFileSync } from 'node:child_process'
+import { isAbsolute } from 'node:path'
+import { attachable } from '../bridge/attach.mjs'
+
+function attach(id) {
+  if (!process.stdin.isTTY || !process.stdout.isTTY || typeof process.execve !== 'function') {
+    throw new Error('Run in a terminal with Node.js 24 or later')
+  }
+
+  const program = execFileSync('/usr/bin/which', ['claude'], { encoding: 'utf8' }).trimEnd()
+
+  if (!isAbsolute(program)) {
+    throw new Error('Add Claude Code to PATH')
+  }
+
+  const agents = JSON.parse(execFileSync(program, ['agents', '--json'], { timeout: 4000 }))
+  const job = agents.find(item => item.sessionId === id)
+
+  if (!job || !attachable(job, agents)) {
+    throw new Error('Expected one live background session with this full UUID')
+  }
+
+  // Probe the reported worker without signalling it before invoking attach
+  process.kill(job.pid, 0)
+  process.execve(program, ['claude', 'attach', id], process.env)
+}
+
+try {
+  attach(process.argv[2])
+} catch (error) {
+  console.error('deck-attach', error.message)
+  process.exitCode = 1
+}

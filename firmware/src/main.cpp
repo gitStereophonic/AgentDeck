@@ -9,7 +9,7 @@
 M5Canvas screen(&M5Cardputer.Display);
 WiFiUDP udp;
 mbedtls_gcm_context gcm;
-uint8_t request[32] = {'A','D','Q','6'};
+uint8_t request[32] = {'A','D','Q','7'};
 IPAddress macIP;
 uint8_t packet[1438], plain[1410];
 uint32_t offeredVersion;
@@ -58,17 +58,20 @@ struct ContextUsage {
   }
 } __attribute__((packed));
 
+enum class InputMode : uint8_t { Unknown, Direct, Relay, ReadOnly };
+
 struct Row {
   uint8_t key[8], state, pose;
   uint32_t seconds;
   uint8_t revision[8];
   ContextUsage context;
+  InputMode inputMode;
   char project[18];
   char title[65];
 } __attribute__((packed));
 
 constexpr int rowHeader = offsetof(Row, project);
-static_assert(rowHeader == 28, "ADQ6 wire header size");
+static_assert(rowHeader == 29, "ADQ7 wire header size");
 
 struct Agent {
   Row rows[20];
@@ -111,13 +114,23 @@ struct Agent {
 void box(int x, int y, int w, int h, uint16_t color);
 void text(const String& label, int x, int y, uint16_t color);
 void caption(const char* value, int x, int y, int limit, int age, uint16_t color);
+
+void drawInputMode(InputMode mode, int x, int y) {
+  switch (mode) {
+    case InputMode::Direct: text("DIRECT", x, y, 0x77d8); break;
+    case InputMode::Relay: text("RELAY", x, y, TFT_YELLOW); break;
+    case InputMode::ReadOnly: text("READ ONLY", x, y, 0xb59c); break;
+    default: text("--", x, y, 0xb59c);
+  }
+}
+
 #include "wifi_menu.h"
 #include "remote.h"
 #include "settings.h"
 #include "alerts.h"
 
 bool loadSessions(const uint8_t* data, int length) {
-  if (length < 10 || data[0] != 'A' || data[1] != 'C') {
+  if (length < 10 || data[0] != 'A' || data[1] != 'I') {
     return false;
   }
 
@@ -630,7 +643,13 @@ void draw() {
       int x = detail ? 36 : (i == leftAgent ? 60 : 180);
       bool valid = linked && a.count && row.pose < sizeof(poses) / sizeof(poses[0]);
       int pose = valid ? row.pose : 4;
-      text(names[i], x, detail ? 23 : 18, colors[i]);
+      const bool showMode = valid && i == Alerts::Claude;
+      const int shift = showMode && !detail ? (row.inputMode == InputMode::ReadOnly ? 30 : 21) : 0;
+      text(names[i], x - shift, detail ? 23 : 18, colors[i]);
+
+      if (showMode && !detail) {
+        drawInputMode(row.inputMode, x + 21, 18);
+      }
 
       if (!detail) {
         contextBars[i].draw(row, valid, x);
@@ -651,7 +670,12 @@ void draw() {
                    row.seconds/3600,row.seconds/60%60,row.seconds%60);
           caption(row.project,152,40,26,0,muted);
           text(line,152,54);
-          text(row.state <= 8 ? poses[row.state] : "-",152,68,muted);
+          text(row.state <= 8 ? poses[row.state] : "-", showMode ? 119 : 152, 68, muted);
+
+          if (showMode) {
+            drawInputMode(row.inputMode, 200, 68);
+          }
+
           const auto& usage = row.context;
           String info = "CTX ";
 
@@ -674,7 +698,8 @@ void draw() {
 
         if (i == selected) {
           box(x-45,111,90,2,colors[i]);
-          screen.fillTriangle(x-30,18,x-30,25,x-26,21,colors[i]);
+          const int marker = x - 30 - min(shift, 25);
+          screen.fillTriangle(marker, 18, marker, 25, marker + 4, 21, colors[i]);
         }
       }
     }
