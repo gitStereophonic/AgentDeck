@@ -9,7 +9,7 @@
 M5Canvas screen(&M5Cardputer.Display);
 WiFiUDP udp;
 mbedtls_gcm_context gcm;
-uint8_t request[32] = {'A','D','Q','8'};
+uint8_t request[32] = {'A','D','Q','9'};
 IPAddress macIP;
 uint8_t packet[1444], plain[1416];
 uint32_t offeredVersion;
@@ -71,7 +71,7 @@ struct Row {
 } __attribute__((packed));
 
 constexpr int rowHeader = offsetof(Row, project);
-static_assert(rowHeader == 29, "ADQ8 wire header size");
+static_assert(rowHeader == 29, "ADQ9 wire header size");
 
 struct Agent {
   Row rows[20];
@@ -134,8 +134,12 @@ void drawInputMode(InputMode mode, int x, int y) {
 #include "alerts.h"
 #include "codex_visibility.h"
 
+namespace Reviews {
+uint8_t pendingCount = 255, generation;
+}
+
 bool loadSessions(const uint8_t* data, int length) {
-  if (length < 16 || data[0] != 'A' || data[1] != 'I') {
+  if (length < 18 || data[0] != 'A' || data[1] != 'I') {
     return false;
   }
 
@@ -145,7 +149,7 @@ bool loadSessions(const uint8_t* data, int length) {
   const int titleSize = stride - rowHeader - projectSize;
 
   if (a > 20 || b > 20 || projectSize > 17 || titleSize <= 0 || titleSize > 64 ||
-      length != 16 + (a + b) * stride) {
+      length != 18 + (a + b) * stride) {
     return false;
   }
 
@@ -153,9 +157,19 @@ bool loadSessions(const uint8_t* data, int length) {
   agents[0].load(next, data[2], stride, projectSize);
   CodexVisibility::source.load(next, data[3], stride, projectSize);
   CodexVisibility::apply();
-  NoticeLog::syncClock(data + length - 6);
+  NoticeLog::syncClock(data + length - 8);
   Alerts::observe(agents, linked);
-  memcpy(&offeredVersion, data + length - 10, 4);
+  memcpy(&offeredVersion, data + length - 12, 4);
+  const uint8_t count = data[length - 2], generation = data[length - 1];
+
+  if (count && count <= 16 && (generation != Reviews::generation || !Reviews::pendingCount ||
+      Reviews::pendingCount == 255)) {
+    Alerts::watches[Alerts::Claude].enqueue(Alerts::Claude, SoundFiles::Attention);
+    Alerts::updates++;
+  }
+
+  Reviews::pendingCount = count;
+  Reviews::generation = generation;
 
   return true;
 }
@@ -248,6 +262,7 @@ void draw();
 #include "git.h"
 #include "offline_view.h"
 #include "voice_outbox.h"
+#include "approval_view.h"
 
 void keyboard() {
   auto& keys = M5Cardputer.Keyboard;
@@ -262,6 +277,12 @@ void keyboard() {
   }
 
   auto state = keys.keysState();
+
+  if (Reviews::page != Reviews::Closed) {
+    Reviews::key(keys, state);
+
+    return;
+  }
 
   if (Outbox::page != Outbox::Closed) {
     Outbox::key(keys, state);
@@ -327,6 +348,13 @@ void keyboard() {
 
   if (Inbox::page != Inbox::Closed && Control::page == Control::Closed) {
     Inbox::key(keys, state);
+
+    return;
+  }
+
+  if (count == 2 && state.fn && keys.isKeyPressed('a') && Control::page == Control::Closed) {
+    GitMonitor::active = false;
+    Reviews::open();
 
     return;
   }
@@ -644,7 +672,9 @@ void draw() {
     text(String("WAIT ") + waiting, 170, 4, waiting ? TFT_YELLOW : muted);
   }
 
-  if (Outbox::page != Outbox::Closed) {
+  if (Reviews::page != Reviews::Closed) {
+    Reviews::draw();
+  } else if (Outbox::page != Outbox::Closed) {
     Outbox::draw();
   } else if (Offline::page != Offline::Closed) {
     Offline::draw();
@@ -764,7 +794,9 @@ void draw() {
 
     box(0,113,240,22,0x2148);
 
-    if (Ota::available()) {
+    if (linked && Reviews::pendingCount && Reviews::pendingCount <= 16) {
+      text(String("Fn+A   Claude approvals   ") + int(Reviews::pendingCount), 120, 120, TFT_YELLOW);
+    } else if (Ota::available()) {
       text("U  UPDATE AVAILABLE", 120, 120, TFT_YELLOW);
     } else if (!detail && Outbox::count()) {
       text(String("R voice ") + Outbox::count() + (linked ? "   Enter chat  L list  Q SD" : "  V record  Q cache  W Wi-Fi"),
@@ -809,19 +841,21 @@ void loop() {
 
   Inbox::update();
   GitMonitor::update();
-  const bool available = Control::page == Control::Closed && Inbox::page == Inbox::Closed &&
+  Reviews::update();
+  const bool reviewing = Reviews::page != Reviews::Closed || Reviews::job.busy.load();
+  const bool available = !reviewing && Control::page == Control::Closed && Inbox::page == Inbox::Closed &&
     WifiMenu::page == WifiMenu::Closed && Ota::page == Ota::Closed && !GitMonitor::active;
   Outbox::update(available && !Offline::fetching && !Inbox::transfer.busy.load() &&
     !GitMonitor::transfer.busy.load());
   Offline::update(available && Outbox::task == Outbox::None && Outbox::page == Outbox::Closed);
 
-  if (Outbox::page == Outbox::Closed && Ota::page == Ota::Closed && !SessionPicker::active && !Settings::active &&
+  if (!reviewing && Outbox::page == Outbox::Closed && Ota::page == Ota::Closed && !SessionPicker::active && !Settings::active &&
       (Inbox::page == Inbox::Closed || Control::page != Control::Closed)) {
     Control::update();
   }
 
   Alerts::update(linked, Control::page == Control::Recording || Ota::page != Ota::Closed);
-  const bool busy = Control::page == Control::Recording || Control::page == Control::Recognizing ||
+  const bool busy = Reviews::page == Reviews::Loading || Control::page == Control::Recording || Control::page == Control::Recognizing ||
                     Control::page == Control::Sending || WifiMenu::page == WifiMenu::Joining ||
                     Ota::page != Ota::Closed;
   Settings::update(busy, Alerts::updates);
