@@ -38,11 +38,12 @@ function valid({ action, target, text, ...other }) {
 export function approvalQueue(listAgents, { lifetime = 180000, git = approvalGit } = {}) {
   const pending = new Map()
 
-  async function snapshot({ sessionId, cwd }, proposal) {
+  async function snapshot({ sessionId, cwd, pid: requester }, proposal) {
     const matches = (await listAgents()).filter(item => item.sessionId === sessionId)
     const [agent] = matches
 
-    if (matches.length !== 1 || agent.cwd !== cwd || !['interactive', 'background'].includes(agent.kind) ||
+    if (matches.length !== 1 || agent.cwd !== cwd || agent.pid !== requester ||
+        !['interactive', 'background'].includes(agent.kind) ||
         !Number.isSafeInteger(agent.pid) || agent.pid <= 1 || !Number.isSafeInteger(agent.startedAt) ||
         agent.startedAt <= 0 || !printable(cwd, 512) || !cwd.startsWith('/')) {
       throw new Error('Expected a single live Claude session')
