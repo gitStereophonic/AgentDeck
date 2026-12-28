@@ -100,6 +100,49 @@ bool valid(const Event& event, int slot) {
 SdFs card;
 FsFile file;
 cid_t mountedId;
+enum Step : uint8_t { Init, Identity, Volume, Journal, Changed };
+std::atomic<Step> problem{Init};
+std::atomic<uint8_t> errorCode{0}, errorData{0}, clockMHz{0};
+
+void report(Step step) {
+  const auto code = card.sdErrorCode();
+  const auto data = card.sdErrorData();
+  problem.store(step);
+  errorCode.store(code);
+  errorData.store(data);
+  Serial.printf("DECK sd=error step=%u mhz=%u code=%02X data=%02X\n",
+                unsigned(step), unsigned(clockMHz.load()), unsigned(code), unsigned(data));
+}
+
+bool mountCard() {
+  for (const uint8_t mhz : {16, 4}) {
+    // SdFat ends the bus even with USER_SPI_BEGIN, including after a failed probe
+    pinMode(12, OUTPUT);
+    digitalWrite(12, HIGH);
+    SPI.begin(40, 39, 14, 12);
+    delay(20);
+    clockMHz.store(mhz);
+
+    if (!card.cardBegin(SdSpiConfig(12, USER_SPI_BEGIN | SHARED_SPI, SD_SCK_MHZ(mhz), &SPI))) {
+      report(Init);
+    } else if (!card.card()->readCID(&mountedId)) {
+      report(Identity);
+    } else if (!card.volumeBegin()) {
+      report(Volume);
+    } else {
+      Serial.printf("DECK sd=mounted mhz=%u fs=%u\n", unsigned(mhz), unsigned(card.fatType()));
+
+      return true;
+    }
+
+    if (mhz == 16) {
+      card.end();
+      delay(150);
+    }
+  }
+
+  return false;
+}
 
 bool sameCard() {
   cid_t id;
@@ -175,13 +218,11 @@ bool prune() {
 }
 
 void worker(void*) {
-  SPI.begin(40, 39, 14, 12);
-
   for (;;) {
-    const bool mounted = card.begin(SdSpiConfig(12, USER_SPI_BEGIN | SHARED_SPI, SD_SCK_MHZ(16), &SPI));
+    const bool mounted = mountCard();
     State failure = mounted ? FileError : NoCard;
 
-    if (mounted && card.card()->readCID(&mountedId) && load() && prune()) {
+    if (mounted && load() && prune()) {
       mountId++;
       state.store(Ready);
       Serial.println("DECK log=ready");
@@ -191,6 +232,7 @@ void worker(void*) {
         Event event;
 
         if (checkCard.exchange(false) && !sameCard()) {
+          report(Changed);
           failure = NoCard;
           break;
         }
@@ -224,6 +266,10 @@ void worker(void*) {
           checked = oldest;
         }
       }
+    }
+
+    if (failure == FileError) {
+      report(Journal);
     }
 
     state.store(Loading);

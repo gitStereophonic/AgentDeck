@@ -13,14 +13,18 @@ if (!['prepare', 'publish'].includes(action)) {
 }
 
 mkdirSync(releases, { recursive: true, mode: 0o700 })
-const version = latest() + 1
-const tag = 'AgentDeck-ADV/' + String(version).padStart(9, '0')
+// The signed OTA counter must stay ahead of all previously installed builds
+const series = { major: 1, first: 12 }
+const previous = latest()
+const version = Math.max(series.first, previous + 1)
+const label = 'v' + series.major + '.' + (version - series.first)
+const tag = 'AgentDeck-ADV/' + String(version).padStart(9, '0') + ' ' + label
 
 if (version > 999999999) {
   throw new Error('OTA version limit reached')
 }
 
-if (action === 'prepare' && !existsSync(privateFile) && !existsSync(publicFile) && version === 1) {
+if (action === 'prepare' && !existsSync(privateFile) && !existsSync(publicFile) && previous === 0) {
   const keys = generateKeyPairSync('ec', { namedCurve: 'prime256v1' })
   writeFileSync(privateFile, keys.privateKey.export({ type: 'pkcs8', format: 'pem' }), fresh)
   writeFileSync(publicFile, keys.publicKey.export(options), fresh)
@@ -34,7 +38,7 @@ if (createPublicKey(privateKey).export(options) !== publicKey) {
 }
 
 if (action === 'prepare') {
-  process.stdout.write(JSON.stringify({ version, tag, publicKey }))
+  process.stdout.write(JSON.stringify({ version, series, tag, publicKey }))
 } else {
   const image = readFileSync(new URL('.pio/build/adv/firmware.bin', import.meta.url))
   const host = readFileSync(new URL('funnel', folder), 'utf8').trim().toLowerCase().replace(/\.$/, '')
@@ -63,5 +67,5 @@ if (action === 'prepare') {
   }
 
   renameSync(staging, target)
-  console.log('Signed AgentDeck ADV v' + version, image.length, 'bytes')
+  console.log('Signed AgentDeck ADV', label, 'build', version, image.length, 'bytes')
 }

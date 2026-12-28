@@ -176,10 +176,21 @@ void draw() {
   const State status = state.load();
 
   if (status != Ready) {
-    const char* message = status == Loading ? "Reading microSD..." : status == NoCard ? "microSD not mounted" :
-      status == FileError ? "Cannot read or write log" : "Log unavailable";
-    text(message, 120, 65, TFT_YELLOW);
-    text(status == NoCard || status == FileError ? "Check card   R retry   Esc back" : "Esc back", 120, 121, muted);
+    const bool retry = status == NoCard || status == FileError;
+
+    if (retry) {
+      const char* messages[] = {"Card init failed", "Cannot read card ID", "Cannot mount FAT/exFAT",
+                                "Cannot read or write log", "Card changed or removed"};
+      char detail[40];
+      snprintf(detail, sizeof(detail), "SPI %u MHz   SD %02X / %02X", unsigned(clockMHz.load()),
+               unsigned(errorCode.load()), unsigned(errorData.load()));
+      text(messages[problem.load()], 120, 54, TFT_YELLOW);
+      text(detail, 120, 76, muted);
+    } else {
+      text(status == Loading ? "Reading microSD..." : "Log unavailable", 120, 65, TFT_YELLOW);
+    }
+
+    text(retry ? "Check card   R retry   Esc back" : "Esc back", 120, 121, muted);
 
     return;
   }

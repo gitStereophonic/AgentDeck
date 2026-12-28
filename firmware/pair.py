@@ -53,6 +53,9 @@ if funnel.exists():
 source += f'static const char funnelHost[] = "{host}";\n'
 source += f'static const char funnelRoots[] = R"PEM({roots})PEM";\n'
 source += f'static constexpr unsigned int otaVersion = {ota["version"]};\n'
+series = ota.get("series", {"major": 0, "first": 0})
+source += f'static constexpr unsigned int otaMajor = {series["major"]};\n'
+source += f'static constexpr unsigned int otaFirstBuild = {series["first"]};\n'
 source += f'static const char otaTag[] = "{ota["tag"]}";\n'
 source += f'static const char otaPublicKey[] = R"PEM({ota["publicKey"]})PEM";\n'
 

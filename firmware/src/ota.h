@@ -255,14 +255,26 @@ void key(bool back, bool enter) {
   ESP.restart();
 }
 
+String versionLabel(uint32_t build) {
+  if (!build) {
+    return "local";
+  }
+
+  if (!otaMajor || build < otaFirstBuild) {
+    return String("v") + build;
+  }
+
+  return String("v") + otaMajor + "." + (build - otaFirstBuild);
+}
+
 void render() {
   const uint16_t accent = page == Result ? TFT_WHITE : TFT_YELLOW;
   text("AGENTDECK  OTA", 120, 24, 0x67df);
-  String versions = "v" + String(otaVersion);
+  String versions = versionLabel(otaVersion);
 
   if (page != Result) {
-    versions += fromA ? " A  ->  v" : " B  ->  v";
-    versions += String(wanted) + (fromA ? " B" : " A");
+    versions += fromA ? " A  ->  " : " B  ->  ";
+    versions += versionLabel(wanted) + (fromA ? " B" : " A");
   }
 
   text(versions, 120, 42, TFT_WHITE);
