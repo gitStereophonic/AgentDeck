@@ -5,7 +5,7 @@
 namespace Alerts {
 uint32_t updates;
 enum AgentId { Claude, Codex };
-enum State : uint8_t { Working = 0, NeedsInput = 2, Done = 3, Idle = 4 };
+enum State : uint8_t { Working = 0, NeedsInput = 2, Done = 3, Idle = 4, Failed = 6 };
 
 struct Status {
   uint8_t key[8], state;
@@ -25,7 +25,7 @@ struct Watch {
     // Count new events even if a previous tone is waiting for the microphone
     bool notify = false;
 
-    for (int i = 0; i < agent.count && !notify; i++) {
+    for (int i = 0; i < agent.count; i++) {
       const Row& row = agent.rows[i];
 
       for (int j = 0; j < count; j++) {
@@ -37,8 +37,16 @@ struct Watch {
 
         // Idle on Codex also means that no turn data is available
         const bool finished = row.state == Done || (id == Claude && row.state == Idle);
-        notify = (last.state != NeedsInput && row.state == NeedsInput) ||
-                 (last.state == Working && finished);
+
+        if (last.state != NeedsInput && row.state == NeedsInput) {
+          NoticeLog::record(id, NoticeLog::Input, row);
+          notify = true;
+        } else if (last.state == Working && finished) {
+          NoticeLog::record(id, NoticeLog::Finished, row);
+          notify = true;
+        } else if (last.state != Failed && row.state == Failed) {
+          NoticeLog::record(id, NoticeLog::Failure, row);
+        }
 
         break;
       }

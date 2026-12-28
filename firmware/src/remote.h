@@ -80,7 +80,7 @@ namespace Remote {
 struct Snapshot {
   uint32_t generation, started, at;
   int size;
-  uint8_t data[1410];
+  uint8_t data[1416];
 };
 
 QueueHandle_t snapshots;
@@ -142,8 +142,8 @@ bool connect(WiFiClientSecure& client) {
 }
 
 Phase fetchStatus(WiFiClientSecure& client, mbedtls_gcm_context& ctx, Snapshot& next, bool connected) {
-  uint8_t aad[32], frame[1438];
-  const uint8_t poll = 15; // ADQ7 with Claude input modes
+  uint8_t aad[32], frame[1444];
+  const uint8_t poll = 17; // ADQ8 with the Mac clock and UTC offset
 
   if (!connected) {
     phase.store(Phase::Connecting);
