@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process'
-import { open, realpath } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
+import { open, readdir, realpath } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, sep } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -119,6 +120,79 @@ async function inspect({ root, repository, worktree }) {
     '--ahead-behind', '--renames', '--untracked-files=all', '--ignore-submodules=dirty')
 
   return { state: 'ready', repository, worktree, ...parseStatus(output), checkedAt: Date.now() }
+}
+
+// Always read the live checkout, never the cached dashboard summary
+export async function approvalGit(cwd, { action, target }) {
+  const tree = await locate(cwd)
+
+  if (!tree) {
+    throw new Error('Expected a checkout')
+  }
+
+  const { root } = tree
+  const read = async (...args) => (await git(root, ...args)).trimEnd()
+  const branch = await read('symbolic-ref', 'HEAD')
+  const head = await read('rev-parse', '--verify', 'HEAD^{commit}')
+  const scope = { root, branch, head }
+
+  if (action === 'post') {
+    return scope
+  }
+
+  if (action === 'push') {
+    // A single non-force push of the current branch to the same branch name
+    const remote = await read('remote', 'get-url', '--push', '--all', target)
+
+    if (!/^(?:https:\/\/|ssh:\/\/(?:git@)?|git@)[\w.-]+[:/][\w./-]+$/.test(remote)) {
+      throw new Error('Expected one credential-free remote')
+    }
+
+    return { ...scope, remote }
+  }
+
+  const metadata = await readdir(await read('rev-parse', '--absolute-git-dir'))
+
+  if (['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-apply', 'rebase-merge', 'sequencer']
+    .some(name => metadata.includes(name))) {
+    throw new Error('Another Git operation is in progress')
+  }
+
+  let range
+
+  if (action === 'merge') {
+    const status = await inspect(tree)
+
+    if (status.changed || status.untracked || status.conflicts) {
+      throw new Error('Merge requires a clean worktree')
+    }
+
+    scope.source = await read('rev-parse', '--verify', '--end-of-options', target + '^{commit}')
+    const base = await read('merge-base', head, scope.source)
+
+    if (base === scope.source) {
+      throw new Error('Already merged')
+    }
+
+    range = [base, scope.source]
+  } else if (action === 'commit') {
+    range = ['--cached', head]
+  } else {
+    throw new Error('Unsupported action')
+  }
+
+  const args = ['diff', '--no-ext-diff', '--no-textconv', '--no-color', '--no-renames',
+    '--ignore-submodules=none', ...range]
+  const raw = await git(root, ...args, '--raw', '--no-abbrev', '-z', '--')
+  const stat = await read(...args, '--stat=120', '--')
+  const names = await git(root, ...args, '--name-only', '-z', '--')
+
+  if (!raw || !stat || raw.includes('\ufffd') || raw !== await git(root, ...args, '--raw', '--no-abbrev', '-z', '--')) {
+    throw new Error('Empty or changing diff')
+  }
+
+  return { ...scope, files: names.split('\0').slice(0, -1), stat,
+    digest: createHash('sha256').update(raw).digest('hex') }
 }
 
 // For projectless chats, consider only recorded working directories and completed edits

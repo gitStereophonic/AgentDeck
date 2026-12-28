@@ -1,0 +1,195 @@
+import { spawn } from 'node:child_process'
+import { once } from 'node:events'
+import { lstat, mkdir, readdir } from 'node:fs/promises'
+import { connect, createServer } from 'node:net'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { approvalQueue } from './approvals.mjs'
+import { notifyCodex } from './approval-notify.mjs'
+
+const folder = join(homedir(), '.local', 'share', 'agentdeck', 'approvals')
+const helper = fileURLToPath(new URL('./approval-peer.py', import.meta.url))
+
+async function directory(create = false) {
+  if (create) {
+    await mkdir(folder, { recursive: true, mode: 0o700 })
+  }
+
+  const info = await lstat(folder)
+
+  if (!info.isDirectory() || info.uid !== process.getuid() || (info.mode & 0o077)) {
+    throw new Error('Private approval directory required')
+  }
+
+  return folder
+}
+
+async function identify(socket) {
+  const child = spawn('/usr/bin/python3', ['-I', '-S', helper], {
+    stdio: ['ignore', 'pipe', 'ignore', socket], timeout: 12000, env: { PATH: '/usr/bin:/bin' }
+  })
+  let data = ''
+  child.stdout.on('data', chunk => data += chunk)
+  const [code, signal] = await once(child, 'close')
+  // Node pauses a socket when passing it as a child stdio stream
+  socket.resume()
+
+  if (signal === 'SIGTERM' && child.killed) {
+    console.error('AgentDeck approval peer verification timed out')
+  }
+
+  return code === 0 && !socket.destroyed ? JSON.parse(data) : null
+}
+
+// One operation per connection, with at most one outstanding question
+function channel(socket, signal) {
+  const controller = new AbortController()
+  const close = () => socket.destroy()
+  const frames = []
+  let data = Buffer.alloc(0)
+  let waiting
+  socket.on('error', close)
+  socket.setTimeout(200000, close)
+  socket.on('close', () => {
+    controller.abort()
+    signal?.removeEventListener('abort', close)
+    waiting?.reject(new Error('Disconnected'))
+  })
+  signal?.addEventListener('abort', close, { once: true })
+  socket.on('data', bytes => {
+    data = Buffer.concat([data, bytes])
+
+    if (data.length > 512 * 1024) {
+      return close()
+    }
+
+    let end
+
+    while ((end = data.indexOf(10)) >= 0) {
+      if (frames.length >= 2) {
+        return close()
+      }
+
+      try {
+        frames.push(JSON.parse(data.toString('utf8', 0, end)))
+      } catch {
+        return close()
+      }
+
+      data = data.subarray(end + 1)
+
+      if (waiting) {
+        waiting.resolve(frames.shift())
+        waiting = null
+      }
+    }
+  })
+
+  function read() {
+    if (socket.destroyed || waiting) {
+      throw new Error('Unavailable')
+    }
+
+    return frames.length ? frames.shift() : new Promise((resolve, reject) => {
+      waiting = { resolve, reject }
+    })
+  }
+
+  function send(frame) {
+    socket.write(JSON.stringify(frame) + '\n')
+  }
+
+  return { read, send, signal: controller.signal }
+}
+
+async function serve(socket, queue) {
+  const { read, send, signal } = channel(socket)
+  const peer = await identify(socket)
+
+  if (!peer || !['claude', 'codex'].includes(peer.role)) {
+    return
+  }
+
+  const request = await read()
+
+  if (peer.role === 'claude' && request.op === 'request') {
+    const source = { sessionId: request.sessionId, cwd: request.cwd, pid: peer.pid }
+    const result = await queue.request(source, request.proposal, signal)
+    send({ result })
+  } else if (peer.role === 'codex' && request.op === 'list') {
+    send({ result: queue.list() })
+  } else if (peer.role === 'codex' && request.op === 'review') {
+    const status = await queue.review(request.id, async question => {
+      send({ question })
+
+      return await read()
+    }, signal)
+    send({ result: { status } })
+  }
+}
+
+export async function startApprovals(listAgents) {
+  const queue = approvalQueue(listAgents, { notify: available => notifyCodex(folder, available) })
+  const path = join(await directory(true), process.pid + '.sock')
+  const server = createServer(socket => {
+    serve(socket, queue).catch(() => socket.destroy()).finally(() => socket.end())
+  })
+  server.maxConnections = 36
+  server.listen(path)
+  await once(server, 'listening')
+
+  return server
+}
+
+async function findBridge() {
+  const dir = await directory()
+  const candidates = (await readdir(dir)).filter(name => {
+    if (!/^[1-9]\d*\.sock$/.test(name)) {
+      return false
+    }
+
+    try {
+      process.kill(parseInt(name, 10), 0)
+
+      return true
+    } catch {
+      return false
+    }
+  })
+
+  if (candidates.length !== 1) {
+    throw new Error('Expected one running Bridge')
+  }
+
+  return join(dir, candidates[0])
+}
+
+export async function callApprovals(request, signal, ask) {
+  const socket = connect(await findBridge())
+  const { read, send } = channel(socket, signal)
+
+  try {
+    signal.throwIfAborted()
+    await once(socket, 'connect', { signal })
+    const peer = await identify(socket)
+
+    if (peer?.role !== 'bridge') {
+      throw new Error('Expected AgentDeck Bridge')
+    }
+
+    send(request)
+    let frame = await read()
+
+    if (request.op === 'review' && frame.question && frame.question.id === request.id && ask) {
+      const answer = await ask(frame.question)
+      signal.throwIfAborted()
+      send(answer)
+      frame = await read()
+    }
+
+    return frame.result ?? { status: 'unavailable' }
+  } finally {
+    socket.destroy()
+  }
+}

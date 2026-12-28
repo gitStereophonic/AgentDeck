@@ -15,6 +15,7 @@ import { withGit } from './git.mjs'
 import { inbox } from './inbox.mjs'
 import { screenTargets } from './screen.mjs'
 import { attachable } from './attach.mjs'
+import { startApprovals } from './approval-channel.mjs'
 
 const run = promisify(execFile)
 const host = '127.0.0.1'
@@ -58,8 +59,13 @@ function isLiveClaudeAgent({ kind, pid, status }) {
   return kind !== 'background' || (Number.isSafeInteger(pid) && pid > 0) || Boolean(status)
 }
 
-async function claude(lookup = false) {
+async function listAgents() {
   const { stdout } = await run('claude', ['agents', '--json'], { timeout: 4000 })
+
+  return JSON.parse(stdout).filter(isLiveClaudeAgent)
+}
+
+async function claude(lookup = false) {
   const labels = new Map([
     ['busy', ['Работает', 0]], ['running', ['Работает', 0]],
     ['blocked', ['Ждёт ввода', 2]], ['waiting', ['Ждёт ввода', 2]],
@@ -70,7 +76,7 @@ async function claude(lookup = false) {
 
   const root = process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude')
   const active = new Map()
-  const agents = JSON.parse(stdout).filter(isLiveClaudeAgent)
+  const agents = await listAgents()
   const targets = await screenTargets(agents)
   const rows = await Promise.all(agents.map(async item => {
     const status = item.status || item.state
@@ -330,6 +336,7 @@ createServer(async (req, res) => {
     res.writeHead(500).end()
   }
 }).listen(port, host, () => {
+  startApprovals(listAgents).catch(() => console.error('Local approval channel unavailable'))
   startWhisper()
   console.log('AgentDeck · ' + origin)
 })
