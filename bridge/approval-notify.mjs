@@ -150,11 +150,20 @@ export async function notifyCodex(folder, available, request, setRoute) {
     ? 'AgentDeck · Проверь запрос Claude через agentdeck_approvals.pending по ID ' + request.id +
       ' и покажи предложение перед review'
     : message
-  setRoute(Boolean(direct))
+  // The shared chat may list requests before the CLI exits. The origin has the ID
+  if (!direct) {
+    setRoute(false)
+  }
+
   record('route', direct ? 'direct' : 'shared')
   await step('codex_queue', () => run('codex', ['queue', '--thread', target.threadId, '--message=' + notice], {
     cwd: target.cwd, timeout: 8000
   }))
+
+  if (direct) {
+    setRoute(true)
+  }
+
   await delay(12_000)
 
   if (!available()) {

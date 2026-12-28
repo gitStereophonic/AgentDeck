@@ -179,12 +179,15 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
           Date.now() < entry.expires
         // A failed or delayed notification must never decide or resubmit the request
         const request = { id: entry.id, source: entry.source, proposal, created: Date.now() }
-        // Keep the shared inbox closed until the destination is known
+        // Keep the shared inbox closed until a direct send succeeds or fails
         const setRoute = direct => {
           entry.route ??= direct ? 'direct' : 'shared'
         }
         step('notify', () => notify(available, request, setRoute)).catch(() => {
-          console.error('AgentDeck approval notification unavailable, check the queue manually')
+          // A wake failure after a successful send must not change the destination
+          if (available()) {
+            record('route', entry.route === 'direct' ? 'check_origin' : 'check_shared')
+          }
         }).finally(() => setRoute(false))
       }
     })
@@ -194,7 +197,15 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
     return [...pending.values()].filter(entry =>
       !entry.deciding && entry.expires > Date.now() &&
       (device || (!entry.reviewing && (id === undefined ? entry.route === 'shared' : entry.id === id))))
-      .map(({ id, expires, view }) => structuredClone({ id, expires, ...view }))
+      .map(entry => {
+        const { expires, view } = entry
+
+        if (!device && id === undefined) {
+          return { id: entry.id, expires, session: view.session, action: view.action }
+        }
+
+        return structuredClone({ id: entry.id, expires, ...view })
+      })
   }
 
   function summary() {
