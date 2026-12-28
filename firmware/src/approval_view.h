@@ -13,19 +13,18 @@ uint32_t started, deadline;
 int count, cursor, length, part, pages;
 uint16_t offsets[96];
 uint8_t action;
-char typed[8], label[33];
+char label[33];
 bool displayed;
 
 void finish(const char* message) {
   job.data.reset();
   memset(job.request, 0, sizeof(job.request));
-  memset(typed, 0, sizeof(typed));
   memset(label, 0, sizeof(label));
   notice = message;
   page = message ? Result : Closed;
 }
 
-void fetch(uint8_t op, const uint8_t* id = nullptr) {
+void fetch(uint8_t op, const uint8_t* id = nullptr, const char* decision = nullptr) {
   if (!linked) {
     finish("Connect to Mac first");
 
@@ -39,9 +38,8 @@ void fetch(uint8_t op, const uint8_t* id = nullptr) {
     memcpy(job.request + 1, id, 16);
   }
 
-  if (op == Inbox::answerOp) {
-    memcpy(job.request + 17, typed, 7);
-    memset(typed, 0, sizeof(typed));
+  if (decision) {
+    memcpy(job.request + 17, decision, min(strlen(decision), sizeof(job.request) - 17));
   }
 
   started = millis();
@@ -249,7 +247,6 @@ void key(Keyboard_Class& keys, const Keyboard_Class::KeysState& state) {
       part++;
       displayed = false;
     } else if (state.enter && part + 1 == pages) {
-      typed[0] = 0;
       page = Confirm;
       displayed = false;
     }
@@ -258,17 +255,13 @@ void key(Keyboard_Class& keys, const Keyboard_Class::KeysState& state) {
   }
 
   if (page == Confirm && displayed) {
-    const int n = strlen(typed);
-
-    if (state.del && n) {
-      typed[n - 1] = 0;
-    } else if (state.del) {
+    if (state.del || c == ',') {
       page = Reading;
-    } else if (state.enter && (!strcmp(typed, actions[action]) || !strcmp(typed, "decline"))) {
-      fetch(Inbox::answerOp, job.data.get() + 4);
-    } else if (c >= 'a' && c <= 'z' && n < 7) {
-      typed[n] = c;
-      typed[n + 1] = 0;
+      displayed = false;
+    } else if (c == 'y' || c == 'Y') {
+      fetch(Inbox::answerOp, job.data.get() + 4, actions[action]);
+    } else if (c == 'n' || c == 'N') {
+      fetch(Inbox::answerOp, job.data.get() + 4, "decline");
     }
   }
 }
@@ -289,12 +282,13 @@ void draw() {
       text(part + 1 == pages ? "< Back   Enter decide   Esc exit" :
            "< Back   Enter next   Esc exit", 120, 122, muted);
     } else {
-      caption(label, 120, 39, 32, 0, TFT_WHITE);
-      text(String("Type ") + actions[action] + " or decline", 120, 56, TFT_YELLOW);
-      box(70, 72, 100, 22, 0x2148);
-      text(String(typed) + "_", 120, 79, TFT_WHITE);
-      text("One request only", 120, 102, muted);
-      text("Del edit    Enter send    Esc exit", 120, 122, TFT_WHITE);
+      caption(label, 120, 41, 32, 0, TFT_WHITE);
+      text(action == 5 ? "Test only - no approval" : "One request only", 120, 57, TFT_YELLOW);
+      box(6, 76, 111, 28, 0x036b);
+      box(123, 76, 111, 28, 0x9106);
+      text(String("Y  ") + actions[action], 61, 86, TFT_WHITE);
+      text("N  decline", 178, 86, TFT_WHITE);
+      text("Del review    Esc exit", 120, 122, muted);
     }
 
     displayed = true;
