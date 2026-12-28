@@ -2,6 +2,8 @@
 
 namespace SessionPicker {
 bool active;
+bool hidden, confirmAll;
+const char* error = "";
 int agent, started;
 
 // Status updates can reorder the list while the user is reading it
@@ -33,10 +35,22 @@ struct Cursor {
   }
 } cursors[2];
 
+Agent& currentList() {
+  return hidden ? CodexVisibility::hidden : agents[agent];
+}
+
+void showHidden(bool show) {
+  hidden = show;
+  confirmAll = false;
+  error = "";
+  cursors[Alerts::Codex].set = false;
+  started = tick;
+}
+
 void open() {
   active = true;
   agent = selected;
-  started = tick;
+  showHidden(false);
 
   for (int i = 0; i < 2; i++) {
     cursors[i].set = false;
@@ -50,21 +64,53 @@ void key(Keyboard_Class& keys, const Keyboard_Class::KeysState& state) {
   }
 
   const char c = state.word.empty() ? 0 : state.word.back();
+  const bool back = keys.isKeyPressed('`') || state.del;
+  error = "";
 
-  if (c == 'l' || keys.isKeyPressed('`') || state.del) {
+  if (confirmAll) {
+    confirmAll = false;
+
+    if (c == 'y') {
+      error = CodexVisibility::change(nullptr, true);
+
+      if (!*error) {
+        showHidden(false);
+      }
+    }
+
+    return;
+  }
+
+  if (agent == Alerts::Codex && (c == 'h' || (hidden && back))) {
+    showHidden(!hidden);
+
+    return;
+  }
+
+  if (hidden && c == 'r' && CodexVisibility::saved.count) {
+    confirmAll = true;
+
+    return;
+  }
+
+  if (c == 'l' || back) {
     active = false;
 
     return;
   }
 
   if (c == '1' || c == '2' || c == ',' || c == '/') {
+    if (hidden) {
+      showHidden(false);
+    }
+
     agent = c == '1' ? leftAgent : c == '2' ? 1 - leftAgent : 1 - agent;
     started = tick;
 
     return;
   }
 
-  Agent& list = agents[agent];
+  Agent& list = currentList();
 
   if (!linked || !list.count) {
     return;
@@ -72,7 +118,19 @@ void key(Keyboard_Class& keys, const Keyboard_Class::KeysState& state) {
 
   const int pos = cursors[agent].locate(list);
 
-  if (state.enter && pos >= 0) {
+  if (agent == Alerts::Codex && c == 'x' && pos >= 0) {
+    error = CodexVisibility::change(list.rows[pos].key, hidden);
+
+    if (!*error) {
+      cursors[agent].set = false;
+
+      if (list.count) {
+        cursors[agent].focus(list.rows[min(pos, list.count - 1)]);
+      }
+
+      started = tick;
+    }
+  } else if (state.enter && pos >= 0 && !hidden) {
     list.index = pos;
     list.changed = tick;
     selected = agent;
@@ -158,7 +216,7 @@ void drawRow(const Row& row, int y, bool focus, bool current) {
 }
 
 void draw() {
-  const Agent& list = agents[agent];
+  const Agent& list = currentList();
   const int pos = cursors[agent].locate(list);
   const uint16_t muted = 0xb59c;
   box(0, 0, 240, 19, 0x2148);
@@ -172,14 +230,26 @@ void draw() {
       box(x + 4, 17, 86, 2, colors[id]);
     }
 
-    text(names[id], x + 47, 5, id == agent ? colors[id] : muted);
+    text(hidden && id == Alerts::Codex ? "Hidden" : names[id], x + 47, 5, id == agent ? colors[id] : muted);
   }
 
   box(0, 117, 240, 18, 0x2148);
 
+  if (confirmAll) {
+    text("Show all hidden Codex chats?", 120, 56, TFT_WHITE);
+    text(String("Saved filters: ") + int(CodexVisibility::saved.count), 120, 77, muted);
+    text("Y restore all    Esc cancel", 120, 122, TFT_YELLOW);
+
+    return;
+  }
+
   if (!linked || !list.count) {
-    text(!linked ? "Offline" : list.unavailable ? "Unavailable" : "No sessions", 120, 65, muted);
-    text("Left/Right agent    Esc back", 120, 122, muted);
+    const char* empty = hidden ? "No hidden chats in current list" :
+      agent == Alerts::Codex && CodexVisibility::hidden.count ? "All Codex chats hidden" : "No sessions";
+    text(!linked ? "Offline" : list.unavailable ? "Unavailable" : empty, 120, 65, muted);
+    const char* hint = hidden ? "H back   R restore all" :
+      agent == Alerts::Codex ? "H hidden   Esc back" : "Left/Right agent    Esc back";
+    text(*error ? error : hint, 120, 122, *error ? TFT_YELLOW : muted);
 
     return;
   }
@@ -188,10 +258,12 @@ void draw() {
   const int first = max(0, min(pos - 1, list.count - 3));
 
   for (int i = first; i < min(first + 3, list.count); i++) {
-    drawRow(list.rows[i], 20 + (i - first) * 32, i == pos, i == list.index);
+    drawRow(list.rows[i], 20 + (i - first) * 32, i == pos, !hidden && i == list.index);
   }
 
-  text(pos < 0 ? "Chat gone   Up/Down to pick again" : "Esc back   Up/Down chat   Enter pick",
-       120, 122, pos < 0 ? TFT_YELLOW : muted);
+  const char* hint = hidden ? "X restore   R restore all   H back" : agent == Alerts::Codex ?
+    "Enter pick   X hide   H hidden   Esc" : "Esc back   Up/Down chat   Enter pick";
+  text(*error ? error : pos < 0 ? "Chat gone   Up/Down to pick again" : hint,
+       120, 122, *error || pos < 0 ? TFT_YELLOW : muted);
 }
 }

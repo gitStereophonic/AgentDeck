@@ -128,6 +128,7 @@ void drawInputMode(InputMode mode, int x, int y) {
 #include "remote.h"
 #include "settings.h"
 #include "alerts.h"
+#include "codex_visibility.h"
 
 bool loadSessions(const uint8_t* data, int length) {
   if (length < 10 || data[0] != 'A' || data[1] != 'I') {
@@ -146,7 +147,8 @@ bool loadSessions(const uint8_t* data, int length) {
 
   const uint8_t* next = data + 6;
   agents[0].load(next, data[2], stride, projectSize);
-  agents[1].load(next, data[3], stride, projectSize);
+  CodexVisibility::source.load(next, data[3], stride, projectSize);
+  CodexVisibility::apply();
   Alerts::observe(agents, linked);
   memcpy(&offeredVersion, data + length - 4, 4);
 
@@ -727,6 +729,7 @@ void setup() {
   Serial.begin(115200);
   Serial.println(otaTag);
   layout.begin("agentdeck", false);
+  CodexVisibility::begin();
   leftAgent = layout.getBool("codexLeft", true) ? 1 : 0;
   selected = leftAgent;
   Settings::begin();
