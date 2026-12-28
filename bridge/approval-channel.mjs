@@ -6,6 +6,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { approvalQueue } from './approvals.mjs'
+import { notifyCodex } from './approval-notify.mjs'
 
 const folder = join(homedir(), '.local', 'share', 'agentdeck', 'approvals')
 const helper = fileURLToPath(new URL('./approval-peer.py', import.meta.url))
@@ -25,14 +26,18 @@ async function directory(create = false) {
 }
 
 async function identify(socket) {
-  const child = spawn('/usr/bin/python3', ['-I', helper], {
-    stdio: ['ignore', 'pipe', 'ignore', socket], timeout: 4000, env: { PATH: '/usr/bin:/bin' }
+  const child = spawn('/usr/bin/python3', ['-I', '-S', helper], {
+    stdio: ['ignore', 'pipe', 'ignore', socket], timeout: 12000, env: { PATH: '/usr/bin:/bin' }
   })
   let data = ''
   child.stdout.on('data', chunk => data += chunk)
-  const [code] = await once(child, 'close')
+  const [code, signal] = await once(child, 'close')
   // Node pauses a socket when passing it as a child stdio stream
   socket.resume()
+
+  if (signal === 'SIGTERM' && child.killed) {
+    console.error('AgentDeck approval peer verification timed out')
+  }
 
   return code === 0 && !socket.destroyed ? JSON.parse(data) : null
 }
@@ -125,7 +130,7 @@ async function serve(socket, queue) {
 }
 
 export async function startApprovals(listAgents) {
-  const queue = approvalQueue(listAgents)
+  const queue = approvalQueue(listAgents, { notify: available => notifyCodex(folder, available) })
   const path = join(await directory(true), process.pid + '.sock')
   const server = createServer(socket => {
     serve(socket, queue).catch(() => socket.destroy()).finally(() => socket.end())

@@ -35,7 +35,7 @@ function valid({ action, target, text, ...other }) {
   return true
 }
 
-export function approvalQueue(listAgents, { lifetime = 180000, git = approvalGit } = {}) {
+export function approvalQueue(listAgents, { lifetime = 180000, git = approvalGit, notify } = {}) {
   const pending = new Map()
 
   async function snapshot({ sessionId, cwd, pid: requester }, proposal) {
@@ -96,6 +96,14 @@ export function approvalQueue(listAgents, { lifetime = 180000, git = approvalGit
       entry.timer = setTimeout(() => finish(entry, 'expired'), lifetime)
       signal.addEventListener('abort', entry.cancel, { once: true })
       pending.set(entry.id, entry)
+
+      if (notify) {
+        const available = () => pending.has(entry.id) && !entry.reviewing && Date.now() < entry.expires
+        // A failed or delayed notification must never decide or resubmit the request
+        Promise.resolve().then(() => notify(available)).catch(() => {
+          console.error('AgentDeck approval notification unavailable, check the queue manually')
+        })
+      }
     })
   }
 
