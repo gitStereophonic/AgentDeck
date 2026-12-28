@@ -247,6 +247,7 @@ void draw();
 #include "ota.h"
 #include "git.h"
 #include "offline_view.h"
+#include "voice_outbox.h"
 
 void keyboard() {
   auto& keys = M5Cardputer.Keyboard;
@@ -261,6 +262,12 @@ void keyboard() {
   }
 
   auto state = keys.keysState();
+
+  if (Outbox::page != Outbox::Closed) {
+    Outbox::key(keys, state);
+
+    return;
+  }
 
   if (Offline::page != Offline::Closed) {
     Offline::key(keys, state);
@@ -326,6 +333,14 @@ void keyboard() {
 
   if (count == 1 && keys.isKeyPressed('h') && (Control::page == Control::Closed || Control::page == Control::Probe)) {
     Diagnostics::active = true;
+
+    return;
+  }
+
+  if (count == 1 && Control::page == Control::Closed &&
+      (keys.isKeyPressed('r') || (!linked && keys.isKeyPressed('v')))) {
+    GitMonitor::active = false;
+    Outbox::open(keys.isKeyPressed('v'));
 
     return;
   }
@@ -629,7 +644,9 @@ void draw() {
     text(String("WAIT ") + waiting, 170, 4, waiting ? TFT_YELLOW : muted);
   }
 
-  if (Offline::page != Offline::Closed) {
+  if (Outbox::page != Outbox::Closed) {
+    Outbox::draw();
+  } else if (Offline::page != Offline::Closed) {
     Offline::draw();
   } else if (NoticeView::active) {
     NoticeView::draw();
@@ -749,8 +766,11 @@ void draw() {
 
     if (Ota::available()) {
       text("U  UPDATE AVAILABLE", 120, 120, TFT_YELLOW);
+    } else if (!detail && Outbox::count()) {
+      text(String("R voice ") + Outbox::count() + (linked ? "   Enter chat  L list  Q SD" : "  V record  Q cache  W Wi-Fi"),
+        120, 120, TFT_YELLOW);
     } else {
-      text(!WiFi.isConnected() ? "W Wi-Fi 2.4 GHz  Q cache  H link" : !linked ? Remote::hint() :
+      text(!WiFi.isConnected() ? "W Wi-Fi  Q cache  V record  R queue" : !linked ? Remote::hint() :
          detail ? "Enter chat  F Git  L list  Esc back" : "Enter chat  I info  L list  J log  Q SD",120,120,muted);
     }
   }
@@ -789,10 +809,13 @@ void loop() {
 
   Inbox::update();
   GitMonitor::update();
-  Offline::update(Control::page == Control::Closed && Inbox::page == Inbox::Closed &&
-    WifiMenu::page == WifiMenu::Closed && Ota::page == Ota::Closed && !GitMonitor::active);
+  const bool available = Control::page == Control::Closed && Inbox::page == Inbox::Closed &&
+    WifiMenu::page == WifiMenu::Closed && Ota::page == Ota::Closed && !GitMonitor::active;
+  Outbox::update(available && !Offline::fetching && !Inbox::transfer.busy.load() &&
+    !GitMonitor::transfer.busy.load());
+  Offline::update(available && Outbox::task == Outbox::None && Outbox::page == Outbox::Closed);
 
-  if (Ota::page == Ota::Closed && !SessionPicker::active && !Settings::active &&
+  if (Outbox::page == Outbox::Closed && Ota::page == Ota::Closed && !SessionPicker::active && !Settings::active &&
       (Inbox::page == Inbox::Closed || Control::page != Control::Closed)) {
     Control::update();
   }

@@ -11,6 +11,7 @@ WiFiClientSecure secure;
 WiFiClient* link = &local;
 String body, notice;
 bool numeric, russian, closing;
+bool localCapture, fromQueue, queueCommit;
 enum class Capture { Live, Tail, Draining };
 Capture capture;
 constexpr int tailMs = 300;
@@ -125,6 +126,12 @@ bool sameSession() {
 }
 
 bool sameTarget() {
+  if (fromQueue) {
+    const Row* row = liveRow(replyAgent, target.key);
+
+    return row && !memcmp(row->revision, target.revision, 8);
+  }
+
   if (replyAgent >= 0) {
     return replyRow(replyAgent, target.key, target.revision) != nullptr;
   }
@@ -137,6 +144,11 @@ bool sameTarget() {
 void closeLink() {
   if (page == Recording) {
     M5Cardputer.Mic.end();
+
+    if (localCapture) {
+      VoiceStore::stop.store(VoiceStore::Abort);
+      localCapture = false;
+    }
   }
 
   link->stop();
@@ -268,8 +280,10 @@ void measureMic(const int16_t* block) {
   }
 }
 
-void record() {
-  if (!connectMac()) {
+void record(bool toCard = false) {
+  localCapture = toCard;
+
+  if (!localCapture && !connectMac()) {
     result("Mac unavailable");
 
     return;
@@ -310,6 +324,15 @@ void stopRecording() {
 
 void finishAudio() {
   M5Cardputer.Mic.end();
+
+  if (localCapture) {
+    localCapture = false;
+    page = Closed;
+    VoiceStore::stop.store(VoiceStore::Finish);
+
+    return;
+  }
+
   page = Recognizing;
   clear[0] = 3;
 
@@ -325,7 +348,13 @@ void finishAudio() {
 void streamAudio() {
   auto& mic = M5Cardputer.Mic;
 
-  if (!link->connected() || !sameTarget()) {
+  if (localCapture && VoiceStore::job.load() != VoiceStore::Capture) {
+    result("Card write failed");
+
+    return;
+  }
+
+  if (!localCapture && (!link->connected() || !sameTarget())) {
     result("Recording cancelled");
 
     return;
@@ -334,13 +363,22 @@ void streamAudio() {
   if (queued - sentBlocks > int(mic.isRecording())) {
     const int16_t* block = samples[sentBlocks % 2];
     measureMic(block);
-    clear[0] = 2;
-    memcpy(clear + 1, block, 1024);
 
-    if (!transmit(1025, sentBlocks)) {
-      result("Audio interrupted");
+    if (localCapture) {
+      if (!xQueueSend(VoiceStore::fifo, block, 0)) {
+        result("Card too slow");
 
-      return;
+        return;
+      }
+    } else {
+      clear[0] = 2;
+      memcpy(clear + 1, block, 1024);
+
+      if (!transmit(1025, sentBlocks)) {
+        result("Audio interrupted");
+
+        return;
+      }
     }
 
     sentBlocks++;
@@ -517,6 +555,7 @@ void update() {
 }
 
 void begin(Page next, const Row& row, int reply = -1) {
+  fromQueue = queueCommit = false;
   target = row;
   replyAgent = reply;
   started = tick;
@@ -653,7 +692,11 @@ bool key(Keyboard_Class& keys, const Keyboard_Class::KeysState& state) {
       if (directInput() && !inputReady()) {
         result("Review again - not sent");
       } else if (c == (action ? action : 'y')) {
-        submit();
+        if (fromQueue) {
+          queueCommit = true;
+        } else {
+          submit();
+        }
       }
     }
 
