@@ -139,7 +139,8 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
         const available = () => pending.has(entry.id) && !entry.reviewing && !entry.deciding &&
           Date.now() < entry.expires
         // A failed or delayed notification must never decide or resubmit the request
-        Promise.resolve().then(() => notify(available)).catch(() => {
+        const request = { id: entry.id, source: entry.source, proposal, created: Date.now() }
+        Promise.resolve().then(() => notify(available, request)).catch(() => {
           console.error('AgentDeck approval notification unavailable, check the queue manually')
         })
       }

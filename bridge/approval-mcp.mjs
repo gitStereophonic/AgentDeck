@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { createInterface } from 'node:readline'
 import { callApprovals } from './approval-channel.mjs'
+import { trustedProject } from './approval-trust.mjs'
 
 const role = process.argv[2]
 const calls = new Map()
@@ -123,6 +124,12 @@ async function call(name, args, signal) {
     return await callApprovals({
       op: 'request', sessionId: process.env.CLAUDE_CODE_SESSION_ID, cwd: process.cwd(), proposal: args
     }, signal)
+  }
+
+  if (!await trustedProject(process.cwd())) {
+    previews.clear()
+
+    return { status: 'untrusted_project' }
   }
 
   if (name === 'pending') {

@@ -145,7 +145,9 @@ async function serve(socket, queue) {
 }
 
 export async function startApprovals(listAgents) {
-  const queue = approvalQueue(listAgents, { notify: available => notifyCodex(folder, available) })
+  const queue = approvalQueue(listAgents, {
+    notify: (available, request) => notifyCodex(folder, available, request)
+  })
   const path = join(await directory(true), process.pid + '.sock')
   const server = createServer(socket => {
     serve(socket, queue).catch(() => socket.destroy()).finally(() => socket.end())
