@@ -196,6 +196,8 @@ socket.on('message', async (request, peer) => {
     seen.delete(seen.values().next().value)
   }
 
+  const started = performance.now()
+
   try {
     const payload = await sessions(version)
     const iv = randomBytes(12)
@@ -208,8 +210,11 @@ socket.on('message', async (request, peer) => {
       console.log('AgentDeck · paired request received')
       announced = true
     }
-  } catch {
-    console.warn('AgentDeck · local bridge unavailable')
+  } catch (error) {
+    const reason = error.name === 'TimeoutError' ? 'timeout' : error.cause?.code === 'ECONNREFUSED' ?
+      'connection refused' : error.message === 'Local bridge unavailable' ? 'HTTP error' : 'response failed'
+    console.warn(new Date().toISOString(), 'AgentDeck · local bridge unavailable', reason,
+      Math.round(performance.now() - started), 'ms')
   }
 })
 

@@ -1,19 +1,25 @@
 #pragma once
 
 namespace Settings {
-enum Field { Brightness, Timeout, Wake, Profile, CodexVolume, ClaudeVolume, Fields };
+enum Field { Brightness, Timeout, Wake, Profile, CodexVolume, ClaudeVolume, ApprovalVolume, Fields };
 enum Mode { Normal, Silent, Night };
 constexpr uint16_t seconds[] = {15, 30, 60, 120, 300, 0};
-constexpr uint8_t upper[] = {10, 5, 1, 2, 10, 10};
-constexpr char storageKey[] = "panel-v2";
+constexpr uint8_t upper[] = {10, 5, 1, 2, 10, 10, 10};
+constexpr char storageKey[] = "panel-v3";
+constexpr int approvalPreview = 6;
+struct LegacyPanel {
+  uint8_t fields[6];
+  SoundFiles::Choices sounds;
+};
 struct Panel {
   uint8_t fields[Fields];
   SoundFiles::Choices sounds;
 };
+static_assert(sizeof(LegacyPanel) == 156 && sizeof(Panel) == 157, "Migrate existing NVS panels first");
 SoundFiles::Choices sounds, soundDraft;
-uint8_t saved[Fields] = {6, 2, 1, Normal, 5, 5};
+uint8_t saved[Fields] = {6, 2, 1, Normal, 5, 5, 8};
 uint8_t draft[Fields];
-bool active, failed, dark, waitRelease;
+bool active, failed, dark, waitRelease, migrate;
 int cursor, preview = -1;
 uint32_t lastInput;
 int backlight = -1;
@@ -22,43 +28,63 @@ const uint8_t* values() {
   return active ? draft : saved;
 }
 
+template<class T>
+bool readPanel(const char* key, T& data) {
+  return layout.getBytesLength(key) == sizeof(data) &&
+    layout.getBytes(key, &data, sizeof(data)) == sizeof(data);
+}
+
 void begin() {
   Panel panel = {};
-  auto& data = panel.fields;
-  const bool current = layout.getBytesLength(storageKey) == sizeof(panel) &&
-    layout.getBytes(storageKey, &panel, sizeof(panel)) == sizeof(panel);
+  migrate = !readPanel(storageKey, panel);
 
-  if (!current && (layout.getBytesLength("panel-v1") != sizeof(data) ||
-      layout.getBytes("panel-v1", data, sizeof(data)) != sizeof(data))) {
-    return;
+  if (migrate) {
+    LegacyPanel old = {};
+
+    if (readPanel("panel-v2", old)) {
+      panel.sounds = old.sounds;
+    } else if (readPanel("panel-v1", old.fields)) {
+      panel.sounds = sounds;
+    } else {
+      return;
+    }
+
+    memcpy(panel.fields, old.fields, sizeof(old.fields));
+    panel.fields[ApprovalVolume] = saved[ApprovalVolume];
   }
 
-  if (data[Brightness]) {
-    for (int i = 0; i < Fields; ++i) {
-      if (data[i] > upper[i]) {
-        return;
+  for (int i = 0; i < Fields; ++i) {
+    const auto value = panel.fields[i];
+
+    if (value <= upper[i] && (i != Brightness || value)) {
+      saved[i] = value;
+    } else {
+      migrate = true;
+    }
+  }
+
+  for (int agent = 0; agent < 2; ++agent) {
+    for (int kind = 0; kind < 3; ++kind) {
+      const auto& file = panel.sounds.names[agent][kind];
+
+      if (!*file || !strncmp(file, "-", sizeof(file)) || SoundFiles::valid(file)) {
+        memcpy(sounds.names[agent][kind], file, sizeof(file));
+      } else {
+        migrate = true;
       }
     }
-
-    memcpy(saved, data, sizeof(saved));
-
-    for (auto& agent : panel.sounds.names) {
-      for (const auto& file : agent) {
-        if (*file && strncmp(file, "-", sizeof(file)) && !SoundFiles::valid(file)) {
-          return;
-        }
-      }
-    }
-
-    sounds = panel.sounds;
   }
 }
 
-uint8_t volume(int agent) {
+uint8_t level(Field field) {
   const auto* v = values();
 
   // The midpoint keeps the original master volume of 48
-  return v[Profile] == Normal ? v[agent ? CodexVolume : ClaudeVolume] * 96 / 10 : 0;
+  return v[Profile] == Normal ? v[field] * 96 / 10 : 0;
+}
+
+uint8_t volume(int agent) {
+  return level(agent ? CodexVolume : ClaudeVolume);
 }
 
 bool overridden(int field) {
@@ -153,13 +179,14 @@ void key(Keyboard_Class& keys, const Keyboard_Class::KeysState& state) {
     memcpy(panel.fields, draft, sizeof(draft));
     panel.sounds = soundDraft;
 
-    if ((memcmp(saved, draft, sizeof(saved)) || memcmp(&sounds, &soundDraft, sizeof(sounds))) &&
+    if ((migrate || memcmp(saved, draft, sizeof(saved)) || memcmp(&sounds, &soundDraft, sizeof(sounds))) &&
         layout.putBytes(storageKey, &panel, sizeof(panel)) != sizeof(panel)) {
       failed = true;
 
       return;
     }
 
+    migrate = false;
     memcpy(saved, draft, sizeof(saved));
     sounds = soundDraft;
     active = false;
@@ -169,12 +196,13 @@ void key(Keyboard_Class& keys, const Keyboard_Class::KeysState& state) {
     const int step = c == ',' ? -1 : 1;
     draft[cursor] = constrain(draft[cursor] + step, cursor == Brightness ? 1 : 0, int(upper[cursor]));
   } else if (state.space && cursor >= CodexVolume && shown(cursor)) {
-    preview = (cursor == CodexVolume ? 3 : 0) + SoundFiles::Completion;
+    preview = cursor == ApprovalVolume ? approvalPreview :
+      (cursor == CodexVolume ? 3 : 0) + SoundFiles::Completion;
   }
 }
 
 void draw() {
-  static const char* labels[] = {"Brightness", "Screen off", "Wake on alert", "Profile", "Codex", "Claude"};
+  static const char* labels[] = {"Brightness", "Screen off", "Wake on alert", "Profile", "Codex", "Claude", "Approvals"};
   static const char* delays[] = {"15 sec", "30 sec", "1 min", "2 min", "5 min", "Never"};
   static const char* modes[] = {"Normal", "Silent", "Night"};
   const uint16_t muted = 0xb59c;
@@ -184,26 +212,26 @@ void draw() {
   text("S sounds  Enter save  Esc", 157, 4, muted);
 
   for (int i = 0; i < Fields; ++i) {
-    const int y = 18 + 16 * i;
+    const int y = 17 + 14 * i;
     const uint16_t ink = overridden(i) ? muted : i == ClaudeVolume ? colors[0] : accent;
     const int n = shown(i);
 
     if (cursor == i) {
-      box(0, y, 240, 16, 0x29cb);
-      box(0, y, 3, 16, ink);
+      box(0, y, 240, 14, 0x29cb);
+      box(0, y, 3, 14, ink);
     }
 
-    text(labels[i], 10 + 3 * strlen(labels[i]), y + 4, i == cursor ? TFT_WHITE : muted);
+    text(labels[i], 10 + 3 * strlen(labels[i]), y + 3, i == cursor ? TFT_WHITE : muted);
 
     if (i == Brightness || i >= CodexVolume) {
       for (int k = 0; k < 10; ++k) {
-        box(100 + 7 * k, y + 5, 5, 6, k < n ? ink : 0x426b);
+        box(100 + 7 * k, y + 4, 5, 6, k < n ? ink : 0x426b);
       }
 
-      text(n ? String(n * 10) + "%" : "Off", 204, y + 4, ink);
+      text(n ? String(n * 10) + "%" : "Off", 204, y + 3, ink);
     } else {
       const char* value = i == Timeout ? delays[n] : i == Profile ? modes[n] : n ? "On" : "Off";
-      text(value, 204, y + 4, ink);
+      text(value, 204, y + 3, ink);
     }
   }
 
@@ -222,7 +250,7 @@ void indicator() {
   if (saved[Profile] == Night) {
     screen.fillCircle(82, 8, 5, 0xb59c);
     screen.fillCircle(85, 6, 4, 0x1085);
-  } else if (!volume(0) && !volume(1)) {
+  } else if (!volume(0) && !volume(1) && !level(ApprovalVolume)) {
     box(75, 6, 3, 5, 0xb59c);
     screen.fillTriangle(77, 8, 81, 3, 81, 13, 0xb59c);
     screen.drawLine(84, 6, 88, 10, 0xb59c);
