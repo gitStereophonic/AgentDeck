@@ -127,6 +127,7 @@ void drawInputMode(InputMode mode, int x, int y) {
 #include "wifi_menu.h"
 #include "remote.h"
 #include "notification_log.h"
+#include "voice_store.h"
 #include "sound_files.h"
 #include "settings.h"
 #include "sound_menu.h"

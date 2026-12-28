@@ -13,6 +13,10 @@ namespace SoundFiles {
 void serviceCard();
 }
 
+namespace VoiceStore {
+bool serviceCard();
+}
+
 namespace NoticeLog {
 enum Kind : uint8_t { Input, Finished, Failure };
 enum State : uint8_t { Loading, Ready, NoCard, FileError, Unavailable };
@@ -191,10 +195,14 @@ void worker(void*) {
           break;
         }
 
-        SoundFiles::serviceCard();
-        Offline::serviceCard();
+        const bool streaming = VoiceStore::serviceCard();
 
-        if (xQueueReceive(incoming, &event, pdMS_TO_TICKS(100)) == pdTRUE) {
+        if (!streaming) {
+          SoundFiles::serviceCard();
+          Offline::serviceCard();
+        }
+
+        if (xQueueReceive(incoming, &event, pdMS_TO_TICKS(streaming ? 4 : 100)) == pdTRUE) {
           event.sequence = next;
           event.crc = checksum(event);
 
@@ -219,6 +227,7 @@ void worker(void*) {
     }
 
     state.store(Loading);
+    VoiceStore::serviceCard();
     file.close();
     card.end();
     xQueueReset(incoming);
@@ -226,6 +235,7 @@ void worker(void*) {
     state.store(failure);
 
     while (state.load() != Loading) {
+      VoiceStore::serviceCard();
       delay(200);
     }
   }
