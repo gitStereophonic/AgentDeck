@@ -112,7 +112,7 @@ async function originTarget(folder, request, available) {
   return { threadId, cwd: thread.cwd }
 }
 
-export async function notifyCodex(folder, available, request) {
+export async function notifyCodex(folder, available, request, setRoute) {
   const config = await destination(folder)
 
   if (!config || !available()) {
@@ -141,6 +141,7 @@ export async function notifyCodex(folder, available, request) {
     ? 'AgentDeck · Проверь запрос Claude через agentdeck_approvals.pending по ID ' + request.id +
       ' и покажи предложение перед review'
     : message
+  setRoute(Boolean(direct))
   await run('codex', ['queue', '--thread', target.threadId, '--message=' + notice], {
     cwd: target.cwd, timeout: 8000
   })

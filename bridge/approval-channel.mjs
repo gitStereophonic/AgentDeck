@@ -133,7 +133,7 @@ async function serve(socket, queue) {
       clearTimeout(keepAlive)
     }
   } else if (peer.role === 'codex' && request.op === 'list') {
-    send({ result: queue.list() })
+    send({ result: queue.list(false, request.id) })
   } else if (peer.role === 'codex' && request.op === 'review') {
     const status = await queue.review(request.id, async question => {
       send({ question })
@@ -146,7 +146,7 @@ async function serve(socket, queue) {
 
 export async function startApprovals(listAgents) {
   const queue = approvalQueue(listAgents, {
-    notify: (available, request) => notifyCodex(folder, available, request)
+    notify: (available, request, setRoute) => notifyCodex(folder, available, request, setRoute)
   })
   const path = join(await directory(true), process.pid + '.sock')
   const server = createServer(socket => {

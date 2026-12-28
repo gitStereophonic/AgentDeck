@@ -127,7 +127,7 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
     return new Promise(resolve => {
       const entry = {
         id: randomUUID(), ...initial, proposal, signal, resolve, closed: Promise.withResolvers(),
-        expires: Date.now() + lifetime
+        expires: Date.now() + lifetime, route: notify ? null : 'shared'
       }
       entry.cancel = () => finish(entry, 'cancelled')
       entry.timer = setTimeout(() => finish(entry, 'expired'), lifetime)
@@ -140,16 +140,21 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
           Date.now() < entry.expires
         // A failed or delayed notification must never decide or resubmit the request
         const request = { id: entry.id, source: entry.source, proposal, created: Date.now() }
-        Promise.resolve().then(() => notify(available, request)).catch(() => {
+        // Keep the shared inbox closed until the destination is known
+        const setRoute = direct => {
+          entry.route ??= direct ? 'direct' : 'shared'
+        }
+        Promise.resolve().then(() => notify(available, request, setRoute)).catch(() => {
           console.error('AgentDeck approval notification unavailable, check the queue manually')
-        })
+        }).finally(() => setRoute(false))
       }
     })
   }
 
-  function list(device = false) {
+  function list(device = false, id) {
     return [...pending.values()].filter(entry =>
-      !entry.deciding && (device || !entry.reviewing) && entry.expires > Date.now())
+      !entry.deciding && entry.expires > Date.now() &&
+      (device || (!entry.reviewing && (id === undefined ? entry.route === 'shared' : entry.id === id))))
       .map(({ id, expires, view }) => structuredClone({ id, expires, ...view }))
   }
 
@@ -249,7 +254,11 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
   async function review(id, ask, signal) {
     const entry = pending.get(id)
 
-    if (!entry || entry.reviewing || entry.deciding || signal.aborted) {
+    if (entry?.reviewing) {
+      return 'review_in_progress'
+    }
+
+    if (!entry || entry.deciding || signal.aborted) {
       return 'unavailable'
     }
 
