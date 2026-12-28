@@ -198,7 +198,8 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
   }
 
   function summary() {
-    const count = [...pending.values()].filter(e => !e.deciding && e.expires > Date.now()).length
+    // A final recheck still needs the Bridge even after the buttons disappear
+    const count = [...pending.values()].filter(e => e.expires > Date.now()).length
 
     return { count, generation }
   }
@@ -343,9 +344,13 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
         return 'unavailable'
       }
 
+      if (reply?.action === 'decline' || reply?.action === 'cancel') {
+        return decide(entry, reply.action === 'decline' ? 'decline' : null)
+      }
+
       if (reply?.action !== 'accept' ||
           !isDeepStrictEqual(reply.content, { confirmation: entry.proposal.action })) {
-        return decide(entry, reply?.action === 'decline' ? 'decline' : null)
+        return 'invalid_reply'
       }
 
       return await decide(entry, reply.content.confirmation)
@@ -353,6 +358,7 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
       return 'unavailable'
     } finally {
       signal.removeEventListener('abort', disconnected.resolve)
+      entry.reviewing = false
     }
   }
 
