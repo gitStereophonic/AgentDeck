@@ -223,12 +223,13 @@ export function approvalQueue(listAgents, {
     const view = { ...proposal, session: name || 'Claude', sessionId, cwd, checkout }
 
     const serialized = JSON.stringify(view)
+    const largeDiff = proposal.action === 'merge' || proposal.action === 'approve full'
 
-    if (!printable(view.session, 256) || (proposal.action !== 'merge' && serialized.length > 8000)) {
+    if (!printable(view.session, 256) || (!largeDiff && serialized.length > 8000)) {
       return { error: 'invalid_preview' }
     }
 
-    if (proposal.action === 'merge' && Buffer.byteLength(serialized) > 64 * 1024) {
+    if (largeDiff && Buffer.byteLength(serialized) > 64 * 1024) {
       return { error: 'preview_too_large' }
     }
 

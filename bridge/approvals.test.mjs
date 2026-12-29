@@ -299,6 +299,31 @@ test('a merge above 8000 characters reaches ADV intact and a changed digest inva
   assert.equal(notify.mock.callCount(), 0)
 })
 
+test('approve full keeps 55 long paths and rejects a changed diff after the ADV preview', async t => {
+  const { agents: [agent], checkout, queue, notify, submit } = setup(t)
+  checkout.task = 'DEMO-1'
+  checkout.base = 'd'.repeat(40)
+  checkout.runs = 1
+  checkout.files = Array.from({ length: 55 }, (_, i) => 'src/features/reviews/components/long-example-' + i + '.js')
+  checkout.stat = checkout.files.map(file => file + ' | 50 ' + '+'.repeat(50)).join('\n')
+  assert.ok(JSON.stringify(checkout).length > 8000)
+  const job = submit(agent, full)
+  await flush()
+  const [item] = queue.list(true)
+  assert.ok(item)
+  const { action, body, ticket } = await preview(queue, item.id)
+  assert.equal(action, 7)
+
+  for (const [field, value] of Object.entries({ ...full, ...checkout })) {
+    assert.ok(body.split('\n').includes(field + ' ' + JSON.stringify(value)))
+  }
+
+  checkout.digest = 'c'.repeat(64)
+  assert.equal(await answer(queue, ticket, 'full'), resultCodes.stale)
+  assert.deepEqual(await job, { id: item.id, action: full.action, status: 'stale', reason: 'scope_changed' })
+  assert.equal(notify.mock.callCount(), 0)
+})
+
 test('ADV takes exactly 12032 bytes and routes one extra byte to Mac without truncation', async t => {
   const { agents: [agent], checkout, queue, notify, submit } = setup(t)
   const probe = submit(agent, merge)
@@ -329,20 +354,22 @@ test('ADV takes exactly 12032 bytes and routes one extra byte to Mac without tru
   assert.equal(notify.mock.callCount(), 1)
 })
 
-test('oversized ADV previews move to Mac intact up to the 64 KiB UTF-8 limit', async t => {
+async function checkLargePreview(t, proposal) {
   const { agents: [agent], checkout, queue, notify, submit, signal } = setup(t)
   const { name: session, sessionId, cwd } = agent
-  const view = { ...merge, session, sessionId, cwd, checkout }
+  const view = { ...proposal, session, sessionId, cwd, checkout }
   const room = 65536 - Buffer.byteLength(JSON.stringify(view))
   checkout.stat += 'я'.repeat(Math.floor(room / 2)) + ' '.repeat(room % 2)
   assert.equal(Buffer.byteLength(JSON.stringify(view)), 65536)
-  const job = submit(agent, merge)
+  const job = submit(agent, proposal)
   await flush()
   assert.deepEqual(queue.list(true), [])
   const [{ id }] = queue.list()
   assert.deepEqual(queue.list(false, id)[0].checkout, checkout)
   assert.equal(await queue.review(id, async form => {
-    assert.equal(form.text, merge.text)
+    assert.equal(form.action, proposal.action)
+    assert.equal(form.target, proposal.target)
+    assert.equal(form.text, proposal.text)
     assert.deepEqual(form.checkout, checkout)
 
     return { action: 'decline' }
@@ -350,12 +377,16 @@ test('oversized ADV previews move to Mac intact up to the 64 KiB UTF-8 limit', a
   assert.equal((await job).status, 'declined')
 
   checkout.stat += 'x'
-  const rejected = submit(agent, merge)
+  const rejected = submit(agent, proposal)
   await flush()
   assert.equal(queue.summary().count, 0)
   assert.deepEqual(await rejected, { status: 'preview_too_large' })
   assert.equal(notify.mock.callCount(), 1)
-})
+}
+
+for (const proposal of [merge, full]) {
+  test(proposal.action + ' reaches Mac intact up to the 64 KiB UTF-8 limit', t => checkLargePreview(t, proposal))
+}
 
 function advance(t, queue, ms) {
   while (ms > 0) {
