@@ -1,7 +1,9 @@
 import { randomBytes } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
+import { diagnostic, step } from './approval-diagnostics.mjs'
 
 const lifetime = 180_000
+const connectWait = 20_000
 const silence = 10_000
 
 function printable(text, limit) {
@@ -88,21 +90,19 @@ function frame(op, status, payload = Buffer.alloc(0)) {
 }
 
 // Questions return only to the waiting hook or MCP call, never via a text send
-export function questionQueue(identify, { now = Date.now, timeout = lifetime } = {}) {
+export function questionQueue(identify, { now = () => performance.now(), timeout = lifetime } = {}) {
   const pending = new Map()
-  let lastPoll = -Infinity
 
-  function finish(entry, status, answers) {
+  function finish(entry, reason, answers) {
     if (pending.get(entry.key) !== entry) {
-      return false
+      return
     }
 
     pending.delete(entry.key)
     clearTimeout(entry.timer)
     entry.signal.removeEventListener('abort', entry.cancel)
-    entry.resolve(answers ? { status, answers } : { status })
-
-    return true
+    const status = reason === 'client_cancelled' ? 'cancelled' : 'fallback'
+    entry.resolve(answers ? { status: 'answered', answers } : { status, reason })
   }
 
   function active(entry) {
@@ -110,50 +110,102 @@ export function questionQueue(identify, { now = Date.now, timeout = lifetime } =
       return false
     }
 
-    if (entry.signal.aborted || now() >= entry.expires || now() - lastPoll >= silence) {
-      finish(entry, 'fallback')
+    const time = now()
 
-      return false
+    if (entry.signal.aborted) {
+      finish(entry, 'client_cancelled')
+    } else if (time >= entry.expires) {
+      finish(entry, entry.ticket ? 'answer_timeout' : 'not_opened')
+    } else if (time >= entry.deadline) {
+      finish(entry, entry.missed ? 'session_not_listed' : entry.advertised ? 'poll_lost' : 'no_device_poll')
+    } else {
+      return true
     }
 
-    return true
+    return false
   }
 
   function watch(entry) {
+    clearTimeout(entry.timer)
+
     if (active(entry)) {
-      entry.timer = setTimeout(() => watch(entry), Math.min(entry.expires, lastPoll + silence) - now())
+      entry.timer = setTimeout(() => watch(entry), Math.min(entry.expires, entry.deadline) - now())
     }
   }
 
-  function poll() {
-    const keys = [...pending.values()].filter(active).map(e => e.key)
-    lastPoll = now()
+  function poll(listed) {
+    const keys = []
+
+    for (const entry of pending.values()) {
+      // A late poll must never revive a question already handed back to the Mac
+      if (!active(entry)) {
+        continue
+      }
+
+      entry.missed = !listed(entry.source, entry.owner)
+
+      if (entry.missed) {
+        continue
+      }
+
+      entry.advertised = true
+      entry.deadline = now() + silence
+      watch(entry)
+      keys.push(entry.key)
+    }
 
     return keys
   }
 
-  async function ask(source, questions, signal) {
-    if (now() - lastPoll >= silence || !validQuestions(questions)) {
-      return { status: 'fallback' }
+  function ask(source, questions, signal) {
+    return step(source.agent === 1 ? 'question_codex' : 'question_claude',
+      () => enqueue(source, questions, signal), result => result.reason ?? result.status)
+  }
+
+  async function enqueue(source, questions, signal) {
+    const start = now()
+
+    if (!validQuestions(questions)) {
+      return { status: 'fallback', reason: 'invalid_form' }
     }
 
-    const owner = await identify(source)
+    let owner
+
+    try {
+      owner = await identify(source)
+    } catch (error) {
+      return { status: 'fallback', reason: 'lookup_' + diagnostic(error).reason }
+    }
+
+    if (signal.aborted) {
+      return { status: 'cancelled', reason: 'client_cancelled' }
+    }
 
     if (!owner || !printable(owner.session, 256) || !printable(owner.cwd, 512) ||
-        !/^[0-9a-f]{16}$/.test(owner.key) || signal.aborted || now() - lastPoll >= silence ||
-        pending.size >= 16 || active(pending.get(owner.key))) {
-      return { status: 'fallback' }
+        !/^[0-9a-f]{16}$/.test(owner.key)) {
+      return { status: 'fallback', reason: 'invalid_owner' }
+    }
+
+    if (active(pending.get(owner.key))) {
+      return { status: 'fallback', reason: 'already_pending' }
+    }
+
+    if (pending.size >= 16) {
+      return { status: 'fallback', reason: 'queue_full' }
     }
 
     const body = render(owner, questions)
 
     if (body.length > 12032) {
-      return { status: 'fallback' }
+      return { status: 'fallback', reason: 'form_too_large' }
     }
 
     return new Promise(resolve => {
-      const entry = { key: owner.key, owner, source, questions, body, resolve, signal, expires: now() + timeout }
-      entry.cancel = () => finish(entry, 'cancelled')
+      const entry = {
+        key: owner.key, owner, source, questions, body, resolve, signal,
+        expires: start + timeout, deadline: start + connectWait, advertised: false, missed: false
+      }
+      entry.cancel = () => finish(entry, 'client_cancelled')
       signal.addEventListener('abort', entry.cancel, { once: true })
       pending.set(entry.key, entry)
       watch(entry)
@@ -166,7 +218,7 @@ export function questionQueue(identify, { now = Date.now, timeout = lifetime } =
     if (op === 23 && data.length === 10 && data[1] <= 1) {
       const entry = pending.get(data.toString('hex', 2))
 
-      if (!active(entry) || entry.source.agent !== data[1]) {
+      if (!active(entry) || !entry.advertised || entry.missed || entry.source.agent !== data[1]) {
         return frame(op, 0)
       }
 
@@ -189,7 +241,7 @@ export function questionQueue(identify, { now = Date.now, timeout = lifetime } =
       }
 
       if (op === 25) {
-        finish(entry, 'fallback')
+        finish(entry, 'handoff')
 
         return frame(op, 2)
       }
@@ -201,14 +253,24 @@ export function questionQueue(identify, { now = Date.now, timeout = lifetime } =
       }
 
       const ticket = entry.ticket
-      const owner = await identify(entry.source).catch(() => null)
+      let owner
+
+      try {
+        owner = await identify(entry.source)
+      } catch (error) {
+        if (ticket === entry.ticket) {
+          finish(entry, 'recheck_' + diagnostic(error).reason)
+        }
+
+        return frame(op, 0)
+      }
 
       if (!active(entry) || ticket !== entry.ticket) {
         return frame(op, 0)
       }
 
       if (!isDeepStrictEqual(entry.owner, owner)) {
-        finish(entry, 'fallback')
+        finish(entry, 'session_changed')
 
         return frame(op, 0)
       }
