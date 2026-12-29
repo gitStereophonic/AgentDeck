@@ -120,6 +120,18 @@ function channel(socket, signal) {
   return { read, send, signal: controller.signal }
 }
 
+export async function waitForClaudeApproval(socket, queue, source, proposal, signal) {
+  // Existing Claude MCP clients have a 200 s idle limit. Leading JSON
+  // whitespace keeps their read alive without sending a second frame
+  const keepAlive = setTimeout(() => socket.write(' '), 120_000)
+
+  try {
+    return await step('request', () => queue.request(source, proposal, signal), r => r.status)
+  } finally {
+    clearTimeout(keepAlive)
+  }
+}
+
 async function serve(socket, queue, questions) {
   const { read, send, signal } = channel(socket)
   const peer = await step('verify_client', () => identify(socket))
@@ -153,16 +165,8 @@ async function serve(socket, queue, questions) {
     send({ result: reply.toString('base64') })
   } else if (peer.role === 'claude' && request.op === 'request') {
     const source = { sessionId: request.sessionId, cwd: request.cwd, pid: peer.pid }
-    // Existing Claude MCP clients have a 200 s idle limit. Leading JSON
-    // whitespace keeps their read alive without sending a second frame
-    const keepAlive = setTimeout(() => socket.write(' '), 120_000)
-
-    try {
-      const result = await step('request', () => queue.request(source, request.proposal, signal), r => r.status)
-      send({ result })
-    } finally {
-      clearTimeout(keepAlive)
-    }
+    const result = await waitForClaudeApproval(socket, queue, source, request.proposal, signal)
+    send({ result })
   } else if (peer.role === 'codex' && request.op === 'list') {
     // Older forms cannot show deletion inventories or the full review scope
     const items = queue.list(false, request.id, request.threadId).filter(item =>
