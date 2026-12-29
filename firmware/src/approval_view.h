@@ -162,6 +162,102 @@ bool findCommand(const uint8_t* body) {
   return commandStart >= 0;
 }
 
+void glyph(uint8_t c, int x, int y, uint16_t color) {
+  if ((c >= 160 && c < 192) || c == 193) {
+    lowercase(c, x, y, color);
+  } else {
+    const char value[] = {char(c), 0};
+    caption(value, x + 3, y, 1, 0, color);
+  }
+}
+
+// Keep the complete preview and ticket intact while displaying selected fields
+struct Summary {
+  const uint8_t* body = job.data.get() + 21;
+  int line = 0;
+
+  bool field(const char* name, int rows = 1, bool tail = false) {
+    const int width = strlen(name);
+    int pos = 0;
+
+    while (pos + width < length &&
+           (body[pos + width] != ' ' || memcmp(body + pos, name, width))) {
+      while (pos < length && body[pos] != '\n') {
+        pos++;
+      }
+
+      pos++;
+    }
+
+    if (pos + width >= length || line >= 8) {
+      return false;
+    }
+
+    int start = pos + width + 1;
+    int end = start;
+
+    while (end < length && body[end] != '\n') {
+      end++;
+    }
+
+    // Git puts the totals on the last line of its JSON-quoted diffstat
+    if (!strcmp(name, "stat") && end - start >= 2 && body[start] == '"' && body[end - 1] == '"') {
+      start++;
+      end--;
+
+      for (int i = start; i + 1 < end; i++) {
+        if (body[i] == '\\' && body[++i] == 'n') {
+          start = i + 1;
+        }
+      }
+    }
+
+    rows = min(rows, 8 - line);
+    const int limit = rows * 38 - width - 1;
+    const bool clipped = end - start > limit;
+    const int size = clipped ? limit - 3 : end - start;
+    const int offset = clipped && tail ? end - size : start;
+    const int chars = clipped ? limit : size;
+    const uint16_t ink = !strcmp(name, "command") || action == deleteAction ? TFT_YELLOW : TFT_WHITE;
+
+    for (int i = 0; i < width; i++) {
+      glyph(name[i], 6 + i * 6, 36 + line * 10, accent);
+    }
+
+    for (int i = 0; i < chars; i++) {
+      const int cell = width + 1 + i;
+      const int j = clipped && tail ? i - 3 : i;
+      const bool dots = j < 0 || j >= size;
+      glyph(dots ? '.' : body[offset + j], 6 + cell % 38 * 6, 36 + (line + cell / 38) * 10,
+            dots ? TFT_YELLOW : ink);
+    }
+
+    line += (width + 1 + chars + 37) / 38;
+
+    return true;
+  }
+
+  void draw() {
+    field("session");
+
+    if (!field("root", 1, true)) {
+      field("cwd", 1, true);
+    }
+
+    if (action == bashAction) {
+      field("command", 6);
+    } else if (action == testAction) {
+      text("Test only - no approval", 120, 83, TFT_YELLOW);
+    } else {
+      field("branch", 1, true);
+      field("target", 1, true);
+      field("remote", 2);
+      field("stat", 2, true);
+      field("text", 8);
+    }
+  }
+};
+
 int layout(int pos, bool draw) {
   const auto* body = job.data.get() + 21;
 
@@ -188,12 +284,7 @@ int layout(int pos, bool draw) {
         key = false;
       }
 
-      if ((c >= 160 && c < 192) || c == 193) {
-        lowercase(c, x, y, color);
-      } else {
-        const char glyph[] = {char(c), 0};
-        caption(glyph, x + 3, y, 1, 0, color);
-      }
+      glyph(c, x, y, color);
     }
 
     if (pos < length && body[pos] == '\n') {
@@ -335,7 +426,7 @@ void update() {
     offsets[pages++] = pos;
   }
 
-  page = Reading;
+  page = Confirm;
   displayed = false;
 }
 
@@ -393,13 +484,16 @@ void key(Keyboard_Class& keys, const Keyboard_Class::KeysState& state) {
       return;
     }
 
-    if ((c == ',' || state.del) && part) {
+    if (state.del || (c == ',' && !part)) {
+      page = Confirm;
+      displayed = false;
+    } else if (c == ',' && part) {
       part--;
       displayed = false;
     } else if ((c == '/' || state.enter) && part + 1 < pages) {
       part++;
       displayed = false;
-    } else if (state.enter && part + 1 == pages && online()) {
+    } else if (state.enter && part + 1 == pages) {
       page = Confirm;
       displayed = false;
     }
@@ -408,7 +502,8 @@ void key(Keyboard_Class& keys, const Keyboard_Class::KeysState& state) {
   }
 
   if (page == Confirm) {
-    if (state.del || c == ',') {
+    if (state.enter || state.del || c == ',') {
+      part = 0;
       page = Reading;
       displayed = false;
     } else if (!displayed || !online()) {
@@ -436,31 +531,25 @@ void draw() {
     if (page == Reading) {
       text(String(part + 1) + "/" + pages, 154, 20, TFT_WHITE);
       layout(offsets[part], true);
-      const char* hint = !connected ? "Offline   < > read   Esc exit" :
-        part + 1 == pages ? "< Back   Enter decide   Esc exit" : "< Back   Enter next   Esc exit";
+      const char* hint = part + 1 == pages ? "< Back    Enter summary    Esc exit" :
+        "Del summary   < > read   Enter next";
       text(hint, 120, 122, connected ? muted : TFT_YELLOW);
     } else {
-      caption(label, 120, 41, 32, 0, TFT_WHITE);
-      const char* warning = action == testAction ? "Test only - no approval" :
-                            action == bashAction ? "Run this command once?" :
-                            action == deleteAction ? "Delete listed items only" :
-                            action == fullAction ? "One extra Codex review" : "One request only";
-      text(warning, 120, 57, TFT_YELLOW);
+      text("Brief", 162, 20, TFT_WHITE);
+      Summary{}.draw();
 
       if (!connected) {
-        text("Reconnecting to Mac...", 120, 80, TFT_YELLOW);
-        text("Decision paused", 120, 96, muted);
-        text("Del review    Esc exit", 120, 122, muted);
+        text("Reconnecting to Mac   Enter full", 120, 122, TFT_YELLOW);
         displayed = false;
 
         return;
       }
 
-      box(6, 76, 111, 28, action == deleteAction ? 0x98c0 : 0x036b);
-      box(123, 76, 111, 28, action == deleteAction ? 0x2148 : 0x9106);
-      text(action == bashAction ? String("Y  Allow once") : String("Y  ") + actions[action], 61, 86, TFT_WHITE);
-      text("N  decline", 178, 86, TFT_WHITE);
-      text("Del review    Esc exit", 120, 122, muted);
+      box(0, 117, 80, 18, action == deleteAction ? 0x98c0 : 0x036b);
+      text(action == bashAction ? "Y run once" : action == deleteAction ? "Y delete" :
+           action == testAction ? "Y test" : "Y approve", 40, 122, TFT_WHITE);
+      text("N deny", 106, 122, TFT_WHITE);
+      text("Enter full   Esc", 183, 122, muted);
     }
 
     displayed = true;
