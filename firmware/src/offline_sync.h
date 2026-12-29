@@ -7,7 +7,7 @@ constexpr char preference[] = "offlineCache";
 enum Page { Closed, List, Reading, Confirm, ConfirmOne };
 Page page = Closed;
 bool enabled, scanned, failed, fetching, discard, wasLinked, retrying;
-int cursor, attempted, chosen = -1;
+int cursor, attempted;
 Inbox::Transfer network;
 std::unique_ptr<Snapshot> reader;
 uint32_t nextFetch;
@@ -21,10 +21,56 @@ bool hidden(const Header& h) {
   return h.agent == Alerts::Codex && CodexVisibility::saved.find(h.key) >= 0;
 }
 
+// A save can move a chat or reuse its old slot for a different chat
+struct Chat {
+  uint8_t agent, key[8];
+
+  int slot() const {
+    for (int i = 0; i < slots; i++) {
+      const Header& row = catalog[i];
+
+      if (row.count && row.matches(agent, key) && !hidden(row)) {
+        return i;
+      }
+    }
+
+    return -1;
+  }
+};
+
+struct ChatList {
+  Chat items[capacity];
+  int count, pos, first;
+  bool shown, reload, appended;
+
+  int chosen() const {
+    return count && shown ? items[pos].slot() : -1;
+  }
+
+  void focus(int next) {
+    pos = next;
+    first = max(0, min(first, count - 3));
+
+    if (pos < first) {
+      first = pos;
+    } else if (pos >= first + 3) {
+      first = pos - 2;
+    }
+
+    shown = false;
+  }
+
+  void removed() {
+    std::move(items + pos + 1, items + count, items + pos);
+    count--;
+    focus(count ? min(pos, count - 1) : 0);
+  }
+} chats;
+
 void reset() {
   scanned = failed = false;
   retrying = false;
-  chosen = -1;
+  chats = {};
   discard = fetching;
   memset(seen, 0, sizeof(seen));
   snapshot.reset();
@@ -92,14 +138,11 @@ void install() {
 
   if (victim >= 0 && (count >= capacity || catalog[victim].matches(fresh.agent, fresh.key))) {
     catalog[victim] = {};
-
-    if (chosen == victim) {
-      chosen = target;
-    }
   }
 
   catalog[target] = fresh;
   compact();
+  chats.appended = true;
 }
 
 void completed() {
@@ -118,13 +161,16 @@ void completed() {
     Version& last = seen[attempted];
     last.interval = last.state == Alerts::Working ? 60000 : 600000;
   } else if (pendingJob == Remove) {
+    if (chats.chosen() == target) {
+      chats.removed();
+    }
+
     catalog[target] = snapshot->header;
-    chosen = -1;
   } else if (pendingJob == Clear) {
     reset();
     enabled = !layout.putBool(preference, false);
     failed = enabled;
-  } else if (page == List && chosen == target && !hidden(snapshot->header)) {
+  } else if (page == List && chats.chosen() == target && !hidden(snapshot->header)) {
     reader = std::move(snapshot);
     page = Reading;
   }

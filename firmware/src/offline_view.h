@@ -11,32 +11,72 @@ bool removalShown;
 void open() {
   NoticeLog::checkCard.store(true);
   page = List;
+  chats.reload = true;
+  chats.shown = false;
   started = tick;
   hint = "";
 }
 
-int order(uint8_t* rows) {
-  int count = 0, position = 0;
+void updateOrder() {
+  if (chats.count && !chats.reload && !chats.appended) {
+    return;
+  }
+
+  const bool rebuild = chats.reload || !chats.count;
+  const int selectedSlot = chats.count ? chats.items[chats.pos].slot() : -1;
+  uint8_t rows[slots];
+  int count = 0;
 
   for (int i = 0; i < slots; i++) {
-    if (catalog[i].saved && catalog[i].count && !hidden(catalog[i])) {
-      rows[count++] = i;
+    const Header& h = catalog[i];
+
+    if (!h.saved || !h.count || hidden(h)) {
+      continue;
     }
+
+    if (!rebuild && std::any_of(chats.items, chats.items + chats.count, [&h](const Chat& item) {
+      return h.matches(item.agent, item.key);
+    })) {
+      continue;
+    }
+
+    rows[count++] = i;
   }
 
   std::sort(rows, rows + count, [](int a, int b) {
-    return catalog[a].saved > catalog[b].saved;
+    const Header& left = catalog[a];
+    const Header& right = catalog[b];
+
+    if (left.saved != right.saved) {
+      return left.saved > right.saved;
+    }
+
+    return left.agent != right.agent ? left.agent < right.agent : memcmp(left.key, right.key, sizeof(left.key)) < 0;
   });
 
-  for (int i = 0; i < count; i++) {
-    if (rows[i] == chosen) {
-      position = i;
-    }
+  if (rebuild) {
+    chats.count = 0;
   }
 
-  chosen = count ? rows[position] : -1;
+  int next = 0;
 
-  return count;
+  for (int i = 0; i < count && chats.count < capacity; i++) {
+    const Header& h = catalog[rows[i]];
+
+    if (rows[i] == selectedSlot) {
+      next = chats.count;
+    }
+
+    Chat& item = chats.items[chats.count++];
+    item.agent = h.agent;
+    memcpy(item.key, h.key, sizeof(item.key));
+  }
+
+  if (rebuild) {
+    chats.focus(next);
+  }
+
+  chats.appended = chats.reload = false;
 }
 
 int renderBody(bool render) {
@@ -98,7 +138,9 @@ void key(Keyboard_Class& keys, const Keyboard_Class::KeysState& input) {
 
   if (page == Confirm || page == ConfirmOne) {
     if (c == 'y' && removalShown && mounted == NoticeLog::mountId.load()) {
-      if (page == ConfirmOne && chosen >= 0 && catalog[chosen].count && !hidden(catalog[chosen])) {
+      const int chosen = chats.chosen();
+
+      if (page == ConfirmOne && chosen >= 0) {
         discard = fetching;
         submit(Remove, chosen);
       } else if (page == Confirm) {
@@ -127,22 +169,24 @@ void key(Keyboard_Class& keys, const Keyboard_Class::KeysState& input) {
     reset();
   }
 
-  if (!scanned) {
+  if (!scanned || mounted != NoticeLog::mountId.load()) {
     return;
   }
 
-  uint8_t rows[slots];
-  const int count = order(rows);
+  const int chosen = chats.chosen();
 
-  if (input.enter && count) {
+  if (c == 'r') {
+    chats.reload = true;
+    chats.shown = false;
+    started = tick;
+  } else if (input.enter && chosen >= 0) {
     message = number = 0;
     submit(Read, chosen);
-  } else if (c == 'x' || (c == 'd' && count)) {
+  } else if (c == 'x' || (c == 'd' && chosen >= 0)) {
     removalShown = false;
     page = c == 'd' ? ConfirmOne : Confirm;
-  } else if (step && count) {
-    const int pos = std::find(rows, rows + count, chosen) - rows;
-    chosen = rows[(pos + count + step) % count];
+  } else if (step && chats.count && !chats.reload) {
+    chats.focus((chats.pos + chats.count + step) % chats.count);
     started = tick;
   }
 }
@@ -183,6 +227,15 @@ void draw() {
   }
 
   if (page == ConfirmOne) {
+    const int chosen = chats.chosen();
+
+    if (chosen < 0) {
+      page = List;
+      removalShown = false;
+
+      return;
+    }
+
     const Header& h = catalog[chosen];
     text("Remove one cached chat?", 120, 38, TFT_YELLOW);
     text(names[h.agent], 48, 55, colors[h.agent]);
@@ -216,10 +269,8 @@ void draw() {
     return;
   }
 
-  uint8_t rows[slots];
-  const int count = order(rows);
-  const int pos = std::find(rows, rows + count, chosen) - rows;
-  const int first = max(0, min(pos - 1, count - 3));
+  updateOrder();
+  const int count = chats.count, pos = chats.pos, first = chats.first;
   text(String(count ? pos + 1 : 0) + "/" + count, 71, 20, TFT_WHITE);
   const char* label = damaged ? "Gaps" : !linked ? "Offline" : fetching || work == Save ? "Sync" :
     retrying ? "Retry" : "Saved";
@@ -231,20 +282,29 @@ void draw() {
   }
 
   for (int i = first; i < min(first + 3, count); i++) {
-    const Header& h = catalog[rows[i]];
+    const Chat& item = chats.items[i];
+    const int slot = item.slot();
     const int y = 33 + 27 * (i - first);
 
     if (i == pos) {
       box(0, y, 240, 26, 0x29cb);
-      box(0, y, 3, 26, colors[h.agent]);
+      box(0, y, 3, 26, colors[item.agent]);
     }
 
-    text(names[h.agent], 26, y + 3, colors[h.agent]);
+    text(names[item.agent], 26, y + 3, colors[item.agent]);
+
+    if (slot < 0) {
+      text("Gone - R reload", 120, y + 15, TFT_YELLOW);
+      continue;
+    }
+
+    const Header& h = catalog[slot];
     caption(h.project, 95, y + 3, 15, 0, muted);
     text(stamp(h), 191, y + 3, muted);
     caption(h.title, 120, y + 15, 37, i == pos ? tick - started : 0, TFT_WHITE);
   }
 
-  text(*hint ? hint : work == Read ? "Opening..." : "Enter read  D one  X all  S pause  Esc", 120, 121, muted);
+  chats.shown = count && chats.items[pos].slot() >= 0;
+  text(*hint ? hint : work == Read ? "Opening..." : "Enter read D one X all S pause R reload", 120, 121, muted);
 }
 }
