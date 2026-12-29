@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { approvalGit, approvalGitFailure } from './git.mjs'
+import { alertToken, approvalAlert } from './approval-alerts.mjs'
 import { diagnostic, diagnosticError, record, step } from './approval-diagnostics.mjs'
 
 const fields = new Map([
@@ -70,6 +71,7 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
   const pending = new Map()
   const receipts = new Map()
   let generation = 0
+  let token = 0
 
   // Store only the last preview ticket and its outcome, never a proposal or a grant
   function remember(ticket, status) {
@@ -142,6 +144,7 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
     }
 
     clearTimeout(entry.timer)
+    entry.alert.close()
     entry.signal.removeEventListener('abort', entry.cancel)
 
     // A slow Git check can cross the deadline before the timer callback runs
@@ -194,7 +197,7 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
     return new Promise(resolve => {
       const entry = {
         id: randomUUID(), ...initial, proposal, signal, resolve, round: Promise.withResolvers(),
-        expires: Date.now() + lifetime, route: notify ? null : 'shared'
+        expires: Date.now() + lifetime, route: notify ? null : 'shared', alert: approvalAlert()
       }
       entry.cancel = () => finish(entry, 'cancelled')
       entry.timer = setTimeout(() => finish(entry, 'expired'), lifetime)
@@ -202,6 +205,7 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
       pending.set(entry.id, entry)
       record('queue', 'pending')
       generation = (generation + 1) & 255
+      token = alertToken(token)
 
       if (notify) {
         const available = () => pending.has(entry.id) && !entry.reviewing && !entry.deciding &&
@@ -237,11 +241,22 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
       })
   }
 
-  function summary() {
+  function summary(receipt) {
     // A final recheck still needs the Bridge even after the buttons disappear
-    const count = [...pending.values()].filter(e => e.expires > Date.now()).length
+    const active = [...pending.values()].filter(e => e.expires > Date.now())
+    const count = active.length
 
-    return { count, generation }
+    if (receipt === undefined) {
+      return { count, generation }
+    }
+
+    let retry = false
+
+    for (const entry of active) {
+      retry = entry.alert.poll(token, receipt) || retry
+    }
+
+    return { count, generation, alert: count ? token | (retry ? 0x10000000 : 0) : 0 }
   }
 
   async function recheck(entry) {

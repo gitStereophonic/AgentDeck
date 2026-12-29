@@ -9,7 +9,7 @@ import { release } from './ota.mjs'
 const origin = 'http://127.0.0.1:8764'
 const headers = { 'X-AgentDeck': '1' }
 const statusVersions = new Map([
-  [6, 'ADQ4'], [7, 'ADQ5'], [11, 'ADQ6'], [15, 'ADQ7'], [17, 'ADQ8'], [19, 'ADQ9'], [26, 'ADQA']
+  [6, 'ADQ4'], [7, 'ADQ5'], [11, 'ADQ6'], [15, 'ADQ7'], [17, 'ADQ8'], [19, 'ADQ9'], [26, 'ADQA'], [29, 'ADQB']
 ])
 const reviewOps = [20, 21, 22, 23, 24, 25, 27, 28]
 const alphabet = Array.from({ length: 64 }, (_, i) => String.fromCharCode(1040 + i)).join('') + 'Ёё'
@@ -363,7 +363,7 @@ export function controlServer(key, allowed, handle = command, snapshot = null) {
         }
 
         const version = statusVersions.get(data[0])
-        const poll = snapshot && !audio.length && data.length === 1 && version
+        const poll = snapshot && !audio.length && version && data.length === (version === 'ADQB' ? 5 : 1)
 
         if (poll && (buffer.length || performance.now() - lastPoll < 500)) {
           endReason = 'poll_order'
@@ -378,7 +378,7 @@ export function controlServer(key, allowed, handle = command, snapshot = null) {
         }
 
         const paired = !audio.length && (data[0] === 13 || data[0] === 14)
-        const reply = await (paired ? requestClaude(data, key) : poll ? snapshot(version) : handle(data, audio, post, key))
+        const reply = await (paired ? requestClaude(data, key) : poll ? snapshot(version, data.subarray(1)) : handle(data, audio, post, key))
           .catch(error => {
             endReason = error?.name === 'TimeoutError' ? 'bridge_timeout' : 'bridge_error'
 

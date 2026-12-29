@@ -419,16 +419,24 @@ createServer(async (req, res) => {
     if (req.url === '/sessions' && req.headers['x-agentdeck'] === '1') {
       res.setHeader('Content-Type', 'application/json')
       const poll = req.headers['x-agentdeck-question-poll']
+      const ack = req.headers['x-agentdeck-alert']
+      const extended = typeof ack === 'string' && /^[0-9a-f]{8}$/.test(ack)
       const paired = typeof poll === 'string' && /^\d{13}$/.test(poll) && Math.abs(Date.now() - Number(poll)) < 5000 &&
-        await verifyDevice('/questions', poll, req.headers['x-agentdeck-proof'])
+        await verifyDevice('/questions', extended ? poll + ':' + ack : poll, req.headers['x-agentdeck-proof'])
       const lists = await sessions()
+      const fresh = paired && Math.abs(Date.now() - Number(poll)) < 5000
 
       if (approvalSummary) {
-        const { count, generation } = approvalSummary()
+        const receipt = extended ? Number.parseInt(ack, 16) : null
+        const { count, generation, alert } = approvalSummary(fresh ? receipt : undefined)
         res.setHeader('X-AgentDeck-Reviews', count + ',' + generation)
+
+        if (fresh && extended) {
+          res.setHeader('X-AgentDeck-Alert', String(alert))
+        }
       }
 
-      if (paired && Math.abs(Date.now() - Number(poll)) < 5000) {
+      if (fresh) {
         const keys = questions.poll((source, owner) => questionListed(lists, source, owner))
         res.setHeader('X-AgentDeck-Questions', keys.join(','))
       }
