@@ -16,8 +16,8 @@ mkdirSync(releases, { recursive: true, mode: 0o700 })
 // The signed OTA counter must stay ahead of all previously installed builds
 const series = { major: 1, first: 12 }
 const previous = latest()
-// Only advertise Codex command reviews on v1.12 or newer
-const version = Math.max(series.first + 12, previous + 1)
+// Stable session and cache lists ship with v1.13
+const version = Math.max(series.first + 13, previous + 1)
 const label = 'v' + series.major + '.' + (version - series.first)
 const tag = 'AgentDeck-ADV/' + String(version).padStart(9, '0') + ' ' + label
 
