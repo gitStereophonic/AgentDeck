@@ -913,7 +913,7 @@ void draw() {
 
       text(hint, 120, 120, TFT_YELLOW);
     } else if (approvals) {
-      text(String("Fn+A   Claude approvals   ") + approvals, 120, 120, TFT_YELLOW);
+      text(String("Fn+A   Approvals   ") + approvals, 120, 120, TFT_YELLOW);
     } else if (Ota::available()) {
       text("U  UPDATE AVAILABLE", 120, 120, TFT_YELLOW);
     } else if (!detail && Outbox::count()) {

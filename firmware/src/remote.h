@@ -6,9 +6,13 @@
 // Only the UI publishes receipts. The TLS worker reads one consistent word
 std::atomic<uint32_t> approvalReceipt{0};
 
-// Advertise one-time Bash reviews even when there is no alert to acknowledge
+// ADQB v4 advertises both command types even with no alert to acknowledge
 uint32_t approvalStatus() {
-  return approvalReceipt.load() | 0x80000000u;
+  constexpr uint32_t states[] = {5, 6, 7, 13, 14};
+  const uint32_t receipt = approvalReceipt.load();
+  const uint32_t sound = receipt >> 28;
+
+  return sound < 5 ? (states[sound] << 28) | (receipt & 0x0fffffffu) : 0;
 }
 
 // TCP and TLS can split a single frame across reads

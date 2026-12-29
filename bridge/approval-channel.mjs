@@ -148,6 +148,10 @@ async function serve(socket, queue, questions) {
     const source = { sessionId: request.sessionId, cwd: request.cwd, pid: peer.pid }
     const result = await step('bash_permission', () => queue.bash(source, request.input, signal), r => r.status)
     send({ result })
+  } else if (peer.role === 'codex' && request.op === 'confirm_command') {
+    const source = { sessionId: request.sessionId, cwd: request.cwd, turn: request.turn }
+    const result = await step('codex_permission', () => queue.codex(source, request.input, signal), r => r.status)
+    send({ result })
   } else if (request.op === 'ask' && ['question-hook', 'codex'].includes(peer.role)) {
     const source = {
       agent: peer.role === 'codex' ? 1 : 0, id: request.sessionId,
@@ -208,9 +212,9 @@ async function serve(socket, queue, questions) {
   }
 }
 
-export async function startApprovals(listAgents, questions) {
+export async function startApprovals(listAgents, questions, identifySession) {
   const queue = approvalQueue(listAgents, {
-    fitsDevice,
+    fitsDevice, identifySession,
     notify: (available, request, setRoute) => notifyCodex(folder, available, request, setRoute)
   })
   const path = join(await directory(true), process.pid + '.sock')

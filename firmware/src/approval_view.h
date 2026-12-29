@@ -4,9 +4,9 @@ namespace Reviews {
 enum Page { Closed, Loading, List, Reading, Confirm, Result, Outcome };
 Page page = Closed;
 Inbox::Transfer job;
-constexpr uint8_t testAction = 5, deleteAction = 6, fullAction = 7, bashAction = 8;
-const char* actions[] = {"", "commit", "push", "merge", "post", "test", "delete", "approve full", "bash"};
-const char* results[] = {"Unknown - check Claude", "Approved", "Declined", "Test only",
+constexpr uint8_t testAction = 5, deleteAction = 6, fullAction = 7, bashAction = 8, codexAction = 9;
+const char* actions[] = {"", "commit", "push", "merge", "post", "test", "delete", "approve full", "bash", "codex"};
+const char* results[] = {"Unknown - check Mac", "Approved", "Declined", "Test only",
                          "Expired or already answered", "Scope changed", "Cancelled",
                          "Still waiting for a decision", "Checking scope..."};
 const char* notice;
@@ -18,6 +18,7 @@ uint16_t offsets[96];
 uint8_t action;
 char label[33];
 bool displayed;
+bool readFull, canApprove;
 uint32_t listRevision, refreshAt;
 std::unique_ptr<uint8_t[]> previousList;
 bool refreshFailed;
@@ -28,6 +29,10 @@ struct LastDecision {
   char label[33];
   bool checkOnce;
 } last;
+
+bool isCommand() {
+  return action == bashAction || action == codexAction;
+}
 
 bool online() {
   return linked && WiFi.isConnected();
@@ -175,6 +180,7 @@ void glyph(uint8_t c, int x, int y, uint16_t color) {
 struct Summary {
   const uint8_t* body = job.data.get() + 21;
   int line = 0;
+  bool shortened = false;
 
   bool field(const char* name, int rows = 1, bool tail = false) {
     const int width = strlen(name);
@@ -215,6 +221,7 @@ struct Summary {
     rows = min(rows, 8 - line);
     const int limit = rows * 38 - width - 1;
     const bool clipped = end - start > limit;
+    shortened |= clipped;
     const int size = clipped ? limit - 3 : end - start;
     const int offset = clipped && tail ? end - size : start;
     const int chars = clipped ? limit : size;
@@ -240,6 +247,15 @@ struct Summary {
   void draw() {
     field("session");
 
+    if (action == codexAction) {
+      const bool directory = field("workdir", 2, true);
+      const bool command = field("command", 3);
+      const bool effects = field("description", 8);
+      canApprove = directory && command && effects && (readFull || !shortened);
+
+      return;
+    }
+
     if (!field("root", 1, true)) {
       field("cwd", 1, true);
     }
@@ -264,7 +280,7 @@ int layout(int pos, bool draw) {
   for (int line = 0; line < 8 && pos < length; line++) {
     const int y = 36 + line * 10;
     const bool field = !pos || body[pos - 1] == '\n';
-    const bool command = action == bashAction && pos >= commandStart && pos < commandEnd;
+    const bool command = isCommand() && pos >= commandStart && pos < commandEnd;
     bool key = field;
 
     if (draw && (field || command)) {
@@ -304,7 +320,7 @@ void update() {
     last = {};
 
     if (page == Outcome) {
-      finish("Check Claude for result");
+      finish("Check Mac for result");
     }
   }
 
@@ -341,7 +357,8 @@ void update() {
   if (op == Inbox::answerOp || op == Inbox::outcomeOp) {
     const int limit = op == Inbox::answerOp ? 6 : 8;
     const int status = data && job.size == 4 && data[3] <= limit ? data[3] : 0;
-    finish(last.action == bashAction && status == 1 ? "Bash allowed once" : results[status]);
+    finish(last.action == codexAction && status == 1 ? "Codex allowed once" :
+           last.action == bashAction && status == 1 ? "Bash allowed once" : results[status]);
 
     if (last.action && (op == Inbox::outcomeOp || !status)) {
       page = Outcome;
@@ -370,7 +387,7 @@ void update() {
     for (int i = 0; i < nextCount; i++) {
       const int code = data[20 + 49 * i];
 
-      if (code < 1 || code > bashAction) {
+      if (code < 1 || code > codexAction) {
         listFailure("Invalid action");
 
         return;
@@ -400,8 +417,8 @@ void update() {
     return;
   }
 
-  if (action == bashAction && !findCommand(data + 21)) {
-    finish("Invalid Bash preview");
+  if (isCommand() && !findCommand(data + 21)) {
+    finish("Invalid command preview");
 
     return;
   }
@@ -427,6 +444,8 @@ void update() {
   }
 
   page = Confirm;
+  canApprove = action != codexAction;
+  readFull = false;
   displayed = false;
 }
 
@@ -508,7 +527,7 @@ void key(Keyboard_Class& keys, const Keyboard_Class::KeysState& state) {
       displayed = false;
     } else if (!displayed || !online()) {
       return;
-    } else if (c == 'y' || c == 'Y') {
+    } else if (canApprove && (c == 'y' || c == 'Y')) {
       // Keep the full action visible and use the short name only on the wire
       fetch(Inbox::answerOp, job.data.get() + 4, action == fullAction ? "full" : actions[action]);
     } else if (c == 'n' || c == 'N') {
@@ -525,12 +544,17 @@ void draw() {
   if (page == Reading || page == Confirm) {
     const bool connected = online();
     const int seconds = max(0, int32_t(deadline - millis()) / 1000);
-    text(String("Claude / ") + actions[action], 68, 20, TFT_WHITE);
+    text(action == codexAction ? String("Codex / run") : String("Claude / ") + actions[action], 68, 20, TFT_WHITE);
     text(String(seconds) + "s", 218, 20, TFT_YELLOW);
 
     if (page == Reading) {
       text(String(part + 1) + "/" + pages, 154, 20, TFT_WHITE);
       layout(offsets[part], true);
+
+      if (part + 1 == pages) {
+        readFull = true;
+      }
+
       const char* hint = part + 1 == pages ? "< Back    Enter summary    Esc exit" :
         "Del summary   < > read   Enter next";
       text(hint, 120, 122, connected ? muted : TFT_YELLOW);
@@ -545,9 +569,14 @@ void draw() {
         return;
       }
 
-      box(0, 117, 80, 18, action == deleteAction ? 0x98c0 : 0x036b);
-      text(action == bashAction ? "Y run once" : action == deleteAction ? "Y delete" :
-           action == testAction ? "Y test" : "Y approve", 40, 122, TFT_WHITE);
+      if (canApprove) {
+        box(0, 117, 80, 18, action == deleteAction ? 0x98c0 : 0x036b);
+        text(isCommand() ? "Y run once" : action == deleteAction ? "Y delete" :
+             action == testAction ? "Y test" : "Y approve", 40, 122, TFT_WHITE);
+      } else {
+        text("Read first", 40, 122, TFT_YELLOW);
+      }
+
       text("N deny", 106, 122, TFT_WHITE);
       text("Enter full   Esc", 183, 122, muted);
     }
@@ -557,7 +586,7 @@ void draw() {
     return;
   }
 
-  text("CLAUDE APPROVALS", 120, 20, TFT_WHITE);
+  text("APPROVALS", 120, 20, TFT_WHITE);
 
   if (page == Loading) {
     text(job.request[0] == Inbox::answerOp ? "Sending decision..." :
@@ -603,7 +632,8 @@ void draw() {
     }
 
     const bool wide = row[16] == fullAction;
-    text(actions[row[16]], wide ? 42 : 29, y, TFT_YELLOW);
+    const bool codex = row[16] == codexAction;
+    text(codex ? "Codex" : actions[row[16]], wide ? 42 : 29, y, codex ? accent : TFT_YELLOW);
     caption(name, wide ? 159 : 146, y, wide ? 25 : 29, i == cursor ? tick / 2 : 0, TFT_WHITE);
   }
 

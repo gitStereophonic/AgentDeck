@@ -1,8 +1,10 @@
 import { randomUUID } from 'node:crypto'
+import { realpath, stat } from 'node:fs/promises'
 import { isDeepStrictEqual } from 'node:util'
 import { approvalGit, approvalGitFailure } from './git.mjs'
 import { alertToken, approvalAlert } from './approval-alerts.mjs'
 import { bashInput } from './bash-permission.mjs'
+import { projectTrust } from './approval-trust.mjs'
 import { diagnostic, diagnosticError, record, step } from './approval-diagnostics.mjs'
 
 const fields = new Map([
@@ -68,8 +70,35 @@ export function recheckUnavailable(reason) {
   return reason === 'sessions_unavailable' || reason === 'git_unavailable'
 }
 
+// ADQB reserves high nibbles 0..4 and 8..12 for older clients
+// The new values carry the same five sound states and all 28 token bits
+const codexReceipts = [5, 6, 7, 13, 14]
+
+export function codexInput(input) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    return false
+  }
+
+  const { workdir, command, description, ...extra } = input
+
+  return !Object.keys(extra).length && printable(workdir, 512) && workdir.startsWith('/') &&
+    printable(description, 512) && printable(command, 4000, true) &&
+    bashInput({ command, description }) && bashInput({ command: workdir })
+}
+
+async function directoryIdentity(path) {
+  if (await realpath(path) !== path) {
+    return null
+  }
+
+  const info = await stat(path, { bigint: true })
+
+  return info.isDirectory() ? String(info.dev) + '/' + info.ino : null
+}
+
 export function approvalQueue(listAgents, {
-  lifetime = approvalLifetime, git = approvalGit, notify, fitsDevice = () => true
+  lifetime = approvalLifetime, git = approvalGit, notify, fitsDevice = () => true,
+  identifySession, trust = projectTrust, directory = directoryIdentity
 } = {}) {
   const pending = new Map()
   const receipts = new Map()
@@ -78,6 +107,7 @@ export function approvalQueue(listAgents, {
   let token = 0
   let deviceUntil = 0
   let bashUntil = 0
+  let codexUntil = 0
 
   // Store only the last preview ticket and its outcome, never a proposal or a grant
   function remember(ticket, status) {
@@ -94,6 +124,32 @@ export function approvalQueue(listAgents, {
 
   async function snapshot(owner, proposal, rechecking = false) {
     const { sessionId, cwd, pid: requester } = owner
+
+    if (proposal.action === 'codex') {
+      if (!printable(cwd, 512) || !cwd.startsWith('/') || await trust(cwd) !== 'trusted') {
+        return { error: 'untrusted_project' }
+      }
+
+      const identity = await step('codex_session', () => identifySession({ agent: 1, id: sessionId, cwd }))
+        .catch(() => null)
+
+      if (!identity || identity.id !== sessionId || identity.cwd !== cwd || !printable(identity.session, 256) ||
+          !printable(identity.turn, 128) || (owner.turn && identity.turn !== owner.turn)) {
+        return { error: 'session_changed' }
+      }
+
+      const root = await directory(proposal.input.workdir).catch(() => null)
+
+      if (!root) {
+        return { error: 'invalid_workdir' }
+      }
+
+      const source = { sessionId, cwd, turn: identity.turn, root }
+      const view = { ...proposal, session: identity.session, sessionId, cwd }
+
+      return { source, view }
+    }
+
     const matches = await step('claude_sessions', async () => {
       const agents = await listAgents()
 
@@ -205,6 +261,19 @@ export function approvalQueue(listAgents, {
     return enqueue(source, { action: 'bash', input: structuredClone(input) }, signal, true)
   }
 
+  // A Codex decision belongs only to the original live tool call
+  function codex(source, input, signal) {
+    if (!codexInput(input)) {
+      return { status: 'invalid' }
+    }
+
+    if (performance.now() >= codexUntil) {
+      return { status: 'fallback' }
+    }
+
+    return enqueue(source, { action: 'codex', input: structuredClone(input) }, signal, true)
+  }
+
   function sendToMac(entry) {
     entry.route = notify ? null : 'shared'
 
@@ -254,6 +323,10 @@ export function approvalQueue(listAgents, {
   }
 
   function remainingConnection(entry) {
+    if (entry.proposal.action === 'codex') {
+      return codexUntil - performance.now()
+    }
+
     return (entry.deviceOnly ? bashUntil : deviceUntil) - performance.now()
   }
 
@@ -295,7 +368,7 @@ export function approvalQueue(listAgents, {
       return { status: initial.error, ...initial.details }
     }
 
-    if (deviceOnly && performance.now() >= bashUntil) {
+    if (deviceOnly && remainingConnection({ proposal, deviceOnly }) <= 0) {
       return { status: 'fallback' }
     }
 
@@ -400,10 +473,14 @@ export function approvalQueue(listAgents, {
       }
     }
 
+    const state = codexReceipts.indexOf(receipt >>> 28)
     deviceUntil = performance.now() + 10_000
-    bashUntil = receipt >>> 31 ? deviceUntil : 0
+    codexUntil = state >= 0 ? deviceUntil : 0
+    bashUntil = state >= 0 || receipt >>> 31 ? deviceUntil : 0
 
-    if (receipt !== null) {
+    if (state >= 0) {
+      receipt = (receipt & 0x0fffffff) | (state << 28)
+    } else if (receipt !== null) {
       receipt &= 0x7fffffff
     }
 
@@ -412,6 +489,11 @@ export function approvalQueue(listAgents, {
 
     for (const entry of active) {
       if (!entry.alert || !pending.has(entry.id)) {
+        continue
+      }
+
+      if (entry.deviceOnly && remainingConnection(entry) <= 0) {
+        watchConnection(entry)
         continue
       }
 
@@ -430,7 +512,7 @@ export function approvalQueue(listAgents, {
       return 'expired'
     }
 
-    if (entry.deviceOnly && (entry.signal.aborted || performance.now() >= bashUntil)) {
+    if (entry.deviceOnly && (entry.signal.aborted || remainingConnection(entry) <= 0)) {
       return 'device_unavailable'
     }
 
@@ -632,5 +714,5 @@ export function approvalQueue(listAgents, {
     }
   }
 
-  return { request, bash, list, noticeState, opened, review, summary, preview, answer, outcome }
+  return { request, bash, codex, list, noticeState, opened, review, summary, preview, answer, outcome }
 }
