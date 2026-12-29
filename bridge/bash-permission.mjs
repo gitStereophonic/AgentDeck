@@ -1,8 +1,10 @@
 import { record } from './approval-diagnostics.mjs'
+import { redactCacheText } from './cache-redaction.mjs'
+import { matchesCheckoutHead } from './git.mjs'
 
 // Reject the whole prompt when hiding part of the command would change its meaning
+const sensitiveWord = /(?:password|passwd|secret|token|authorization|api[-_]?key|private[-_]?key|access[-_]?key|bearer|cookie|credential|\.env\b|\.ssh\/|\.pem\b)/i
 const sensitive = [
-  /(?:password|passwd|secret|token|authorization|api[-_]?key|private[-_]?key|access[-_]?key|bearer|cookie|credential|\.env\b|\.ssh\/|\.pem\b)/i,
   /(?:^|\s)(?:-p|--(?:user|auth|data|key|password))(?:\s|=|$)/,
   /(?:[a-z]+:\/\/[^\s/]*@|-----BEGIN |\b(?:gh[pousr]_|github_pat_|sk-|xox[baprs]-|AKIA)[\w-]+)/i,
   /(?:^|[\s;])(?:env\s+)?[A-Za-z_]\w*=[^\s]+/,
@@ -14,7 +16,44 @@ const jsonHeader = /(?:^|\s)(?:-H +|--header(?: +|=))(["'])(?:Content-Type|conte
 const headerFlag = /(?:^|[\s;|&()])["']?(?:-H|--header(?=[\s"'=]|$))/
 const codexHeader = /(?:^|\s)(?:-H|--header)(?:\s|=|$)/
 
-function rejection(input, allowJsonHeader) {
+const pinnedHead = /^H=([a-f0-9]{40}(?:[a-f0-9]{24})?) +&&[ \n]+(?=\S)/
+
+// Only relax the keyword check inside a single, closed, non-expanding PR body
+function literalPrBody(command) {
+  const at = command.indexOf('<<')
+
+  if (at < 0 || at !== command.lastIndexOf('<<')) {
+    return false
+  }
+
+  const marker = /^<< *(['"])([A-Za-z_]\w{0,63})\1 *\n/.exec(command.slice(at))
+  const line = command.slice(0, at).replaceAll('\\\n', ' ').split(/\n|&&|;/).at(-1).trim().replace(/ +/g, ' ')
+
+  if (!marker || !/^gh pr create (?:[^&|<>]* )?--body-file -$/.test(line)) {
+    return false
+  }
+
+  const start = at + marker[0].length
+  const end = (command + '\n').indexOf('\n' + marker[2] + '\n', start - 1)
+
+  if (end < start || sensitiveWord.test(command.slice(0, start)) || sensitiveWord.test(command.slice(end))) {
+    return false
+  }
+
+  const body = command.slice(start, end)
+
+  if (redactCacheText(body) !== body) {
+    return false
+  }
+
+  const prose = body.replace(/^#{1,6} +(?:Passwords|Tokens) *$/gim, '')
+    .replace(/^[-*] +(?:Tokens|Passwords)(?= +(?:through|via) +\w)/gim, '')
+    .replace(/\b[A-Z][A-Z0-9_]*_(?:PASSWORD|TOKEN)_FILE\b(?=\x60?(?:[.,;)]| *$))/gm, '')
+
+  return !sensitiveWord.test(prose)
+}
+
+function rejection(input, claude, pin) {
   if (!input || typeof input !== 'object' || Array.isArray(input) ||
       Object.keys(input).some(key => !['command', 'description', 'timeout', 'run_in_background'].includes(key))) {
     return 'invalid_input'
@@ -22,10 +61,14 @@ function rejection(input, allowJsonHeader) {
 
   const { command, description, timeout, run_in_background: background } = input
 
-  if (typeof command !== 'string' || !command.trim() || command.length > 4000 ||
+  if (typeof command !== 'string' || !command.trim() ||
       (description !== undefined && (typeof description !== 'string' || description.length > 512)) ||
       (timeout !== undefined && (!Number.isSafeInteger(timeout) || timeout <= 0))) {
     return 'invalid_input'
+  }
+
+  if (command.length > (claude ? 12032 : 4000)) {
+    return 'command_too_large'
   }
 
   if (background !== undefined && background !== false) {
@@ -38,7 +81,7 @@ function rejection(input, allowJsonHeader) {
     return 'unsupported_characters'
   }
 
-  const blockedHeader = allowJsonHeader
+  const blockedHeader = claude
     ? headerFlag.test(command.replace(jsonHeader, ' ')) || headerFlag.test(description ?? '')
     : codexHeader.test(text)
 
@@ -46,11 +89,35 @@ function rejection(input, allowJsonHeader) {
     return 'header'
   }
 
-  return sensitive.some(pattern => pattern.test(text)) ? 'sensitive' : null
+  const checked = pin ? text.slice(pin[0].length) : text
+
+  if (sensitive.some(pattern => pattern.test(checked)) || sensitiveWord.test(description ?? '')) {
+    return 'sensitive'
+  }
+
+  if (sensitiveWord.test(command) && (!claude || !literalPrBody(command))) {
+    return 'sensitive'
+  }
+
+  return null
 }
 
 export function bashInput(input, { allowJsonHeader = true } = {}) {
   return rejection(input, allowJsonHeader) === null
+}
+
+// Check the literal revision locally before sending and again on each Bridge snapshot
+export async function bashRejection(input, cwd) {
+  const pin = typeof input?.command === 'string' && pinnedHead.exec(input.command)
+  const reason = rejection(input, true, pin)
+
+  if (reason || !pin) {
+    return reason
+  }
+
+  const matches = await matchesCheckoutHead(cwd, pin[1]).catch(() => false)
+
+  return matches ? null : 'revision_unverified'
 }
 
 export async function bashPermission(event, call, signal) {
@@ -58,15 +125,15 @@ export async function bashPermission(event, call, signal) {
     return record('bash_hook', 'unexpected_event')
   }
 
-  const reason = event.agent_id ? 'subagent' : rejection(event.tool_input, true)
+  const { session_id: sessionId, cwd } = event
+  const input = structuredClone(event.tool_input)
+  const reason = event.agent_id ? 'subagent' : await bashRejection(input, cwd)
 
-  if (reason) {
-    return record('bash_hook', reason)
+  if (reason || signal.aborted) {
+    return record('bash_hook', reason ?? 'cancelled')
   }
 
-  const result = await call({
-    op: 'bash', sessionId: event.session_id, cwd: event.cwd, input: event.tool_input
-  }, signal)
+  const result = await call({ op: 'bash', sessionId, cwd, input }, signal)
 
   if (signal.aborted || result?.action !== 'bash' || !['approved', 'declined'].includes(result.status)) {
     return record('bash_hook', signal.aborted ? 'cancelled' : 'bridge_fallback')

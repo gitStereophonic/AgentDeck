@@ -260,6 +260,78 @@ test('only a literal JSON type is eligible for the Claude header exception', asy
   assert.equal(queue.summary().count, 0)
 })
 
+test('long Claude commands reach ADV in full or stay on Mac without granting permission', async t => {
+  const { queue, agents: [agent], signal, notify } = setup(t)
+  queue.summary(0x50000000)
+  const call = request => queue.bash(agent, request.input, signal)
+  const command = 'printf "sample line"\n'.repeat(400)
+  const event = permission(agent, { command })
+  assert.equal(codexInput({ command, workdir: '/demo', description: 'Example' }), false)
+  const job = bashPermission(event, call, signal)
+  await flush()
+  const [item] = queue.list(true)
+  assert.ok(item)
+  const { body, ticket } = await preview(queue, item.id)
+  assert.ok(body.split('\n').includes('command ' + JSON.stringify(command)))
+  assert.equal(await answer(queue, ticket, 'bash'), resultCodes.approved)
+  assert.deepEqual((await job).hookSpecificOutput.decision, { behavior: 'allow' })
+  assert.equal(await answer(queue, ticket, 'bash'), resultCodes.expired)
+
+  const escaped = permission(agent, { command: '"'.repeat(6500) })
+  assert.equal(await bashPermission(escaped, call, signal), undefined)
+  assert.equal(await bashPermission(permission(agent, { command: 'a '.repeat(6100) }), assert.fail, signal), undefined)
+  assert.equal(queue.summary().count, 0)
+  assert.equal(notify.mock.callCount(), 0)
+  const logs = JSON.stringify(console.error.mock.calls.map(call => call.arguments))
+  assert.match(logs, /route.*adv_preview_too_large/)
+  assert.match(logs, /bash_hook.*command_too_large/)
+  assert.doesNotMatch(logs, /sample line/)
+})
+
+test('only literal PR body documentation can mention credential labels', async t => {
+  const { queue, agents: [agent], signal } = setup(t)
+  queue.summary(0x50000000)
+  const prefix = 'gh pr create --title "Demo" --body-file - '
+  const body = '## Passwords\n- Tokens through CLI\nUse \x60APP_PASSWORD_FILE\x60.'
+  const command = prefix + "<<'BODY'\n" + body + '\nBODY'
+  assert.equal(bashInput({ command }), true)
+  assert.equal(codexInput({ command, workdir: '/demo', description: 'Demo' }), false)
+
+  for (const input of [{ command: command.replace("'BODY'", 'BODY') },
+    { command: command.replace(prefix, 'cat ') }, { command: command.slice(0, -5) },
+    { command: command.replace('## Passwords', 'BODY\n## Passwords') },
+    { command: command + '\ncat <<\'EOF\'\nHello\nEOF' },
+    { command: command + '\n## Passwords' }, { command, description: '## Passwords' },
+    { command: command.replace('Demo', 'token') }, { command: command + '\ncat .env' },
+    ...['## Passwords: private-value', 'password private-value', '- Tokens: private-value',
+      'APP_PASSWORD_FILE=private-value', 'APP_PASSWORD_FILE : private-value', 'X=private-value',
+      'Bearer private-value', 'ghp_example', 'A'.repeat(48), 'https://user:pass@example.org']
+      .map(line => ({ command: command.replace('\nBODY', '\n' + line + '\nBODY') }))]) {
+    assert.equal(await bashPermission(permission(agent, input), assert.fail, signal), undefined)
+    assert.equal((await queue.bash(agent, input, signal)).status, 'fallback')
+  }
+
+  assert.equal(queue.summary().count, 0)
+})
+
+test('an unverified H assignment never leaves the hook or opens a Bridge preview', async t => {
+  const { queue, agents: [agent], signal } = setup(t)
+  queue.summary(0x50000000)
+  const sha = 'a'.repeat(40)
+
+  for (const prefix of ['H=' + sha.slice(1), 'H=' + sha + 'a', 'H=$(example)',
+    'OTHER=' + sha, 'env H=' + sha, 'H=' + sha + ' && X=private-value']) {
+    const input = { command: prefix + ' && printf ok' }
+    assert.equal(await bashPermission(permission(agent, input), assert.fail, signal), undefined)
+    assert.equal((await queue.bash(agent, input, signal)).status, 'fallback')
+  }
+
+  assert.equal(queue.summary().count, 0)
+  const logs = JSON.stringify(console.error.mock.calls.map(call => call.arguments))
+  assert.match(logs, /bash_hook.*sensitive/)
+  assert.doesNotMatch(logs, /aaaaaaa|private-value/)
+})
+
 test('Bash falls back to Claude without a decision on a missing or disconnected ADV', async t => {
   const { queue, agents: [agent], signal } = setup(t)
   const event = permission(agent, { command: jsonCommand })

@@ -3,7 +3,7 @@ import { realpath, stat } from 'node:fs/promises'
 import { isDeepStrictEqual } from 'node:util'
 import { acceptsWorktree, approvalGit, approvalGitFailure } from './git.mjs'
 import { alertToken, approvalAlert } from './approval-alerts.mjs'
-import { bashInput } from './bash-permission.mjs'
+import { bashInput, bashRejection } from './bash-permission.mjs'
 import { projectTrust } from './approval-trust.mjs'
 import { diagnostic, diagnosticError, record, step } from './approval-diagnostics.mjs'
 
@@ -207,7 +207,15 @@ export function approvalQueue(listAgents, {
 
     let checkout = null
 
-    if (proposal.action !== 'test' && proposal.action !== 'bash') {
+    if (proposal.action === 'bash') {
+      const reason = await bashRejection(proposal.input, cwd)
+
+      if (reason) {
+        record('bash_route', reason)
+
+        return { error: rechecking ? 'scope_changed' : 'fallback' }
+      }
+    } else if (proposal.action !== 'test') {
       try {
         const { registration, ...scope } = await step('git_scope', () => git(cwd, proposal))
         checkout = scope
@@ -225,7 +233,8 @@ export function approvalQueue(listAgents, {
     const serialized = JSON.stringify(view)
     const largeDiff = proposal.action === 'merge' || proposal.action === 'approve full'
 
-    if (!printable(view.session, 256) || (!largeDiff && serialized.length > 8000)) {
+    // Bash is device-only and must fit the complete encoded preview in fitsDevice
+    if (!printable(view.session, 256) || (!largeDiff && proposal.action !== 'bash' && serialized.length > 8000)) {
       return { error: 'invalid_preview' }
     }
 
@@ -283,12 +292,6 @@ export function approvalQueue(listAgents, {
 
   // Only the authenticated PermissionRequest hook can enter this path
   function bash(source, input, signal) {
-    if (!bashInput(input)) {
-      record('bash_route', 'invalid_input')
-
-      return { status: 'fallback' }
-    }
-
     if (performance.now() >= bashUntil) {
       record('bash_route', 'adv_unavailable')
 

@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { test } from 'node:test'
 import { approvalQueue } from './approvals.mjs'
+import { bashPermission } from './bash-permission.mjs'
 import { deviceApproval, fitsDevice } from './device-approvals.mjs'
 import { approvalGit, approvalGitFailure } from './git.mjs'
 
@@ -47,6 +48,77 @@ test('Git approvals in a workspace with nested repositories', async t => {
   git(repo, 'add', 'example.txt')
   git(root, 'init', '-q', sibling)
   git(cwd, 'init', '-q', 'another')
+
+  await t.test('a long Bash heredoc is bound to the session HEAD through the final decision', async t => {
+    t.mock.method(console, 'error', () => {})
+    const head = git(repo, 'rev-parse', 'HEAD')
+    const prefix = 'H=' + head + ' && test "$(git rev-parse HEAD)" = "$H" && ' +
+      'gh pr create --title "Sample" --body-file - <<\'EOF\'\n## Passwords\n- Tokens through CLI\nAPP_PASSWORD_FILE\n'
+    const body = 'Example change for review '.repeat(5).slice(0, 100) + '\n'
+    const command = (prefix + body.repeat(37)).padEnd(4512, ' ') + '\nEOF'
+    assert.equal(command.length, 4516)
+    assert.equal(command.split('\n').length, 43)
+    const source = { ...agent, cwd: repo }
+    const event = { hook_event_name: 'PermissionRequest', tool_name: 'Bash', session_id: source.sessionId,
+      cwd: repo, tool_input: { command } }
+    const signal = AbortSignal.timeout(5000)
+    let ready
+    const queue = approvalQueue(async () => [source], {
+      fitsDevice: view => {
+        ready.resolve()
+
+        return fitsDevice(view)
+      }
+    })
+    queue.summary(0x50000000)
+    const call = request => queue.bash(source, request.input, signal)
+
+    for (const input of [{ command: command.replace(head, '0'.repeat(head.length)) },
+      { command: command + '\nX=private-value' }, { command, description: 'token private-value' },
+      { command: command + '\nprintf ok -H "X-Custom: private-value"' }]) {
+      assert.equal(await bashPermission({ ...event, tool_input: input }, assert.fail, signal), undefined)
+      assert.equal((await queue.bash(source, input, signal)).status, 'fallback')
+    }
+
+    const logs = JSON.stringify(console.error.mock.calls.map(call => call.arguments))
+    assert.match(logs, /bash_hook.*revision_unverified/)
+    assert.match(logs, /bash_route.*revision_unverified/)
+    assert.doesNotMatch(logs, /private-value|Example change/)
+    assert.equal(logs.includes(head), false)
+
+    async function open() {
+      ready = Promise.withResolvers()
+      const job = bashPermission(event, call, signal)
+      await Promise.race([ready.promise, job])
+      const [item] = queue.list(true)
+      assert.ok(item)
+      const request = Buffer.concat([Buffer.from([21]), Buffer.from(item.id.replaceAll('-', ''), 'hex')])
+      const frame = await deviceApproval(queue, request)
+      assert.equal(frame[3], 8)
+      assert.ok(frame.subarray(21).toString('latin1').split('\n').includes('command ' + JSON.stringify(command)))
+      const reply = Buffer.alloc(24)
+      reply[0] = 22
+      frame.copy(reply, 1, 4, 20)
+      reply.write('bash', 17)
+
+      return { reply, job }
+    }
+
+    const first = await open()
+    assert.equal((await deviceApproval(queue, first.reply))[3], 1)
+    assert.deepEqual((await first.job).hookSpecificOutput.decision, { behavior: 'allow' })
+    assert.equal((await deviceApproval(queue, first.reply))[3], 4)
+    const { reply, job } = await open()
+    git(repo, 'symbolic-ref', 'HEAD', 'refs/heads/unborn')
+
+    try {
+      assert.equal((await deviceApproval(queue, reply))[3], 5)
+      assert.equal(await job, undefined)
+      assert.equal(queue.summary().count, 0)
+    } finally {
+      git(repo, 'symbolic-ref', 'HEAD', 'refs/heads/fixture')
+    }
+  })
 
   await t.test('uses the explicit root and its index without guessing a repository', async () => {
     await reject(cwd, undefined, 'checkout_missing')

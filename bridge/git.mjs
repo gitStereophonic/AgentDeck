@@ -26,6 +26,16 @@ async function git(cwd, ...args) {
   return stdout
 }
 
+export async function matchesCheckoutHead(cwd, revision) {
+  if (typeof cwd !== 'string' || !isAbsolute(cwd)) {
+    return false
+  }
+
+  const head = await git(cwd, 'rev-parse', '--verify', '--quiet', 'HEAD^{commit}')
+
+  return head.trimEnd() === revision
+}
+
 async function locate(cwd) {
   if (typeof cwd !== 'string' || !isAbsolute(cwd) || cwd.includes('\0')) {
     return null
