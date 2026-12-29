@@ -1,6 +1,7 @@
 #pragma once
 
 #include <memory>
+#include "alert_sounds.h"
 
 namespace SoundFiles {
 constexpr int maxFiles = 16, width = 25;
@@ -9,7 +10,11 @@ using Name = char[width];
 enum Event : uint8_t { Attention, Completion, Error };
 
 struct Choices {
-  Name names[2][3] = {{"", "", "-"}, {"-", "", "-"}};
+  Name names[3][3] = {{"", "", "-"}, {"-", "", "-"}, {"", "", ""}};
+
+  Name& at(int row) {
+    return names[row / 3][row % 3];
+  }
 };
 
 bool valid(const char* name) {
