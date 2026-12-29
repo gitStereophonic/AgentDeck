@@ -11,7 +11,7 @@ import { claudeContext, codexContext } from './context.mjs'
 import { verifyDevice } from './paired.mjs'
 import { address, closeClaude, deliver } from './delivery.mjs'
 import { startWhisper, transcribe } from './dictation.mjs'
-import { withGit } from './git.mjs'
+import { deviceGit, withGit } from './git.mjs'
 import { inbox, sessionHistory } from './inbox.mjs'
 import { screenTargets } from './screen.mjs'
 import { attachable } from './attach.mjs'
@@ -444,6 +444,22 @@ createServer(async (req, res) => {
       }
 
       return res.end(JSON.stringify(lists))
+    }
+
+    const git = /^\/git\/([01])\/([a-f0-9]{16})$/.exec(req.url)
+
+    if (git) {
+      const stamp = req.headers['x-agentdeck-time']
+
+      if (req.headers['x-agentdeck'] !== '1' || typeof stamp !== 'string' ||
+          !/^\d{13}$/.test(stamp) || Math.abs(Date.now() - Number(stamp)) >= 5000 ||
+          !await verifyDevice(req.url, stamp, req.headers['x-agentdeck-proof'])) {
+        return res.writeHead(403).end()
+      }
+
+      res.setHeader('Content-Type', 'application/json')
+
+      return res.end(JSON.stringify(deviceGit(await sessions(), Number(git[1]), git[2])))
     }
 
     const history = /^\/history\/([01])\/([a-f0-9]{16})$/.exec(req.url)
