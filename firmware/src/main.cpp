@@ -5,6 +5,7 @@
 #include <mbedtls/gcm.h>
 #include <pair.h>
 #include <shortcuts.h>
+#include "battery_level.h"
 
 M5Canvas screen(&M5Cardputer.Display);
 WiFiUDP udp;
@@ -769,7 +770,14 @@ void draw() {
   text("AGENT DECK",39,4);
   const char* status = !WiFi.isConnected() ? "NO WIFI" : !linked ? "FIND MAC" : Remote::active ? "REMOTE" : "LOCAL";
   text(status, 121, 4, !linked ? TFT_YELLOW : Remote::active ? 0x67df : colors[1]);
-  text(String(M5Cardputer.Power.getBatteryLevel())+"%",215,4,colors[1]);
+  static BatteryLevel battery;
+  const uint32_t now = millis();
+
+  if (battery.due(now)) {
+    battery.sample(now, M5Cardputer.Power.getBatteryLevel());
+  }
+
+  text(battery.value() < 0 ? String("--%") : String(battery.value()) + "%", 215, 4, colors[1]);
 
   if (linked) {
     const int waiting = Inbox::waiting();
