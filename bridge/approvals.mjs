@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { approvalGit, approvalGitFailure } from './git.mjs'
 import { alertToken, approvalAlert } from './approval-alerts.mjs'
+import { bashInput } from './bash-permission.mjs'
 import { diagnostic, diagnosticError, record, step } from './approval-diagnostics.mjs'
 
 const fields = new Map([
@@ -72,6 +73,7 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
   const receipts = new Map()
   let generation = 0
   let token = 0
+  let bashUntil = 0
 
   // Store only the last preview ticket and its outcome, never a proposal or a grant
   function remember(ticket, status) {
@@ -116,7 +118,7 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
 
     let checkout = null
 
-    if (proposal.action !== 'test') {
+    if (proposal.action !== 'test' && proposal.action !== 'bash') {
       try {
         const { registration, ...scope } = await step('git_scope', () => git(cwd, proposal))
         checkout = scope
@@ -144,6 +146,7 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
     }
 
     clearTimeout(entry.timer)
+    clearTimeout(entry.connectionTimer)
     entry.alert.close()
     entry.signal.removeEventListener('abort', entry.cancel)
 
@@ -170,6 +173,29 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
       return { status: 'invalid' }
     }
 
+    return enqueue(source, proposal, signal, false)
+  }
+
+  // Only the authenticated PermissionRequest hook can enter this path
+  function bash(source, input, signal) {
+    if (!bashInput(input) || performance.now() >= bashUntil) {
+      return { status: 'fallback' }
+    }
+
+    return enqueue(source, { action: 'bash', input: structuredClone(input) }, signal, true)
+  }
+
+  function watchConnection(entry) {
+    const remaining = bashUntil - performance.now()
+
+    if (remaining <= 0) {
+      finish(entry, 'fallback')
+    } else {
+      entry.connectionTimer = setTimeout(() => watchConnection(entry), remaining)
+    }
+  }
+
+  async function enqueue(source, proposal, signal, deviceOnly) {
     if (typeof source?.sessionId !== 'string' ||
         !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(source.sessionId)) {
       return { status: 'invalid_session' }
@@ -186,6 +212,10 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
       return { status: initial.error, ...initial.details }
     }
 
+    if (deviceOnly && performance.now() >= bashUntil) {
+      return { status: 'fallback' }
+    }
+
     if ([...pending.values()].some(item => item.source.sessionId === source.sessionId)) {
       return { status: 'already_pending' }
     }
@@ -194,20 +224,24 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
       return { status: 'queue_full' }
     }
 
+    const ttl = deviceOnly ? Math.min(lifetime, 120_000) : lifetime
+
     return new Promise(resolve => {
       const entry = {
         id: randomUUID(), ...initial, proposal, signal, resolve, round: Promise.withResolvers(),
-        expires: Date.now() + lifetime, route: notify ? null : 'shared', alert: approvalAlert()
+        expires: Date.now() + ttl, route: notify ? null : 'shared', alert: approvalAlert(), deviceOnly
       }
       entry.cancel = () => finish(entry, 'cancelled')
-      entry.timer = setTimeout(() => finish(entry, 'expired'), lifetime)
+      entry.timer = setTimeout(() => finish(entry, 'expired'), ttl)
       signal.addEventListener('abort', entry.cancel, { once: true })
       pending.set(entry.id, entry)
       record('queue', 'pending')
       generation = (generation + 1) & 255
       token = alertToken(token)
 
-      if (notify) {
+      if (deviceOnly) {
+        watchConnection(entry)
+      } else if (notify) {
         const available = () => pending.has(entry.id) && !entry.reviewing && !entry.deciding &&
           Date.now() < entry.expires
         // A failed or delayed notification must never decide or resubmit the request
@@ -229,7 +263,7 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
   function list(device = false, id) {
     return [...pending.values()].filter(entry =>
       !entry.deciding && entry.expires > Date.now() &&
-      (device || (!entry.reviewing && (id === undefined ? entry.route === 'shared' : entry.id === id))))
+      (device || (!entry.deviceOnly && !entry.reviewing && (id === undefined ? entry.route === 'shared' : entry.id === id))))
       .map(entry => {
         const { expires, view } = entry
 
@@ -250,6 +284,12 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
       return { count, generation }
     }
 
+    // The capability bit is covered by the device poll proof on both transports
+    if (receipt !== null) {
+      bashUntil = receipt >>> 31 ? performance.now() + 10000 : 0
+      receipt &= 0x7fffffff
+    }
+
     let retry = false
 
     for (const entry of active) {
@@ -265,6 +305,10 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
 
     if (pending.get(entry.id) !== entry || Date.now() >= entry.expires) {
       return 'expired'
+    }
+
+    if (entry.deviceOnly && (entry.signal.aborted || performance.now() >= bashUntil)) {
+      return 'device_unavailable'
     }
 
     if (now.error) {
@@ -382,6 +426,10 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
   async function review(id, ask, signal) {
     const entry = pending.get(id)
 
+    if (entry?.deviceOnly) {
+      return 'unavailable'
+    }
+
     if (entry?.reviewing) {
       return 'review_in_progress'
     }
@@ -452,5 +500,5 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
     }
   }
 
-  return { request, list, review, summary, preview, answer, outcome }
+  return { request, bash, list, review, summary, preview, answer, outcome }
 }
