@@ -5,17 +5,18 @@ enum Field { Brightness, Timeout, Wake, Profile, CodexVolume, ClaudeVolume, Appr
 enum Mode { Normal, Silent, Night };
 constexpr uint16_t seconds[] = {15, 30, 60, 120, 300, 0};
 constexpr uint8_t upper[] = {10, 5, 1, 2, 10, 10, 10};
-constexpr char storageKey[] = "panel-v3";
-constexpr int approvalPreview = 6;
+constexpr char storageKey[] = "panel-v4";
+template<int N>
 struct LegacyPanel {
-  uint8_t fields[6];
-  SoundFiles::Choices sounds;
+  uint8_t fields[N];
+  SoundFiles::Name names[2][3];
 };
 struct Panel {
   uint8_t fields[Fields];
   SoundFiles::Choices sounds;
 };
-static_assert(sizeof(LegacyPanel) == 156 && sizeof(Panel) == 157, "Migrate existing NVS panels first");
+static_assert(sizeof(LegacyPanel<6>) == 156 && sizeof(LegacyPanel<Fields>) == 157 &&
+              sizeof(Panel) == 232, "Migrate existing NVS panels first");
 SoundFiles::Choices sounds, soundDraft;
 uint8_t saved[Fields] = {6, 2, 1, Normal, 5, 5, 8};
 uint8_t draft[Fields];
@@ -39,18 +40,21 @@ void begin() {
   migrate = !readPanel(storageKey, panel);
 
   if (migrate) {
-    LegacyPanel old = {};
+    LegacyPanel<Fields> v3 = {};
+    LegacyPanel<6> v2 = {};
+    panel.fields[ApprovalVolume] = saved[ApprovalVolume];
 
-    if (readPanel("panel-v2", old)) {
-      panel.sounds = old.sounds;
-    } else if (readPanel("panel-v1", old.fields)) {
-      panel.sounds = sounds;
+    if (readPanel("panel-v3", v3)) {
+      memcpy(panel.fields, v3.fields, sizeof(v3.fields));
+      memcpy(panel.sounds.names, v3.names, sizeof(v3.names));
+    } else if (readPanel("panel-v2", v2)) {
+      memcpy(panel.fields, v2.fields, sizeof(v2.fields));
+      memcpy(panel.sounds.names, v2.names, sizeof(v2.names));
+    } else if (readPanel("panel-v1", v2.fields)) {
+      memcpy(panel.fields, v2.fields, sizeof(v2.fields));
     } else {
       return;
     }
-
-    memcpy(panel.fields, old.fields, sizeof(old.fields));
-    panel.fields[ApprovalVolume] = saved[ApprovalVolume];
   }
 
   for (int i = 0; i < Fields; ++i) {
@@ -63,17 +67,20 @@ void begin() {
     }
   }
 
-  for (int agent = 0; agent < 2; ++agent) {
-    for (int kind = 0; kind < 3; ++kind) {
-      const auto& file = panel.sounds.names[agent][kind];
+  for (int row = 0; row < AlertSounds::Count; ++row) {
+    const auto& file = panel.sounds.at(row);
 
-      if (!*file || !strncmp(file, "-", sizeof(file)) || SoundFiles::valid(file)) {
-        memcpy(sounds.names[agent][kind], file, sizeof(file));
-      } else {
-        migrate = true;
-      }
+    if (!*file || !strncmp(file, "-", sizeof(file)) || SoundFiles::valid(file) ||
+        (memchr(file, 0, sizeof(file)) && SoundLibrary::index(file) >= 0)) {
+      memcpy(sounds.at(row), file, sizeof(file));
+    } else {
+      migrate = true;
     }
   }
+}
+
+Field channel(int row) {
+  return row >= AlertSounds::Approval ? ApprovalVolume : row < 3 ? ClaudeVolume : CodexVolume;
 }
 
 uint8_t level(Field field) {
@@ -196,7 +203,7 @@ void key(Keyboard_Class& keys, const Keyboard_Class::KeysState& state) {
     const int step = c == ',' ? -1 : 1;
     draft[cursor] = constrain(draft[cursor] + step, cursor == Brightness ? 1 : 0, int(upper[cursor]));
   } else if (state.space && cursor >= CodexVolume && shown(cursor)) {
-    preview = cursor == ApprovalVolume ? approvalPreview :
+    preview = cursor == ApprovalVolume ? AlertSounds::Approval :
       (cursor == CodexVolume ? 3 : 0) + SoundFiles::Completion;
   }
 }

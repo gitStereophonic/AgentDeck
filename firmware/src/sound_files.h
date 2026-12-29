@@ -1,15 +1,28 @@
 #pragma once
 
 #include <memory>
+#include "alert_sounds.h"
+#include "sound_library.h"
+#include <sound_bank.h>
+
+namespace SoundLibrary {
+constexpr int count = sizeof(bank) / sizeof(bank[0]);
+
+inline int index(const char* id) {
+  return find(bank, id);
+}
+}
 
 namespace SoundFiles {
-constexpr int maxFiles = 16, width = 25;
 constexpr char folder[] = "/ADSOUNDS";
-using Name = char[width];
 enum Event : uint8_t { Attention, Completion, Error };
 
 struct Choices {
-  Name names[2][3] = {{"", "", "-"}, {"-", "", "-"}};
+  Name names[3][3] = {{"", "", "-"}, {"-", "", "-"}, {"", "", ""}};
+
+  Name& at(int row) {
+    return names[row / 3][row % 3];
+  }
 };
 
 bool valid(const char* name) {
@@ -30,12 +43,11 @@ bool valid(const char* name) {
 
   return true;
 }
+}
 
-struct Catalog {
-  Name files[maxFiles];
-  int count;
-};
+#include "sound_install.h"
 
+namespace SoundFiles {
 struct Clip {
   std::unique_ptr<int16_t[]> samples;
   int length;
@@ -182,6 +194,10 @@ void serviceCard() {
   Job queued = Queued;
 
   if (!job.compare_exchange_strong(queued, Running)) {
+    if (queued == Idle && SoundLibrary::installPack) {
+      SoundPack::service();
+    }
+
     return;
   }
 

@@ -1,7 +1,5 @@
 #pragma once
 
-#include <cmath>
-
 namespace Alerts {
 uint32_t updates;
 enum AgentId { Claude, Codex };
@@ -92,7 +90,8 @@ struct Watch {
       }
     }
 
-    pendingQuestions = Settings::level(Settings::ApprovalVolume) ? nextQuestions : 0;
+    pendingQuestions = Settings::level(Settings::ApprovalVolume) &&
+      strcmp(Settings::sounds.at(AlertSounds::Question), "-") ? nextQuestions : 0;
     questionReady = pendingQuestions != 0;
 
     if (notify) {
@@ -121,35 +120,23 @@ void observe(const Agent (&sessions)[2], bool continuous) {
   }
 }
 
-// A new generation can replace an answered request without changing the count
-struct ApprovalAlert {
+struct ApprovalAlert : AlertSounds::Queue {
   enum Sound : uint32_t { Deferred = 1, Queued, Muted, Failed };
-  uint8_t count = 255, generation = 0;
-  uint32_t last = 0, token = 0, revision = 0;
-  bool pending = false, retry = false;
 
   void report(Sound sound) {
     approvalReceipt.store(token ? token | (sound << 28) : 0);
   }
 
   void observe(uint8_t total, uint8_t sequence, uint32_t alert) {
-    const uint32_t next = alert & 0x0fffffffu;
-    const bool resend = alert & 0x10000000u;
-    const bool fresh = !count || count > 16 || generation != sequence || total > count || next != token;
-
-    if (total != count || generation != sequence || next != token) {
-      revision++;
-    }
-
-    count = total;
-    generation = sequence;
-    token = next;
+    const auto row = Queue::observe(total, sequence, alert, !approvalReceipt.load(), millis());
 
     if (!count || count > 16) {
-      pending = false;
-      retry = false;
       approvalReceipt.store(0);
 
+      return;
+    }
+
+    if (row == AlertSounds::None) {
       return;
     }
 
@@ -157,48 +144,14 @@ struct ApprovalAlert {
       updates++;
     }
 
-    // Only a new status packet can schedule a reminder for a still-open queue
-    const uint32_t now = millis();
-
-    // A missed return packet should repeat the receipt, never a queued tone
-    if (fresh || retry || (resend && !approvalReceipt.load()) || now - last >= 60000u) {
-      pending = Settings::level(Settings::ApprovalVolume) != 0;
-      report(pending ? Deferred : Muted);
-      retry = false;
-      last = now;
+    if (!Settings::level(Settings::ApprovalVolume) || !strcmp(Settings::sounds.at(row), "-")) {
+      finish(false, millis());
+      report(Muted);
+    } else {
+      report(Deferred);
     }
   }
 } approvals;
-
-constexpr int sampleRate = 12000;
-constexpr int samplesPerMs = sampleRate / 1000;
-constexpr int pulse = 55 * samplesPerMs;
-constexpr int gap = 65 * samplesPerMs;
-constexpr int maxSamples = 3 * pulse + 2 * gap;
-
-int render(AgentId id, int16_t* samples, bool approval = false) {
-  const bool claude = id == Claude;
-  const int length = approval || claude ? pulse : 100 * samplesPerMs;
-  const int repeats = approval ? 3 : claude ? 2 : 1;
-  const float step = 6.2831853f * (approval ? 1680 : claude ? 840 : 1320) / sampleRate;
-  const float amplitude = claude ? 13000 : 26000;
-  constexpr int fade = 8 * samplesPerMs;
-
-  for (int i = 0; i < length; i++) {
-    const int edge = min(i, length - 1 - i);
-    samples[i] = int16_t(amplitude * min(edge, fade) / fade * sinf(step * i));
-  }
-
-  int count = length;
-
-  for (int i = 1; i < repeats; i++) {
-    memset(samples + count, 0, gap * sizeof(*samples));
-    memcpy(samples + count + gap, samples, length * sizeof(*samples));
-    count += gap + length;
-  }
-
-  return count;
-}
 
 bool prepare(const char* file, SoundFiles::Clip& audio) {
   using namespace SoundFiles;
@@ -216,7 +169,11 @@ bool prepare(const char* file, SoundFiles::Clip& audio) {
         SoundMenu::catalog = listing;
       }
 
-      SoundMenu::notice = SoundMenu::catalog.count ? "" : "No WAV in /ADSOUNDS   R scan";
+      SoundMenu::notice = SoundMenu::catalog.count ? "" : "Built-in sounds only   R scan";
+
+      if (SoundLibrary::installPack && current && *SoundPack::notice()) {
+        SoundMenu::notice = SoundPack::notice();
+      }
     } else if (match && ok && current) {
       audio = std::move(clip);
     }
@@ -233,7 +190,7 @@ bool prepare(const char* file, SoundFiles::Clip& audio) {
       job.compare_exchange_strong(queued, SoundFiles::Idle);
 
       if (!*requested && SoundMenu::active) {
-        SoundMenu::notice = "Card unavailable   R scan";
+        SoundMenu::notice = "Built-in only   SD unavailable";
       }
     }
 
@@ -252,7 +209,7 @@ bool prepare(const char* file, SoundFiles::Clip& audio) {
     if (ready) {
       submit("");
     } else {
-      SoundMenu::notice = "Card unavailable   R scan";
+      SoundMenu::notice = "Built-in only   SD unavailable";
     }
   }
 
@@ -260,7 +217,7 @@ bool prepare(const char* file, SoundFiles::Clip& audio) {
 }
 
 void update(bool online, bool quiet) {
-  static int16_t samples[maxSamples];
+  static int16_t samples[AlertSounds::maxSamples];
   static SoundFiles::Clip audio;
   static uint32_t started;
   static bool playing;
@@ -273,7 +230,7 @@ void update(bool online, bool quiet) {
       watches[id].pending = 0;
     }
 
-    if (!alertsEnabled) {
+    if (!alertsEnabled || !strcmp(Settings::sounds.at(AlertSounds::Question), "-")) {
       watches[id].pendingQuestions = 0;
       watches[id].questionReady = false;
     }
@@ -297,16 +254,16 @@ void update(bool online, bool quiet) {
     audio.samples.reset();
   }
 
-  if (!alertsEnabled && approvals.pending) {
-    approvals.pending = false;
+  if (approvals.pending != AlertSounds::None &&
+      (!alertsEnabled || !strcmp(Settings::sounds.at(approvals.pending), "-"))) {
+    approvals.finish(false, millis());
     approvals.report(ApprovalAlert::Muted);
   }
 
-  const bool approval = online && approvals.pending;
-  const bool question = online && (watches[Claude].questionReady || watches[Codex].questionReady);
-  const bool urgent = approval || question;
+  const auto alert = online ? AlertSounds::nextAlert(approvals.pending,
+    watches[Claude].questionReady || watches[Codex].questionReady) : AlertSounds::None;
+  const bool urgent = alert != AlertSounds::None;
   const bool test = !urgent && Settings::preview >= 0;
-  const bool approvalTone = urgent || Settings::preview == Settings::approvalPreview;
 
   if (quiet || (!urgent && !test && !watches[Claude].pending && !watches[Codex].pending)) {
     prepare(nullptr, audio);
@@ -314,25 +271,28 @@ void update(bool online, bool quiet) {
     return;
   }
 
-  const AgentId queued = watches[Codex].pending ? Codex : Claude;
-  const AgentId id = approvalTone ? Claude : test ? AgentId(Settings::preview / 3) : queued;
+  const AgentId id = watches[Codex].pending ? Codex : Claude;
   const auto mask = watches[id].pending;
-  const int kind = test ? Settings::preview % 3 : (mask & (1 << SoundFiles::Error)) ? SoundFiles::Error :
+  const int kind = (mask & (1 << SoundFiles::Error)) ? SoundFiles::Error :
     (mask & (1 << SoundFiles::Attention)) ? SoundFiles::Attention : SoundFiles::Completion;
-  const char* file = approvalTone ? "" : (test ? Settings::soundDraft : Settings::sounds).names[id][kind];
-  const auto channel = approvalTone ? Settings::ApprovalVolume :
-    id == Claude ? Settings::ClaudeVolume : Settings::CodexVolume;
+  const int row = urgent ? int(alert) : test ? Settings::preview : id * 3 + kind;
+  const char* file = (test ? Settings::soundDraft : Settings::sounds).at(row);
+  const int builtIn = SoundLibrary::index(file);
+  const auto channel = Settings::channel(row);
   const auto volume = Settings::level(channel);
   const bool off = !volume || !strcmp(file, "-");
 
-  if (!approvalTone && !off && !prepare(file, audio)) {
+  if (!off && !prepare(builtIn < 0 ? file : nullptr, audio)) {
     return;
   }
 
-  if (test || Settings::preview == Settings::approvalPreview) {
+  if (urgent) {
     Settings::preview = -1;
-    SoundMenu::notice = off ? "Sound off" : *file && !audio.samples ? "WAV unavailable   Using default" : "";
-  } else if (!urgent) {
+  } else if (test) {
+    Settings::preview = -1;
+    SoundMenu::notice = off ? "Sound off" :
+      builtIn < 0 && *file && !audio.samples ? "WAV unavailable   Using default" : "";
+  } else {
     watches[id].pending = 0;
   }
 
@@ -340,20 +300,19 @@ void update(bool online, bool quiet) {
     return;
   }
 
-  const int count = audio.samples ? audio.length : render(id, samples, approvalTone);
+  const auto* sound = builtIn < 0 ? nullptr : &SoundLibrary::bank[builtIn];
+  const int count = sound ? sound->length : audio.samples ? audio.length : AlertSounds::render(row, samples);
+  const int16_t* pcm = sound ? sound->samples : audio.samples ? audio.samples.get() : samples;
   speaker.setVolume(volume);
 
-  const bool sent = speaker.playRaw(audio.samples ? audio.samples.get() : samples, count,
-                                    audio.samples ? audio.rate : sampleRate);
+  const bool sent = speaker.playRaw(pcm, count, audio.samples ? audio.rate : AlertSounds::sampleRate);
 
-  if (approval) {
-    approvals.pending = false;
-    approvals.retry = !sent;
+  if (alert == AlertSounds::Approval || alert == AlertSounds::Reminder) {
+    approvals.finish(!sent, millis());
     approvals.report(sent ? ApprovalAlert::Queued : ApprovalAlert::Failed);
-    approvals.last = millis();
   }
 
-  if (question) {
+  if (alert == AlertSounds::Question) {
     for (auto& watch : watches) {
       if (watch.questionReady && sent) {
         watch.pendingQuestions = 0;
