@@ -3,7 +3,8 @@ import { randomUUID } from 'node:crypto'
 import { test as nodeTest } from 'node:test'
 import { setImmediate as flush } from 'node:timers/promises'
 import { waitForClaudeApproval } from './approval-channel.mjs'
-import { approvalQueue } from './approvals.mjs'
+import { approvalQueue, codexInput } from './approvals.mjs'
+import { bashInput, bashPermission } from './bash-permission.mjs'
 import { deviceApproval, fitsDevice } from './device-approvals.mjs'
 
 // Bound real time even when a regression leaves a virtual timer or request pending
@@ -176,6 +177,107 @@ test('Codex and Claude Bash share the alert without sharing decisions', async t 
   const { ticket } = await preview(queue, queue.list(true)[0].id)
   assert.equal(await answer(queue, ticket, 'bash'), resultCodes.approved)
   assert.equal((await bash).status, 'approved')
+})
+
+const jsonCommand = 'glab api -X POST "projects/:fullpath/merge_requests" -H "Content-Type: application/json" ' +
+  '--input /tmp/example.json | jq .iid'
+
+function permission(agent, tool_input) {
+  return { hook_event_name: 'PermissionRequest', tool_name: 'Bash', session_id: agent.sessionId, cwd: agent.cwd, tool_input }
+}
+
+test('post and the following JSON Bash command need separate ADV decisions', async t => {
+  const { queue, agents: [agent], submit, signal, notify } = setup(t, {
+    git: async () => ({ root: '/demo', branch: 'refs/heads/topic', head: 'a'.repeat(40) })
+  })
+  queue.summary(0x50000000)
+  const tool = { command: jsonCommand, description: 'Create a merge request' }
+  const call = request => queue.bash({ sessionId: request.sessionId, cwd: request.cwd, pid: agent.pid },
+    request.input, signal)
+
+  for (const word of ['decline', 'bash']) {
+    const post = submit(agent, { action: 'post', target: 'Create MR', text: 'Title and body' })
+    await flush()
+    const [first] = queue.list(true)
+    const proposal = await preview(queue, first.id)
+    assert.equal(proposal.action, 4)
+    assert.equal(await answer(queue, proposal.ticket, 'post'), resultCodes.approved)
+    assert.deepEqual(await post, { status: 'approved', action: 'post', id: first.id })
+    const job = bashPermission(permission(agent, tool), call, signal)
+    await flush()
+    const [second] = queue.list(true)
+    assert.notEqual(second.id, first.id)
+    assert.deepEqual(queue.list(false, second.id), [])
+    const bash = await preview(queue, second.id)
+    assert.equal(bash.action, 8)
+    assert.notDeepEqual(proposal.ticket, bash.ticket)
+    assert.ok(bash.body.split('\n').includes('command ' + JSON.stringify(jsonCommand)))
+    assert.equal(await answer(queue, proposal.ticket, 'bash'), resultCodes.expired)
+    assert.equal(await answer(queue, bash.ticket, word), word === 'bash' ? resultCodes.approved : resultCodes.declined)
+    const decision = (await job).hookSpecificOutput.decision
+    assert.equal(decision.behavior, word === 'bash' ? 'allow' : 'deny')
+    assert.equal(await answer(queue, bash.ticket, word), resultCodes.expired)
+  }
+
+  assert.equal(notify.mock.callCount(), 0)
+})
+
+test('only a literal JSON type is eligible for the Claude header exception', async t => {
+  const { queue, agents: [agent], signal } = setup(t)
+  queue.summary(0x50000000)
+
+  for (const flag of ['-H "Content-Type: application/json"', "--header 'Content-Type: application/json'",
+    '--header="content-type:application/json"']) {
+    const command = 'glab api -X POST example ' + flag
+    assert.equal(bashInput({ command }), true)
+    assert.equal(codexInput({ command, description: 'Create MR', workdir: '/demo' }), false)
+  }
+
+  for (const flag of ['-H "Content-Type: application/json"$EXTRA', '-H "Content-Type: application/json; extra"',
+    '--header "$HEADER"', '-H "X-Custom: private-value"', '--header="Authorization: Bearer example"']) {
+    assert.equal(bashInput({ command: 'glab api -X POST example ' + flag }), false)
+  }
+
+  for (const flag of ['-H "X-Custom: private-value"', '--header="X-Custom: private-value"',
+    '-H"X-Custom: private-value"', '-H "Authorization: Bearer example"', '-H "$HEADER"',
+    '--header "Content-Type: application/json"',
+    '-H "Content-Type: application/json; charset=utf-8"', '-H "Content-Type: application/json"$EXTRA',
+    '-H "Content-Type: application/json\\nX-Other: private-value"', '--password example', '--data example']) {
+    const tool = { command: jsonCommand + ' ' + flag }
+    assert.equal(await bashPermission(permission(agent, tool), assert.fail, signal), undefined)
+    assert.equal((await queue.bash(agent, tool, signal)).status, 'fallback')
+  }
+
+  for (const extra of [{ description: 'private-value -H "Content-Type: application/json"' },
+    { description: 'token private-value' }, { run_in_background: true }, { unknown: true }]) {
+    assert.equal(await bashPermission(permission(agent, { command: jsonCommand, ...extra }), assert.fail, signal), undefined)
+  }
+
+  const logs = JSON.stringify(console.error.mock.calls.map(call => call.arguments))
+  assert.match(logs, /bash_hook.*header/)
+  assert.match(logs, /bash_hook.*sensitive/)
+  assert.doesNotMatch(logs, /glab|private-value|example.json/)
+  assert.equal(queue.summary().count, 0)
+})
+
+test('Bash falls back to Claude without a decision on a missing or disconnected ADV', async t => {
+  const { queue, agents: [agent], signal } = setup(t)
+  const event = permission(agent, { command: jsonCommand })
+  const call = request => queue.bash(agent, request.input, signal)
+  assert.equal(await bashPermission(event, call, signal), undefined)
+  queue.summary(0x80000000)
+  const job = bashPermission(event, call, signal)
+  await flush()
+  const [{ id }] = queue.list(true)
+  const { ticket } = await preview(queue, id)
+  t.mock.timers.tick(10_001)
+  assert.equal(await job, undefined)
+  assert.equal(await answer(queue, ticket, 'bash'), resultCodes.expired)
+  assert.equal(queue.summary().count, 0)
+  const logs = JSON.stringify(console.error.mock.calls.map(call => call.arguments))
+  assert.match(logs, /bash_route.*adv_unavailable/)
+  assert.match(logs, /route.*adv_lost/)
+  assert.doesNotMatch(logs, /glab|example.json/)
 })
 
 test('a merge above 8000 characters reaches ADV intact and a changed digest invalidates it', async t => {

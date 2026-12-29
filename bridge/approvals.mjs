@@ -83,7 +83,8 @@ export function codexInput(input) {
 
   return !Object.keys(extra).length && printable(workdir, 512) && workdir.startsWith('/') &&
     printable(description, 512) && printable(command, 4000, true) &&
-    bashInput({ command, description }) && bashInput({ command: workdir })
+    bashInput({ command, description }, { allowJsonHeader: false }) &&
+    bashInput({ command: workdir }, { allowJsonHeader: false })
 }
 
 async function directoryIdentity(path) {
@@ -254,7 +255,15 @@ export function approvalQueue(listAgents, {
 
   // Only the authenticated PermissionRequest hook can enter this path
   function bash(source, input, signal) {
-    if (!bashInput(input) || performance.now() >= bashUntil) {
+    if (!bashInput(input)) {
+      record('bash_route', 'invalid_input')
+
+      return { status: 'fallback' }
+    }
+
+    if (performance.now() >= bashUntil) {
+      record('bash_route', 'adv_unavailable')
+
       return { status: 'fallback' }
     }
 
@@ -304,6 +313,7 @@ export function approvalQueue(listAgents, {
 
   function handoff(entry, reason) {
     if (entry.deviceOnly) {
+      record('route', reason)
       finish(entry, 'fallback')
 
       return
@@ -369,6 +379,8 @@ export function approvalQueue(listAgents, {
     }
 
     if (deviceOnly && remainingConnection({ proposal, deviceOnly }) <= 0) {
+      record('route', 'adv_lost')
+
       return { status: 'fallback' }
     }
 
@@ -403,6 +415,7 @@ export function approvalQueue(listAgents, {
         record('route', 'adv')
         watchConnection(entry)
       } else if (deviceOnly) {
+        record('route', connected ? 'adv_preview_too_large' : 'adv_lost')
         finish(entry, 'fallback')
       } else {
         if (connected) {
