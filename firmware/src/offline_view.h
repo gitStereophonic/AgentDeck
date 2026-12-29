@@ -6,6 +6,7 @@ namespace Offline {
 constexpr uint16_t muted = 0xb59c;
 int message, number, started;
 const char* hint = "";
+bool removalShown;
 
 void open() {
   NoticeLog::checkCard.store(true);
@@ -18,7 +19,7 @@ int order(uint8_t* rows) {
   int count = 0, position = 0;
 
   for (int i = 0; i < slots; i++) {
-    if (catalog[i].saved && !hidden(catalog[i])) {
+    if (catalog[i].saved && catalog[i].count && !hidden(catalog[i])) {
       rows[count++] = i;
     }
   }
@@ -95,10 +96,17 @@ void key(Keyboard_Class& keys, const Keyboard_Class::KeysState& input) {
 
   hint = "";
 
-  if (page == Confirm) {
-    if (c == 'y') {
+  if (page == Confirm || page == ConfirmOne) {
+    if (c == 'y' && removalShown && mounted == NoticeLog::mountId.load()) {
+      if (page == ConfirmOne && chosen >= 0 && catalog[chosen].count && !hidden(catalog[chosen])) {
+        discard = fetching;
+        submit(Remove, chosen);
+      } else if (page == Confirm) {
+        submit(Clear);
+      }
+
       page = List;
-      submit(Clear);
+      removalShown = false;
     }
 
     return;
@@ -129,8 +137,9 @@ void key(Keyboard_Class& keys, const Keyboard_Class::KeysState& input) {
   if (input.enter && count) {
     message = number = 0;
     submit(Read, chosen);
-  } else if (c == 'x') {
-    page = Confirm;
+  } else if (c == 'x' || (c == 'd' && count)) {
+    removalShown = false;
+    page = c == 'd' ? ConfirmOne : Confirm;
   } else if (step && count) {
     const int pos = std::find(rows, rows + count, chosen) - rows;
     chosen = rows[(pos + count + step) % count];
@@ -155,11 +164,15 @@ void draw() {
   const auto status = NoticeLog::state.load();
   const auto work = job.load();
 
-  if (status != NoticeLog::Ready || work == Scan || work == Clear ||
-      (work == Done && (pendingJob == Scan || pendingJob == Clear)) || failed || !enabled || !scanned) {
+  const bool clearing = work == Clear || work == Remove ||
+    (work == Done && (pendingJob == Clear || pendingJob == Remove));
+
+  if (status != NoticeLog::Ready || work == Scan || clearing ||
+      (work == Done && pendingJob == Scan) || failed || !enabled || !scanned) {
+    removalShown = false;
     const bool ready = status == NoticeLog::Ready;
     const char* info = !ready ? "Check microSD" : failed ? "Cannot access cache" :
-      !enabled ? "Offline cache is off" : work == Clear ? "Clearing..." : "Reading card...";
+      !enabled ? "Offline cache is off" : clearing ? "Clearing..." : "Reading card...";
     text(info, 120, 59, TFT_WHITE);
     text(!ready || failed ? enabled ? "R retry   S off   Esc back" : "R retry   Esc back" :
       !enabled ? "S enable encrypted sync   Esc back" :
@@ -169,10 +182,24 @@ void draw() {
     return;
   }
 
+  if (page == ConfirmOne) {
+    const Header& h = catalog[chosen];
+    text("Remove one cached chat?", 120, 38, TFT_YELLOW);
+    text(names[h.agent], 48, 55, colors[h.agent]);
+    caption(h.project, 154, 55, 17, 0, muted);
+    caption(h.title, 120, 71, 37, tick - started, TFT_WHITE);
+    text("Returns with a new message", 120, 95, muted);
+    text("Y remove   Esc cancel", 120, 121, TFT_YELLOW);
+    removalShown = true;
+
+    return;
+  }
+
   if (page == Confirm) {
     text("Clear all cached chats?", 120, 54, TFT_YELLOW);
     text("Sync will turn off", 120, 75, TFT_WHITE);
     text("Y clear   Esc cancel", 120, 121, muted);
+    removalShown = true;
 
     return;
   }
@@ -218,6 +245,6 @@ void draw() {
     caption(h.title, 120, y + 15, 37, i == pos ? tick - started : 0, TFT_WHITE);
   }
 
-  text(*hint ? hint : work == Read ? "Opening..." : "Enter read  S pause  X clear  Esc", 120, 121, muted);
+  text(*hint ? hint : work == Read ? "Opening..." : "Enter read  D one  X all  S pause  Esc", 120, 121, muted);
 }
 }
