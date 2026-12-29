@@ -21,83 +21,111 @@ int compareLabel(const char* a, const char* b) {
   return fold(*a) - fold(*b);
 }
 
-// Keep the live rows in Bridge order for alerts, selection and replies
-struct Order {
-  uint8_t index[sizeof(Agent::rows) / sizeof(Row)];
+// Packet size changes can shorten the labels of every session at once
+struct Entry {
+  uint8_t key[sizeof(Row::key)];
+  char title[sizeof(Row::title)], project[sizeof(Row::project)];
 
-  explicit Order(const Agent& list) {
-    for (int i = 0; i < list.count; i++) {
-      index[i] = i;
+  bool operator<(const Entry& other) const {
+    const int name = compareLabel(title, other.title);
+
+    if (name) {
+      return name < 0;
     }
 
-    std::sort(index, index + list.count, [&list](int a, int b) {
-      const Row& left = list.rows[a];
-      const Row& right = list.rows[b];
-      const int title = compareLabel(left.title, right.title);
+    const int folder = compareLabel(project, other.project);
 
-      if (title) {
-        return title < 0;
-      }
-
-      const int project = compareLabel(left.project, right.project);
-
-      return project ? project < 0 : memcmp(left.key, right.key, sizeof(left.key)) < 0;
-    });
-  }
-};
-
-struct Cursor {
-  bool set;
-  uint8_t key[8];
-
-  void focus(const Row& row) {
-    memcpy(key, row.key, sizeof(key));
-    set = true;
+    return folder ? folder < 0 : memcmp(key, other.key, sizeof(key)) < 0;
   }
 
-  int locate(const Agent& list, const Order& order) {
-    if (!linked || !list.count) {
-      return -1;
-    }
-
-    if (!set) {
-      focus(list.rows[list.index]);
-    }
-
+  int liveIndex(const Agent& list) const {
     for (int i = 0; i < list.count; i++) {
-      if (!memcmp(list.rows[order.index[i]].key, key, sizeof(key))) {
+      if (!memcmp(key, list.rows[i].key, sizeof(key))) {
         return i;
       }
     }
 
     return -1;
   }
-} cursors[2];
+} entries[sizeof(Agent::rows) / sizeof(Row)];
+
+struct Cursor {
+  bool set;
+  uint8_t key[8];
+} cursors[3];
+int count, pos, first;
+bool displayed;
 
 Agent& currentList() {
   return hidden ? CodexVisibility::hidden : agents[agent];
+}
+
+void focus(int next) {
+  Cursor& cursor = cursors[hidden ? 2 : agent];
+  pos = next;
+  first = max(0, min(first, count - 3));
+
+  if (pos < first) {
+    first = pos;
+  } else if (pos >= first + 3) {
+    first = pos - 2;
+  }
+
+  memcpy(cursor.key, entries[pos].key, sizeof(cursor.key));
+  cursor.set = true;
+  displayed = false;
+  started = tick;
+}
+
+void refresh(int preferred = -1) {
+  const Agent& list = currentList();
+  count = linked ? list.count : 0;
+  displayed = false;
+
+  if (!count) {
+    return;
+  }
+
+  for (int i = 0; i < count; i++) {
+    const Row& row = list.rows[i];
+    Entry& entry = entries[i];
+    memcpy(entry.key, row.key, sizeof(entry.key));
+    memcpy(entry.title, row.title, sizeof(entry.title));
+    memcpy(entry.project, row.project, sizeof(entry.project));
+  }
+
+  std::sort(entries, entries + count);
+  const Cursor& cursor = cursors[hidden ? 2 : agent];
+  const auto* key = cursor.set ? cursor.key : list.rows[list.index].key;
+  int next = cursor.set ? min(pos, count - 1) : 0;
+
+  if (preferred >= 0) {
+    next = min(preferred, count - 1);
+  } else if (cursor.set || !hidden) {
+    for (int i = 0; i < count; i++) {
+      if (!memcmp(entries[i].key, key, sizeof(cursor.key))) {
+        next = i;
+        break;
+      }
+    }
+  }
+
+  focus(next);
 }
 
 void showHidden(bool show) {
   hidden = show;
   confirmAll = false;
   error = "";
-  cursors[Alerts::Codex].set = false;
-  started = tick;
+  first = pos = 0;
+  refresh();
 }
 
 void open() {
   active = true;
   agent = selected;
+  memset(cursors, 0, sizeof(cursors));
   showHidden(false);
-
-  for (int i = 0; i < 2; i++) {
-    cursors[i].set = false;
-
-    if (linked && agents[i].count) {
-      cursors[i].focus(agents[i].rows[agents[i].index]);
-    }
-  }
 }
 
 void key(Keyboard_Class& keys, const Keyboard_Class::KeysState& state) {
@@ -142,40 +170,34 @@ void key(Keyboard_Class& keys, const Keyboard_Class::KeysState& state) {
   }
 
   if (c == '1' || c == '2' || c == ',' || c == '/') {
-    if (hidden) {
-      showHidden(false);
-    }
-
     agent = c == '1' ? leftAgent : c == '2' ? 1 - leftAgent : 1 - agent;
-    started = tick;
+    showHidden(false);
 
     return;
   }
 
   Agent& list = currentList();
 
-  if (!linked || !list.count) {
+  if (c == 'r' && !hidden && linked && !list.unavailable) {
+    refresh();
+
     return;
   }
 
-  const Order order(list);
-  const int pos = cursors[agent].locate(list, order);
+  if (!count) {
+    return;
+  }
 
-  if (agent == Alerts::Codex && c == 'x' && pos >= 0) {
-    error = CodexVisibility::change(list.rows[order.index[pos]].key, hidden);
+  const int index = linked && displayed ? entries[pos].liveIndex(list) : -1;
+
+  if (agent == Alerts::Codex && c == 'x' && index >= 0) {
+    error = CodexVisibility::change(entries[pos].key, hidden);
 
     if (!*error) {
-      cursors[agent].set = false;
-
-      if (list.count) {
-        const Order updated(list);
-        cursors[agent].focus(list.rows[updated.index[min(pos, list.count - 1)]]);
-      }
-
-      started = tick;
+      refresh(pos);
     }
-  } else if (state.enter && pos >= 0 && !hidden) {
-    list.index = order.index[pos];
+  } else if (state.enter && index >= 0 && !hidden) {
+    list.index = index;
     list.changed = tick;
     selected = agent;
     active = false;
@@ -183,13 +205,12 @@ void key(Keyboard_Class& keys, const Keyboard_Class::KeysState& state) {
     int next = 0;
 
     if (c == ';') {
-      next = pos > 0 ? pos - 1 : list.count - 1;
-    } else if (pos >= 0 && pos < list.count - 1) {
-      next = min(pos + (state.space ? 3 : 1), list.count - 1);
+      next = pos > 0 ? pos - 1 : count - 1;
+    } else if (pos < count - 1) {
+      next = min(pos + (state.space ? 3 : 1), count - 1);
     }
 
-    cursors[agent].focus(list.rows[order.index[next]]);
-    started = tick;
+    focus(next);
   }
 }
 
@@ -197,7 +218,7 @@ void label(const char* value, int x, int y, int width, int age, uint16_t color) 
   caption(value, x + min(width, int(strlen(value))) * 3, y, width, age, color);
 }
 
-void drawRow(const Row& row, int y, bool focus, bool current) {
+void drawRow(const Entry& entry, const Row* live, int y, bool focus, bool current) {
   const uint16_t accent = colors[agent];
 
   if (focus) {
@@ -216,18 +237,28 @@ void drawRow(const Row& row, int y, bool focus, bool current) {
   }
 
   const int age = focus ? tick - started : 0;
+
+  if (!live) {
+    label(entry.title, 18, y + 3, 35, age, 0xb59c);
+    label(entry.project, 18, y + 18, 14, age, 0xb59c);
+    label(!linked ? "Offline" : currentList().unavailable ? "Unavailable" : "Gone", 108, y + 18, 16, 0, TFT_YELLOW);
+
+    return;
+  }
+
+  const Row& row = *live;
   const String usage = row.context.label();
   const bool showMode = agent == Alerts::Claude;
-  const size_t length = strlen(row.title);
+  const size_t length = strlen(entry.title);
 
   if (showMode && length > 20 && age < 9) {
     char compact[21] = {};
-    memcpy(compact, row.title, 13);
+    memcpy(compact, entry.title, 13);
     compact[13] = '~';
-    memcpy(compact + 14, row.title + length - 6, 6);
+    memcpy(compact + 14, entry.title + length - 6, 6);
     label(compact, 18, y + 3, 20, 0, TFT_WHITE);
   } else {
-    label(row.title, 18, y + 3, showMode ? 20 : 29, age, TFT_WHITE);
+    label(entry.title, 18, y + 3, showMode ? 20 : 29, age, TFT_WHITE);
   }
 
   if (showMode) {
@@ -235,7 +266,7 @@ void drawRow(const Row& row, int y, bool focus, bool current) {
   }
 
   text(usage, 235 - int(usage.length()) * 3, y + 3, row.context.color());
-  label(row.project, 18, y + 18, 14, age, 0xb59c);
+  label(entry.project, 18, y + 18, 14, age, 0xb59c);
   const bool unknown = agent == 1 && row.state == 4;
   const uint8_t state = row.state == 0 && row.pose == 1 ? 1 : row.state;
   const char* status = unknown || state > 6 ? "Unknown" :
@@ -261,8 +292,11 @@ void drawRow(const Row& row, int y, bool focus, bool current) {
 
 void draw() {
   const Agent& list = currentList();
-  const Order order(list);
-  const int pos = cursors[agent].locate(list, order);
+
+  if (!count && linked && list.count) {
+    refresh();
+  }
+
   const uint16_t muted = 0xb59c;
   box(0, 0, 240, 19, 0x2148);
 
@@ -288,7 +322,7 @@ void draw() {
     return;
   }
 
-  if (!linked || !list.count) {
+  if (!count) {
     const char* empty = hidden ? "No hidden chats in current list" :
       agent == Alerts::Codex && CodexVisibility::hidden.count ? "All Codex chats hidden" : "No sessions";
     text(!linked ? "Offline" : list.unavailable ? "Unavailable" : empty, 120, 65, muted);
@@ -299,17 +333,17 @@ void draw() {
     return;
   }
 
-  text(pos >= 0 ? String(pos + 1) + "/" + list.count : "--", 214, 5, muted);
-  const int first = max(0, min(pos - 1, list.count - 3));
+  text(String(pos + 1) + "/" + count, 214, 5, muted);
 
-  for (int i = first; i < min(first + 3, list.count); i++) {
-    const int index = order.index[i];
-    drawRow(list.rows[index], 20 + (i - first) * 32, i == pos, !hidden && index == list.index);
+  for (int i = first; i < min(first + 3, count); i++) {
+    const int index = linked ? entries[i].liveIndex(list) : -1;
+    drawRow(entries[i], index >= 0 ? &list.rows[index] : nullptr,
+            20 + (i - first) * 32, i == pos, !hidden && index == list.index);
   }
 
+  displayed = linked && entries[pos].liveIndex(list) >= 0;
   const char* hint = hidden ? "X restore   R restore all   H back" : agent == Alerts::Codex ?
-    "Enter pick   X hide   H hidden   Esc" : "Esc back   Up/Down chat   Enter pick";
-  text(*error ? error : pos < 0 ? "Chat gone   Up/Down to pick again" : hint,
-       120, 122, *error || pos < 0 ? TFT_YELLOW : muted);
+    "Enter pick  X hide  H hidden  R reload" : "Enter pick   R reload   Esc back";
+  text(*error ? error : hint, 120, 122, *error ? TFT_YELLOW : muted);
 }
 }
