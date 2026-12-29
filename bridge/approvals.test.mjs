@@ -1,0 +1,229 @@
+import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
+import { test as nodeTest } from 'node:test'
+import { setImmediate as flush } from 'node:timers/promises'
+import { waitForClaudeApproval } from './approval-channel.mjs'
+import { approvalQueue } from './approvals.mjs'
+import { deviceApproval, fitsDevice } from './device-approvals.mjs'
+
+// Bound real time even when a regression leaves a virtual timer or request pending
+const test = (name, run) => nodeTest(name, { timeout: 2000 }, run)
+const merge = { action: 'merge', target: 'refs/heads/topic', text: 'Merge topic' }
+const resultCodes = { approved: 1, declined: 2, expired: 4, stale: 5 }
+const full = {
+  action: 'approve full', target: 'origin/main',
+  text: "STATUS: BLOCKED\n2 full reviews of task 'DEMO-1' already ran in cycle 1: the review and its one automatic follow-up."
+}
+
+function setup(t) {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1000 })
+  t.mock.method(performance, 'now', () => Date.now())
+  t.mock.method(console, 'error', () => {})
+  const agents = ['Alpha', 'Beta'].map((name, i) => ({
+    name, sessionId: randomUUID(), cwd: '/demo', kind: 'interactive', pid: i + 10, startedAt: 1
+  }))
+  const files = Array.from({ length: 65 }, (_, i) => 'src/components/example-' + i + '.js')
+  const checkout = {
+    root: '/demo', branch: 'refs/heads/DEMO-1', head: 'a'.repeat(40), digest: 'b'.repeat(64),
+    files, stat: files.map(file => file + ' | 60 ' + '+'.repeat(60)).join('\n')
+  }
+  const notify = t.mock.fn((available, request, setRoute) => setRoute(false))
+  const queue = approvalQueue(async () => agents, {
+    git: async () => structuredClone(checkout), fitsDevice, notify
+  })
+  const controller = new AbortController()
+  t.after(() => controller.abort())
+  const signal = controller.signal
+  const submit = (agent, proposal) => queue.request(agent, proposal, signal)
+  queue.summary(0)
+
+  return { agents, checkout, queue, notify, submit, signal }
+}
+
+async function preview(queue, id) {
+  const bytes = Buffer.from(id.replaceAll('-', ''), 'hex')
+  const frame = await deviceApproval(queue, Buffer.concat([Buffer.from([21]), bytes]))
+  assert.equal(frame.readUInt16LE(1), frame.length)
+  assert.ok(frame[3] > 0)
+
+  return {
+    action: frame[3], ticket: frame.subarray(4, 20), seconds: frame[20],
+    body: frame.subarray(21).toString('latin1')
+  }
+}
+
+async function answer(queue, ticket, word) {
+  const frame = Buffer.alloc(24)
+  frame[0] = 22
+  ticket.copy(frame, 1)
+  frame.write(word, 17)
+
+  return (await deviceApproval(queue, frame))[3]
+}
+
+test('a merge above 8000 characters reaches ADV intact and a changed digest invalidates it', async t => {
+  const { agents, checkout, queue, notify, submit } = setup(t)
+  assert.ok(JSON.stringify(checkout).length > 8000)
+  const job = submit(agents[0], merge)
+  await flush()
+  const [item] = queue.list(true)
+  const { body, ticket } = await preview(queue, item.id)
+
+  for (const field of ['files', 'stat', 'digest']) {
+    assert.ok(body.split('\n').includes(field + ' ' + JSON.stringify(checkout[field])))
+  }
+
+  assert.ok(body.endsWith('text ' + JSON.stringify(merge.text)))
+  checkout.digest = 'c'.repeat(64)
+  assert.equal(await answer(queue, ticket, 'merge'), resultCodes.stale)
+  assert.deepEqual(await job, { id: item.id, action: 'merge', status: 'stale', reason: 'scope_changed' })
+  assert.equal(notify.mock.callCount(), 0)
+})
+
+test('ADV takes exactly 12032 bytes and routes one extra byte to Mac without truncation', async t => {
+  const { agents: [agent], checkout, queue, notify, submit } = setup(t)
+  const probe = submit(agent, merge)
+  await flush()
+  const sample = await preview(queue, queue.list(true)[0].id)
+  await answer(queue, sample.ticket, 'decline')
+  assert.equal((await probe).status, 'declined')
+
+  checkout.stat += '+'.repeat(12032 - sample.body.length)
+  const exact = submit(agent, merge)
+  await flush()
+  const { body, ticket } = await preview(queue, queue.list(true)[0].id)
+  assert.equal(body.length, 12032)
+  assert.ok(body.includes('stat ' + JSON.stringify(checkout.stat)))
+  await answer(queue, ticket, 'merge')
+  assert.equal((await exact).status, 'approved')
+  assert.equal(notify.mock.callCount(), 0)
+
+  checkout.stat += '+'
+  const oversized = submit(agent, merge)
+  await flush()
+  assert.deepEqual(queue.list(true), [])
+  const [{ id }] = queue.list()
+  assert.deepEqual(queue.list(false, id)[0].checkout, checkout)
+  t.mock.timers.tick(240000)
+  assert.equal(queue.summary().count, 0)
+  assert.equal((await oversized).status, 'expired')
+  assert.equal(notify.mock.callCount(), 1)
+})
+
+test('oversized ADV previews move to Mac intact up to the 64 KiB UTF-8 limit', async t => {
+  const { agents: [agent], checkout, queue, notify, submit, signal } = setup(t)
+  const { name: session, sessionId, cwd } = agent
+  const view = { ...merge, session, sessionId, cwd, checkout }
+  const room = 65536 - Buffer.byteLength(JSON.stringify(view))
+  checkout.stat += 'я'.repeat(Math.floor(room / 2)) + ' '.repeat(room % 2)
+  assert.equal(Buffer.byteLength(JSON.stringify(view)), 65536)
+  const job = submit(agent, merge)
+  await flush()
+  assert.deepEqual(queue.list(true), [])
+  const [{ id }] = queue.list()
+  assert.deepEqual(queue.list(false, id)[0].checkout, checkout)
+  assert.equal(await queue.review(id, async form => {
+    assert.equal(form.text, merge.text)
+    assert.deepEqual(form.checkout, checkout)
+
+    return { action: 'decline' }
+  }, signal), 'declined')
+  assert.equal((await job).status, 'declined')
+
+  checkout.stat += 'x'
+  const rejected = submit(agent, merge)
+  await flush()
+  assert.equal(queue.summary().count, 0)
+  assert.deepEqual(await rejected, { status: 'preview_too_large' })
+  assert.equal(notify.mock.callCount(), 1)
+})
+
+function advance(t, queue, ms) {
+  while (ms > 0) {
+    const step = Math.min(ms, 5000)
+    t.mock.timers.tick(step)
+    queue.summary(0)
+    ms -= step
+  }
+}
+
+test('Claude receives a single keepalive at 120 s and the original decision after 200 s', async t => {
+  const { agents, queue, notify, signal } = setup(t)
+  const writes = []
+  const socket = { write: data => writes.push(data) }
+  const job = waitForClaudeApproval(socket, queue, agents[0], merge, signal)
+  await flush()
+  const [item] = queue.list(true)
+  advance(t, queue, 119999)
+  assert.deepEqual(writes, [])
+  advance(t, queue, 1)
+  assert.deepEqual(writes, [' '])
+  advance(t, queue, 90000)
+  assert.deepEqual(queue.list(true), [item])
+  assert.deepEqual(queue.list(), [])
+  const { ticket, seconds } = await preview(queue, item.id)
+  assert.equal(seconds, 30)
+  assert.equal(await answer(queue, ticket, 'merge'), resultCodes.approved)
+  assert.deepEqual(await job, { id: item.id, action: 'merge', status: 'approved' })
+  assert.equal(notify.mock.callCount(), 0)
+  assert.deepEqual(writes, [' '])
+})
+
+test('finishing early cancels the keepalive on the original channel', async t => {
+  const { agents, queue, signal } = setup(t)
+  const socket = { write: t.mock.fn() }
+  const job = waitForClaudeApproval(socket, queue, agents[0], merge, signal)
+  await flush()
+  const { ticket } = await preview(queue, queue.list(true)[0].id)
+  await answer(queue, ticket, 'decline')
+  assert.equal((await job).status, 'declined')
+  t.mock.timers.tick(120001)
+  assert.equal(socket.write.mock.callCount(), 0)
+})
+
+test('heartbeats do not extend the four-minute deadline or revive a ticket', async t => {
+  const { agents, queue, submit } = setup(t)
+  const job = submit(agents[0], merge)
+  await flush()
+  const [{ id }] = queue.list(true)
+  const { ticket } = await preview(queue, id)
+  advance(t, queue, 239999)
+  assert.equal(queue.summary().count, 1)
+  advance(t, queue, 1)
+  assert.equal(queue.summary().count, 0)
+  assert.deepEqual(await job, { id, action: 'merge', status: 'expired' })
+  assert.equal(await answer(queue, ticket, 'merge'), resultCodes.expired)
+})
+
+test('concurrent sessions in one checkout resolve out of order without duplicate decisions', async t => {
+  const { agents: [a, b], checkout, queue, submit, notify } = setup(t)
+  checkout.files = checkout.files.slice(0, 58)
+  checkout.stat = checkout.stat.slice(0, 4100)
+  const first = submit(a, merge)
+  const second = submit(b, full)
+  await flush()
+  assert.deepEqual(await submit(a, merge), { status: 'already_pending' })
+  assert.equal(queue.summary(0).count, 2)
+  assert.deepEqual(queue.list(), [])
+  const items = queue.list(true)
+  const alpha = items.find(item => item.sessionId === a.sessionId)
+  const beta = items.find(item => item.sessionId === b.sessionId)
+  assert.notEqual(alpha.id, beta.id)
+  const left = await preview(queue, alpha.id)
+  const right = await preview(queue, beta.id)
+  assert.equal(left.action, 3)
+  assert.equal(right.action, 7)
+  assert.notDeepEqual(left.ticket, right.ticket)
+  assert.ok(right.body.includes('text ' + JSON.stringify(full.text)))
+
+  const accepted = answer(queue, right.ticket, 'full')
+  assert.equal(await answer(queue, right.ticket, 'decline'), resultCodes.expired)
+  assert.equal(await accepted, resultCodes.approved)
+  assert.deepEqual(await second, { id: beta.id, action: 'approve full', status: 'approved' })
+  assert.deepEqual(queue.list(true), [alpha])
+  assert.equal(await answer(queue, right.ticket, 'full'), resultCodes.expired)
+  assert.equal(await answer(queue, left.ticket, 'decline'), resultCodes.declined)
+  assert.deepEqual(await first, { id: alpha.id, action: 'merge', status: 'declined' })
+  assert.equal(queue.summary().count, 0)
+  assert.equal(notify.mock.callCount(), 0)
+})
