@@ -254,7 +254,7 @@ void drawStorage(State status, const Recovery& info) {
     text(line, 120, 96, muted);
   }
 
-  text(waiting ? "R retry now    Esc back" : "Esc back", 120, 121, muted);
+  text(waiting ? "R retry now    Esc back" : ready ? "M storage   Esc back" : "Esc back", 120, 121, muted);
 }
 
 void draw() {

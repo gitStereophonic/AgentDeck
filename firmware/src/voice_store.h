@@ -157,9 +157,16 @@ void complete(bool ok) {
   job.store(Done);
 }
 
-bool openSlot(int slot, Entry& row, bool scan) {
-  char path[] = "/ADVOIC0.BIN";
+using SlotPath = char[sizeof("/ADVOIC0.BIN")];
+
+void slotPath(SlotPath& path, int slot) {
+  strcpy(path, "/ADVOIC0.BIN");
   path[7] = '0' + slot;
+}
+
+bool openSlot(int slot, Entry& row, bool scan) {
+  SlotPath path;
+  slotPath(path, slot);
 
   if (!NoticeLog::card.exists(path)) {
     row = {};
