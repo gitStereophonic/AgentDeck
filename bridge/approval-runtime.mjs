@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { parentPort, workerData } from 'node:worker_threads'
 import { callApprovals } from './approval-channel.mjs'
-import { trustedProject } from './approval-trust.mjs'
+import { projectTrust } from './approval-trust.mjs'
 import { validQuestions } from './questions.mjs'
 import { diagnostic, diagnosticError, record, step, traceApproval } from './approval-diagnostics.mjs'
 
@@ -189,10 +189,29 @@ async function call(name, args, signal, meta) {
     }, signal)
   }
 
-  if (!await step('project_trust', () => trustedProject(process.cwd()), ok => ok ? 'ok' : 'untrusted')) {
-    previews.clear()
+  let cwd
 
-    return { status: 'untrusted_project' }
+  try {
+    cwd = process.cwd()
+  } catch {
+    previews.clear()
+    record('project_trust', 'directory_missing')
+
+    return { status: 'trust_unavailable', reason: 'directory_missing' }
+  }
+
+  const trust = await step('project_trust', () => projectTrust(cwd), reason => reason)
+
+  if (trust !== 'trusted') {
+    previews.clear()
+    const denied = trust === 'not_listed' || trust === 'not_trusted'
+
+    return {
+      status: denied ? 'untrusted_project' : 'trust_unavailable', reason: trust, cwd,
+      next: denied
+        ? 'Check the exact Codex chat directory. Trust in another workspace does not apply. Do not change trust automatically.'
+        : 'Check the Codex chat directory, user config and Python with tomllib. No access was granted.'
+    }
   }
 
   if (name === 'ask') {
@@ -208,7 +227,7 @@ async function call(name, args, signal, meta) {
 
     try {
       const result = await callApprovals({
-        op: 'ask', sessionId: meta.threadId, cwd: process.cwd(), questions: args.questions
+        op: 'ask', sessionId: meta.threadId, cwd, questions: args.questions
       }, signal)
 
       return result?.status === 'answered' ? result : fallback(result?.reason ?? 'bridge_fallback')

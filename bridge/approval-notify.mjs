@@ -7,11 +7,18 @@ import { DatabaseSync } from 'node:sqlite'
 import { promisify } from 'node:util'
 import { setTimeout as delay } from 'node:timers/promises'
 import { approvalOrigin } from './approval-origin.mjs'
-import { trustedProject } from './approval-trust.mjs'
+import { projectTrust } from './approval-trust.mjs'
 import { record, step } from './approval-diagnostics.mjs'
 
 const run = promisify(execFile)
 const message = 'AgentDeck · Проверь ожидающие запросы Claude'
+
+async function trustedProject(cwd) {
+  const reason = await projectTrust(cwd)
+  record('route_trust', reason)
+
+  return reason === 'trusted'
+}
 
 async function destination(folder) {
   const flags = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK
