@@ -66,5 +66,5 @@ export function approvalAlert() {
     log('adv_closed', sound || missing(), start)
   }
 
-  return { poll, close }
+  return { poll, close, received: () => Boolean(sound) }
 }

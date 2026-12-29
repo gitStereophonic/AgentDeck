@@ -443,6 +443,161 @@ test('concurrent sessions in one checkout resolve out of order without duplicate
   assert.equal(await answer(queue, right.ticket, 'full'), resultCodes.expired)
   assert.equal(await answer(queue, left.ticket, 'decline'), resultCodes.declined)
   assert.deepEqual(await first, { id: alpha.id, action: 'merge', status: 'declined' })
+  assert.deepEqual(queue.reports().map(r => [r.session, r.action, r.status]), [
+    ['Alpha', 'merge', 'declined'], ['Beta', 'approve full', 'approved']
+  ])
   assert.equal(queue.summary().count, 0)
   assert.equal(notify.mock.callCount(), 0)
+})
+
+function reports(queue, ticket) {
+  return deviceApproval(queue, ticket ? Buffer.concat([Buffer.from([31]), ticket]) : Buffer.from([31, 1]))
+}
+
+test('reports separate alert, preview, answer receipt and final scope check without exposing payloads', async t => {
+  const { queue, agents: [agent], submit, checkout } = setup(t)
+  const job = submit(agent, merge)
+  await flush()
+  const [{ id }] = queue.list(true)
+  const { alert } = queue.summary(0)
+  queue.summary(alert | 0x20000000)
+  const { ticket } = await preview(queue, id)
+  const waiting = await reports(queue, ticket)
+  assert.deepEqual([...waiting.subarray(4, 8)], [3, 7, 0, 3])
+  advance(t, queue, 3000)
+  checkout.head = 'f'.repeat(40)
+  const result = answer(queue, ticket, 'merge')
+  const checking = await reports(queue, ticket)
+  assert.deepEqual([...checking.subarray(4, 8)], [3, 8, 0, 7])
+  assert.equal(await result, resultCodes.stale)
+  assert.equal((await job).reason, 'scope_changed')
+  const frame = await reports(queue)
+  assert.deepEqual([...frame.subarray(0, 8)], [31, 58, 0, 1, 3, 5, 7, 7])
+  assert.equal(frame.subarray(8, 12).toString('hex'), id.slice(0, 8))
+  assert.equal(frame.readUInt32LE(12), 1)
+  assert.equal(frame.readUInt32LE(16), 4)
+  assert.equal(frame.readUInt32LE(20), 4)
+  assert.equal(frame.toString('ascii', 26, 31), agent.name)
+
+  for (const value of [ticket, agent.sessionId, agent.cwd, merge.text, merge.target, checkout.head]) {
+    assert.equal(frame.includes(value), false)
+  }
+
+  assert.deepEqual(await reports(queue, ticket), frame)
+  assert.equal(await answer(queue, ticket, 'merge'), resultCodes.expired)
+  assert.deepEqual(await reports(queue), frame)
+  t.mock.timers.tick(300001)
+  assert.equal((await reports(queue, ticket))[3], 0)
+  assert.deepEqual(await reports(queue), frame)
+})
+
+test('history ends at handoff and cannot reveal a later Mac decision', async t => {
+  const { queue, agents: [agent], submit, signal } = setup(t)
+  const job = submit(agent, merge)
+  await flush()
+  const [{ id }] = queue.list(true)
+  const { ticket } = await preview(queue, id)
+  t.mock.timers.tick(10001)
+  await flush()
+  const frame = await reports(queue)
+  assert.deepEqual([...frame.subarray(4, 8)], [3, 9, 1, 2])
+  assert.equal((await deviceApproval(queue, Buffer.concat([Buffer.from([27]), ticket])))[3], 5)
+  assert.equal(await answer(queue, ticket, 'merge'), resultCodes.expired)
+  assert.equal(await queue.review(id, async () => ({ action: 'decline' }), signal), 'declined')
+  assert.equal((await job).status, 'declined')
+  assert.deepEqual(await reports(queue), frame)
+  const mac = submit(agent, merge)
+  await flush()
+  t.mock.timers.tick(240001)
+  assert.equal((await mac).status, 'expired')
+  assert.deepEqual(await reports(queue), frame)
+})
+
+test('receipt of an answer during a Git outage never grants a new preview', async t => {
+  let unavailable = false
+  const { queue, agents: [agent], submit } = setup(t, {
+    git: async () => {
+      if (unavailable) {
+        throw new Error('offline')
+      }
+
+      return { head: 'a'.repeat(40) }
+    }
+  })
+  const job = submit(agent, merge)
+  await flush()
+  const [{ id }] = queue.list(true)
+  const { ticket } = await preview(queue, id)
+  unavailable = true
+  assert.equal(await answer(queue, ticket, 'merge'), 7)
+  assert.deepEqual([...(await reports(queue, ticket)).subarray(4, 8)], [3, 7, 4, 6])
+  unavailable = false
+  const next = await preview(queue, id)
+  assert.equal(await answer(queue, ticket, 'merge'), resultCodes.expired)
+  assert.deepEqual([...(await reports(queue, ticket)).subarray(4, 8)], [3, 5, 4, 6])
+  assert.deepEqual([...(await reports(queue, next.ticket)).subarray(4, 8)], [3, 7, 0, 2])
+  assert.equal(await answer(queue, next.ticket, 'decline'), resultCodes.declined)
+  assert.equal((await job).status, 'declined')
+})
+
+test('history is bounded, newest first and read-only even for unanswered alerts', async t => {
+  const { queue, agents: [agent], submit } = setup(t, { lifetime: 100 })
+  await assert.rejects(reports(queue, Buffer.alloc(8)))
+  await assert.rejects(deviceApproval(queue, Buffer.from([31, 2])))
+
+  for (let i = 0; i < 33; ++i) {
+    agent.name = 'Session ' + i
+    const job = submit(agent, { action: 'test' })
+    await flush()
+    const { alert } = queue.summary(0)
+    queue.summary(alert | 0x20000000)
+    t.mock.timers.tick(101)
+    assert.equal((await job).status, 'expired')
+  }
+
+  const rows = queue.reports()
+  assert.equal(rows.length, 32)
+  assert.equal(rows[0].session, 'Session 32')
+  assert.equal(rows.at(-1).session, 'Session 1')
+  rows[0].status = 'approved'
+  const frame = await reports(queue)
+  assert.equal(frame.length, 4 + 32 * 54)
+  assert.equal(frame.readUInt16LE(1), frame.length)
+  assert.deepEqual([...frame.subarray(3, 8)], [32, 5, 4, 0, 1])
+})
+
+test('a lost reply can be checked by ticket without repeating the approval', async t => {
+  const { queue, agents: [agent], submit } = setup(t)
+  const job = submit(agent, merge)
+  await flush()
+  const { ticket } = await preview(queue, queue.list(true)[0].id)
+  await answer(queue, ticket, 'merge')
+  assert.equal((await job).status, 'approved')
+  t.mock.timers.tick(20000)
+  queue.summary(0)
+  assert.deepEqual([...(await reports(queue, ticket)).subarray(4, 8)], [3, 1, 0, 6])
+  assert.equal((await reports(queue, Buffer.alloc(16)))[3], 0)
+  assert.equal((await deviceApproval(queue, Buffer.concat([Buffer.from([27]), ticket])))[3], 1)
+  assert.equal(queue.summary().count, 0)
+  assert.equal(queue.reports().length, 1)
+})
+
+test('expiry during the final Git check records receipt but never approval', async t => {
+  const gate = Promise.withResolvers()
+  let blocked = false
+  const { queue, agents: [agent], submit } = setup(t, {
+    lifetime: 3000, git: async () => blocked ? gate.promise : {}
+  })
+  const job = submit(agent, merge)
+  await flush()
+  const { ticket } = await preview(queue, queue.list(true)[0].id)
+  blocked = true
+  const reply = answer(queue, ticket, 'merge')
+  await flush()
+  t.mock.timers.tick(3001)
+  assert.equal((await job).status, 'expired')
+  gate.resolve({})
+  assert.equal(await reply, resultCodes.expired)
+  assert.deepEqual([...(await reports(queue, ticket)).subarray(4, 8)], [3, 4, 0, 6])
+  assert.equal(queue.reports().length, 1)
 })

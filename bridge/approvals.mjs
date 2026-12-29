@@ -103,6 +103,7 @@ export function approvalQueue(listAgents, {
 } = {}) {
   const pending = new Map()
   const receipts = new Map()
+  const history = []
   const closed = new Map()
   let generation = 0
   let token = 0
@@ -110,8 +111,18 @@ export function approvalQueue(listAgents, {
   let bashUntil = 0
   let codexUntil = 0
 
-  // Store only the last preview ticket and its outcome, never a proposal or a grant
-  function remember(ticket, status) {
+  // Keep device metadata in memory only, separate from proposals and Mac reviews
+  function report(entry, status, reason = entry.retryReason) {
+    const { session, action } = entry.view
+
+    return {
+      ref: entry.id.slice(0, 8), session, action, status, reason,
+      created: entry.created, at: Date.now(), receivedAt: entry.receivedAt,
+      alerted: entry.alert.received(), previewed: Boolean(entry.ticket)
+    }
+  }
+
+  function remember(ticket, row) {
     if (receipts.size >= 64) {
       const oldest = receipts.keys().next().value
       clearTimeout(receipts.get(oldest).timer)
@@ -120,7 +131,24 @@ export function approvalQueue(listAgents, {
 
     const timer = setTimeout(() => receipts.delete(ticket), 300_000)
     timer.unref()
-    receipts.set(ticket, { status, timer })
+    receipts.set(ticket, { row, timer })
+  }
+
+  function endDevice(entry, status, reason) {
+    const row = report(entry, status, reason)
+    history.unshift(row)
+
+    if (history.length > 32) {
+      history.pop()
+    }
+
+    if (entry.ticket) {
+      remember(entry.ticket, row)
+      delete entry.ticket
+    }
+
+    entry.alert.close()
+    entry.alert = null
   }
 
   async function snapshot(owner, proposal, rechecking = false) {
@@ -214,7 +242,6 @@ export function approvalQueue(listAgents, {
 
     clearTimeout(entry.timer)
     clearTimeout(entry.connectionTimer)
-    entry.alert?.close()
     entry.signal.removeEventListener('abort', entry.cancel)
 
     // A slow Git check can cross the deadline before the timer callback runs
@@ -223,8 +250,8 @@ export function approvalQueue(listAgents, {
       reason = undefined
     }
 
-    if (entry.ticket) {
-      remember(entry.ticket, status)
+    if (entry.alert) {
+      endDevice(entry, status, reason)
     }
 
     // Remember delivery only, never the decision or the contents of a closed form
@@ -312,20 +339,21 @@ export function approvalQueue(listAgents, {
   }
 
   function handoff(entry, reason) {
+    if (Date.now() >= entry.expires) {
+      finish(entry, 'expired')
+
+      return
+    }
+
     if (entry.deviceOnly) {
       record('route', reason)
+      entry.retryReason = reason
       finish(entry, 'fallback')
 
       return
     }
 
-    if (entry.ticket) {
-      remember(entry.ticket, 'stale')
-      delete entry.ticket
-    }
-
-    entry.alert.close()
-    entry.alert = null
+    endDevice(entry, 'handoff', reason)
     clearTimeout(entry.connectionTimer)
     generation = (generation + 1) & 255
     record('route', reason)
@@ -553,6 +581,12 @@ export function approvalQueue(listAgents, {
 
     entry.deciding = true
 
+    if (entry.alert) {
+      entry.receivedAt = Date.now()
+      entry.retryReason = undefined
+      record('device_answer', 'received')
+    }
+
     if (word !== entry.proposal.action) {
       return finish(entry, word === 'decline' ? 'declined' : 'cancelled')
     }
@@ -565,6 +599,7 @@ export function approvalQueue(listAgents, {
       entry.round = Promise.withResolvers()
       entry.deciding = false
       entry.needsPreview = true
+      entry.retryReason = reason
       record('decision', 'preview_required')
 
       if (entry.alert) {
@@ -593,7 +628,13 @@ export function approvalQueue(listAgents, {
     const reason = await recheck(entry)
 
     if (!entry.alert || entry.deciding || entry.round !== round || pending.get(id) !== entry ||
-        remainingConnection(entry) <= 0 || recheckUnavailable(reason)) {
+        remainingConnection(entry) <= 0) {
+      return null
+    }
+
+    if (recheckUnavailable(reason)) {
+      entry.retryReason = reason
+
       return null
     }
 
@@ -611,7 +652,13 @@ export function approvalQueue(listAgents, {
       return null
     }
 
+    if (entry.ticket) {
+      remember(entry.ticket, report(entry, 'stale', entry.retryReason ?? 'preview_replaced'))
+    }
+
     entry.ticket = randomUUID()
+    entry.receivedAt = undefined
+    entry.retryReason = undefined
     entry.needsPreview = false
 
     return { ticket: entry.ticket, action: entry.proposal.action, expires: entry.expires, body }
@@ -624,18 +671,32 @@ export function approvalQueue(listAgents, {
     return decide(entry, word)
   }
 
-  function outcome(ticket) {
+  function deviceReport(ticket) {
     const entry = ticket && [...pending.values()].find(item => item.ticket === ticket)
 
     if (!entry) {
-      return receipts.get(ticket)?.status ?? 'unknown'
+      return receipts.get(ticket)?.row
     }
 
-    if (Date.now() >= entry.expires) {
-      return 'expired'
+    const status = Date.now() >= entry.expires ? 'expired' : entry.deciding ? 'checking' : 'waiting'
+
+    return report(entry, status)
+  }
+
+  function outcome(ticket) {
+    const status = deviceReport(ticket)?.status
+
+    return status === 'handoff' ? 'stale' : status === 'fallback' ? 'unknown' : status ?? 'unknown'
+  }
+
+  function reports(ticket) {
+    if (ticket === undefined) {
+      return structuredClone(history)
     }
 
-    return entry.deciding ? 'checking' : 'waiting'
+    const row = deviceReport(ticket)
+
+    return row ? [{ ...row }] : []
   }
 
   // Only the original request may act on the decision made on ADV
@@ -727,5 +788,5 @@ export function approvalQueue(listAgents, {
     }
   }
 
-  return { request, bash, codex, list, noticeState, opened, review, summary, preview, answer, outcome }
+  return { request, bash, codex, list, noticeState, opened, review, summary, preview, answer, outcome, reports }
 }
