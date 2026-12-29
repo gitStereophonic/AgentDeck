@@ -1,2 +1,21 @@
-firmware/.pio/
-firmware/.agentdeck/
+# Local builds, device pairing and the private OTA archive
+.pio/
+.agentdeck/
+
+# Copies of generated files and flash backups outside their usual directories
+pair.h
+key
+funnel
+*.pem
+*.key
+*.adv
+*.bin
+*.elf
+**/ota/[0-9]*.json
+**/ota/*.json.tmp
+
+# Local settings
+.env
+.env.*
+!.env.example
+.DS_Store
