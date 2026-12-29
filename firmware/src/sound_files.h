@@ -43,7 +43,11 @@ bool valid(const char* name) {
 
   return true;
 }
+}
 
+#include "sound_install.h"
+
+namespace SoundFiles {
 struct Clip {
   std::unique_ptr<int16_t[]> samples;
   int length;
@@ -190,6 +194,10 @@ void serviceCard() {
   Job queued = Queued;
 
   if (!job.compare_exchange_strong(queued, Running)) {
+    if (queued == Idle && SoundLibrary::installPack) {
+      SoundPack::service();
+    }
+
     return;
   }
 

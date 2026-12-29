@@ -170,6 +170,10 @@ bool prepare(const char* file, SoundFiles::Clip& audio) {
       }
 
       SoundMenu::notice = SoundMenu::catalog.count ? "" : "Built-in sounds only   R scan";
+
+      if (SoundLibrary::installPack && current && *SoundPack::notice()) {
+        SoundMenu::notice = SoundPack::notice();
+      }
     } else if (match && ok && current) {
       audio = std::move(clip);
     }

@@ -1002,6 +1002,11 @@ void loop() {
 
   Ota::confirmBoot();
 
+  if (SoundLibrary::installPack && Ota::health.phase == Ota::BootHealth::Passed &&
+      SoundPack::poll() && SoundMenu::active) {
+    SoundMenu::refresh();
+  }
+
   static uint32_t reported;
 
   if (millis() - reported > 4000) {

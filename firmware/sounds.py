@@ -1,5 +1,6 @@
 """Generate short, non-musical UI effects as mono PCM in flash"""
 from math import exp, pi, sin, tanh
+from os import getenv
 from pathlib import Path
 
 Import("env")
@@ -62,7 +63,12 @@ for index, (name, signal) in enumerate(effects.items()):
   lines.append("};")
   entries.append(f'  {{"@{name}", sound{index}, {len(pcm)}}},')
 
-lines.extend(["static const Sound bank[] = {", *entries, "};", "}"])
+pack = ["Approve-Pulse", "Approve-Tap", "Question-Rise", "Question-Pop", "Reminder-Fall", "Reminder-Echo"]
+indices = ", ".join(str(list(effects).index(name)) for name in pack)
+install = "true" if getenv("AGENTDECK_INSTALL_SOUNDS") == "1" else "false"
+lines.extend(["static const Sound bank[] = {", *entries, "};",
+              f"static constexpr bool installPack = {install};",
+              f"static constexpr uint8_t pack[] = {{{indices}}};", "}"])
 folder = Path(env.subst("$BUILD_DIR")) / "generated"
 folder.mkdir(parents=True, exist_ok=True)
 header = folder / "sound_bank.h"
