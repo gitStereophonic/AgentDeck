@@ -3,11 +3,12 @@ import { open } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { claudeFile, fileVersion } from './activity.mjs'
+import { claudeFile, claudeVersion, fileVersion } from './activity.mjs'
 import { address } from './delivery.mjs'
 
 const claudeCache = new Map()
 const maxTail = 2 * 1024 * 1024
+const maxHistoryTail = 8 * 1024 * 1024
 const maxText = 12000
 
 function notice(agent, row, id, time, text, current, question = false) {
@@ -137,9 +138,8 @@ function codexHistory(row) {
   }
 }
 
-function claudeMessages(row, lines, history) {
-  const items = []
-  let current = true
+function claudeMessages(row, lines, history, scan) {
+  const { items } = scan
 
   for (let i = lines.length - 1; i >= 0 && items.length < (history ? 20 : 1); i--) {
     let entry
@@ -155,7 +155,7 @@ function claudeMessages(row, lines, history) {
     }
 
     if (entry.type === 'user') {
-      current = false
+      scan.current = false
 
       if (history && !entry.isCompactSummary && entry.message?.role === 'user') {
         const text = inputText(entry.message.content)
@@ -179,7 +179,7 @@ function claudeMessages(row, lines, history) {
     if (Array.isArray(content) && stop === 'end_turn') {
       const text = content.filter(block => block?.type === 'text' && typeof block.text === 'string')
         .map(block => block.text).join('\n\n')
-      const reply = notice(0, row, entry.uuid, time, text, current)
+      const reply = notice(0, row, entry.uuid, time, text, scan.current)
 
       if (reply) {
         items.push(reply)
@@ -187,7 +187,7 @@ function claudeMessages(row, lines, history) {
     }
 
     // Only user-facing questions from a still outstanding prompt are shown
-    if (current && row.pose === 2 && stop === 'tool_use' && Array.isArray(content)) {
+    if (scan.current && row.pose === 2 && stop === 'tool_use' && Array.isArray(content)) {
       const ask = content.find(block => block?.type === 'tool_use' && block.name === 'AskUserQuestion')
       const questions = ask?.input?.questions
 
@@ -201,10 +201,58 @@ function claudeMessages(row, lines, history) {
       }
     }
 
-    current = false
+    scan.current = false
+  }
+}
+
+async function readClaudeTail(file, size, row, history) {
+  const scan = { items: [], current: true }
+  const floor = Math.max(0, size - (history ? maxHistoryTail : maxTail))
+  let end = size
+  let length = 64 * 1024
+  let carry = Buffer.alloc(0)
+
+  while (end > floor && scan.items.length < (history ? 20 : 1)) {
+    const start = Math.max(floor, end - length)
+    const chunk = Buffer.allocUnsafe(end - start)
+    const { bytesRead } = await file.read(chunk, 0, chunk.length, start)
+
+    if (bytesRead !== chunk.length) {
+      return null
+    }
+
+    // Join split JSON records as bytes, including any partial UTF-8 character
+    const block = carry.length ? Buffer.concat([chunk, carry]) : chunk
+    const cut = start ? block.indexOf(10) + 1 : 0
+    end = start
+    length *= 2
+
+    if (start && !cut) {
+      carry = block
+      continue
+    }
+
+    carry = block.subarray(0, cut)
+    claudeMessages(row, block.toString('utf8', cut).split('\n'), history, scan)
   }
 
-  return items
+  return scan.items
+}
+
+function readableVersion(previous, next, history) {
+  if (!previous || !next) {
+    return false
+  }
+
+  if (!history || previous === next) {
+    return previous === next
+  }
+
+  // A growing transcript is useful for reading, never for authorizing a reply
+  const [dev, ino, size] = previous.split(':')
+  const [newDev, newIno, newSize] = next.split(':')
+
+  return dev === newDev && ino === newIno && BigInt(newSize) > BigInt(size)
 }
 
 async function claudeReply(row, history = false) {
@@ -226,29 +274,26 @@ async function claudeReply(row, history = false) {
 
   try {
     const info = await file.stat({ bigint: true })
+    const startVersion = fileVersion(info)
 
-    if (fileVersion(info) !== version[1]) {
+    if (!readableVersion(version[1], startVersion, history)) {
       return null
     }
 
-    const size = Number(info.size)
-    const start = Math.max(0, size - maxTail)
-    const buffer = Buffer.alloc(size - start)
-    const { bytesRead } = await file.read(buffer, 0, buffer.length, start)
+    const items = await readClaudeTail(file, Number(info.size), row, history)
+    const endVersion = await claudeVersion(root, id, cwd)
 
-    if (bytesRead !== buffer.length || fileVersion(await file.stat({ bigint: true })) !== version[1]) {
+    if (!items || !readableVersion(startVersion, endVersion, history)) {
       return null
     }
-
-    const lines = buffer.toString('utf8').split('\n')
-
-    if (start) {
-      lines.shift()
-    }
-
-    const items = claudeMessages(row, lines, history)
 
     if (history) {
+      if (endVersion !== version[1]) {
+        for (const item of items) {
+          item.revision = null
+        }
+      }
+
       return items
     }
 
@@ -275,7 +320,9 @@ export async function sessionHistory(lists, agent, key) {
     return null
   }
 
-  return { items, writable: Boolean(row.canSend || row.canDirect) }
+  const writable = Boolean(row.canSend || row.canDirect) && (agent !== 0 || Boolean(items[0]?.revision))
+
+  return { items, writable }
 }
 
 export async function inbox([claude, codex]) {
