@@ -16,8 +16,8 @@ if (!['prepare', 'publish'].includes(action) || process.argv.length > (action ==
 mkdirSync(releases, { recursive: true, mode: 0o700 })
 // The signed OTA counter must stay ahead of all previously installed builds
 const previous = latest()
-// Stable session and cache lists ship with v1.13
-const version = Math.max(series.first + 13, previous + 1)
+// Partition diagnostics ship with v1.14
+const version = Math.max(series.first + 14, previous + 1)
 const label = labelFor(version)
 const tag = 'AgentDeck-ADV/' + String(version).padStart(9, '0') + ' ' + label
 

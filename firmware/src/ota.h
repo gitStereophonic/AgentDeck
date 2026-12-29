@@ -1,6 +1,7 @@
 #pragma once
 
 #include <esp_ota_ops.h>
+#include <esp_flash.h>
 #include <mbedtls/pk.h>
 #include <mbedtls/sha256.h>
 
@@ -14,7 +15,7 @@ enum Page { Closed, Review, Connecting, Writing, Checking, Reboot, Result };
 Page page = Closed;
 uint32_t wanted, progress;
 const char* message = "";
-bool fromA;
+bool fromA, details;
 constexpr size_t slotSize = 0x180000;
 constexpr size_t blockSize = 4096;
 
@@ -35,23 +36,135 @@ void confirmBoot() {
   }
 }
 
-const esp_partition_t* target() {
-  const auto* a = esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_OTA_0, "AgentDeck");
-  const auto* b = esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_OTA_2, "AgentDeck B");
-  const auto* home = esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_OTA_1, "Smart Home");
-  const auto* running = esp_ota_get_running_partition();
+// Both supported layouts have the same system partitions and AgentDeck slots
+struct Expected {
+  esp_partition_type_t type;
+  esp_partition_subtype_t subtype;
+  uint32_t address, size;
+  const char* label;
+};
 
-  // ota_1 belongs to Smart Home, never use the default next partition
-  if (!running || !a || !b || !home || a->address != 0x270000 || a->size != slotSize ||
-      home->address != 0x3f0000 || home->size != 0x140000 || b->address != 0x530000 || b->size != slotSize) {
-    return nullptr;
+constexpr Expected expected[] = {
+  {ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_NVS, 0x9000, 0x5000, "nvs"},
+  {ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_OTA, 0xe000, 0x2000, "otadata"},
+  {ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_TEST, 0x10000, 0x150000, "app0"},
+  {ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_COREDUMP, 0x160000, 0x10000, "coredump"},
+  {ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_SPIFFS, 0x170000, 0x70000, "spiffs"},
+  {ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_OTA_0, 0x270000, slotSize, "AgentDeck"},
+  {ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_OTA_1, 0x3f0000, 0x140000, "Smart Home"},
+  {ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_OTA_2, 0x530000, slotSize, "AgentDeck B"},
+  {ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_OTA_3, 0x6b0000, 0x150000, "Voice Notes"}
+};
+
+struct Report {
+  const esp_partition_t *a, *b, *running, *boot, *dest;
+  const char *issue, *state;
+  char reason[32];
+
+  const char* mismatch(const char* label, const char* field) {
+    snprintf(reason, sizeof(reason), "%s %s", label, field);
+
+    return reason;
+  }
+} report;
+
+const char* checkLayout() {
+  constexpr size_t count = sizeof(expected) / sizeof(expected[0]);
+  bool found[count] = {};
+  const char* issue = nullptr;
+  auto it = esp_partition_find(ESP_PARTITION_TYPE_ANY, ESP_PARTITION_SUBTYPE_ANY, nullptr);
+
+  while (it) {
+    const auto* part = esp_partition_get(it);
+    size_t i = 0;
+
+    while (i < count && (expected[i].type != part->type || expected[i].subtype != part->subtype)) {
+      i++;
+    }
+
+    if (part->type == ESP_PARTITION_TYPE_APP && part->subtype == ESP_PARTITION_SUBTYPE_APP_OTA_0) {
+      report.a = part;
+    } else if (part->type == ESP_PARTITION_TYPE_APP && part->subtype == ESP_PARTITION_SUBTYPE_APP_OTA_2) {
+      report.b = part;
+    }
+
+    if (i == count || found[i]) {
+      issue = "Extra or duplicate partition";
+    } else {
+      const Expected& spec = expected[i];
+      found[i] = true;
+
+      if (part->flash_chip != esp_flash_default_chip || part->encrypted) {
+        issue = report.mismatch(spec.label, "flash flags");
+      } else if (part->address != spec.address) {
+        issue = report.mismatch(spec.label, "address");
+      } else if (part->size != spec.size) {
+        issue = report.mismatch(spec.label, "size");
+      } else if (strcmp(part->label, spec.label)) {
+        issue = report.mismatch(spec.label, "label");
+      }
+    }
+
+    it = esp_partition_next(it);
   }
 
-  if (running->address == a->address) {
-    return b;
+  if (ESP.getFlashChipSize() != 0x800000) {
+    return "Expected 8 MiB flash";
   }
 
-  return running->address == b->address ? a : nullptr;
+  for (size_t i = 0; i < count; i++) {
+    if (!found[i] && expected[i].subtype != ESP_PARTITION_SUBTYPE_APP_OTA_3) {
+      return report.mismatch(expected[i].label, "missing");
+    }
+  }
+
+  return issue;
+}
+
+const char* stateName(const esp_partition_t* running) {
+  esp_ota_img_states_t state;
+  const auto result = esp_ota_get_state_partition(running, &state);
+
+  if (result != ESP_OK) {
+    return result == ESP_ERR_NOT_FOUND ? "No record" : "Read error";
+  }
+
+  switch (state) {
+    case ESP_OTA_IMG_NEW: return "New";
+    case ESP_OTA_IMG_PENDING_VERIFY: return "Pending";
+    case ESP_OTA_IMG_VALID: return "Valid";
+    case ESP_OTA_IMG_INVALID: return "Invalid";
+    case ESP_OTA_IMG_ABORTED: return "Aborted";
+    case ESP_OTA_IMG_UNDEFINED: return "Undefined";
+    default: return "Unknown";
+  }
+}
+
+void inspect() {
+  report = {};
+  report.running = esp_ota_get_running_partition();
+  report.issue = checkLayout();
+  report.state = "--";
+
+  if (report.issue) {
+    return;
+  }
+
+  report.boot = esp_ota_get_boot_partition();
+
+  if (!report.running || (report.running != report.a && report.running != report.b)) {
+    report.issue = "Not running from A or B";
+    return;
+  }
+
+  report.state = stateName(report.running);
+
+  if (report.boot != report.running) {
+    report.issue = "Boot slot mismatch";
+    return;
+  }
+
+  report.dest = report.running == report.a ? report.b : report.a;
 }
 
 bool available() {
@@ -60,21 +173,22 @@ bool available() {
 
 void open() {
   page = Result;
+  details = false;
   wanted = offeredVersion;
-  const auto* dest = target();
+  inspect();
 
   if (!otaVersion) {
     message = "OTA not configured";
   } else if (!linked) {
     message = "Mac offline";
-  } else if (!dest) {
-    message = "Check OTA layout via USB";
+  } else if (!report.dest) {
+    message = "OTA blocked - D for details";
   } else if (!wanted) {
     message = "No release on Mac";
   } else if (!available()) {
     message = "Up to date";
   } else {
-    fromA = dest->subtype == ESP_PARTITION_SUBTYPE_APP_OTA_2;
+    fromA = report.running == report.a;
     page = Review;
   }
 }
@@ -221,6 +335,26 @@ const char* install(const esp_partition_t* dest) {
 }
 
 void key(bool back, bool enter) {
+  auto& keys = M5Cardputer.Keyboard;
+  const bool toggle = keys.isPressed() == 1 && keys.isKeyPressed('d');
+
+  if (details) {
+    if (back || toggle) {
+      details = false;
+    } else if (keys.isPressed() == 1 && keys.isKeyPressed('r')) {
+      inspect();
+    }
+
+    return;
+  }
+
+  if (toggle && (page == Review || page == Result)) {
+    inspect();
+    details = true;
+
+    return;
+  }
+
   if (back || (page == Result && enter)) {
     page = Closed;
 
@@ -231,9 +365,10 @@ void key(bool back, bool enter) {
     return;
   }
 
-  const auto* dest = target();
+  inspect();
+  const auto* dest = report.dest;
 
-  if (!dest || !available() || offeredVersion != wanted || millis() < 5000) {
+  if (!dest || fromA != (report.running == report.a) || !available() || offeredVersion != wanted || millis() < 5000) {
     message = "Recheck update";
     page = Result;
 
@@ -267,7 +402,47 @@ String versionLabel(uint32_t build) {
   return String("v") + otaMajor + "." + (build - otaFirstBuild);
 }
 
+const char* slotName(const esp_partition_t* part) {
+  if (!part) {
+    return "--";
+  }
+
+  return part == report.a ? "A" : part == report.b ? "B" : "Other";
+}
+
+void drawSlot(const char* name, const esp_partition_t* part, int y) {
+  char address[24] = "--", size[20] = "--";
+
+  if (part) {
+    snprintf(address, sizeof(address), "0x%06lX", (unsigned long)part->address);
+    snprintf(size, sizeof(size), "%lu KiB", (unsigned long)part->size / 1024);
+  }
+
+  text(name, 20, y, 0x67df);
+  text(address, 90, y, TFT_WHITE);
+  text(size, 192, y, TFT_WHITE);
+}
+
+void drawReport() {
+  box(0, 16, 240, 16, 0x2148);
+  text(String("OTA PARTITIONS   ") + versionLabel(otaVersion), 120, 20, 0x67df);
+  text(String("Run ") + slotName(report.running) + "   Boot " + slotName(report.boot) +
+       "   Target " + slotName(report.dest), 120, 36, TFT_WHITE);
+  drawSlot("A", report.a, 51);
+  drawSlot("B", report.b, 65);
+  text(String("OTA state   ") + report.state, 120, 80, 0xb59c);
+  text(report.issue ? String("Blocked: ") + report.issue : String("Layout OK"),
+       120, 96, report.issue ? TFT_YELLOW : 0x77d8);
+  box(0, 115, 240, 20, 0x2148);
+  text("R refresh   D / Esc back", 120, 121, 0xb59c);
+}
+
 void render() {
+  if (details) {
+    drawReport();
+    return;
+  }
+
   const uint16_t accent = page == Result ? TFT_WHITE : TFT_YELLOW;
   text("AGENTDECK  OTA", 120, 24, 0x67df);
   String versions = versionLabel(otaVersion);
@@ -291,7 +466,7 @@ void render() {
     text("Keep power on", 120, 85, TFT_WHITE);
   }
 
-  const char* hint = page == Review ? "Enter install   Esc back" : page == Result ? "Esc back" :
+  const char* hint = page == Review ? "Enter install  D details  Esc back" : page == Result ? "D details   Esc back" :
                      page == Writing ? "Esc cancel" : "Keep power on";
   text(hint, 120, 119, 0xb59c);
 }
