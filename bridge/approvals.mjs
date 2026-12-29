@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { realpath, stat } from 'node:fs/promises'
 import { isDeepStrictEqual } from 'node:util'
-import { acceptsWorktree, approvalGit, approvalGitFailure } from './git.mjs'
+import { acceptsWorktree, approvalGit, approvalGitFailure, validFocus } from './git.mjs'
 import { alertToken, approvalAlert } from './approval-alerts.mjs'
 import { bashInput, bashRejection } from './bash-permission.mjs'
 import { projectTrust } from './approval-trust.mjs'
@@ -14,6 +14,7 @@ const fields = new Map([
   ['post', ['target', 'text']],
   ['delete', ['target', 'text']],
   ['approve full', ['target', 'text']],
+  ['approve focused', ['target', 'text']],
   ['test', []]
 ])
 
@@ -22,7 +23,7 @@ function printable(value, limit, multiline = false) {
     !/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u.test(multiline ? value.replaceAll('\n', '') : value)
 }
 
-function valid({ action, target, text, worktree, ...other }) {
+function valid({ action, target, text, worktree, paths, ...other }) {
   const required = fields.get(action)
 
   if (worktree !== undefined && (!acceptsWorktree(action) ||
@@ -30,7 +31,7 @@ function valid({ action, target, text, worktree, ...other }) {
     return false
   }
 
-  if (!required || Object.keys(other).length ||
+  if (!required || Object.keys(other).length || (paths !== undefined && action !== 'approve focused') ||
       (required.includes('text') ? !printable(text, 4000, true) : text !== undefined) ||
       (required.includes('target') ? !printable(target, 512) : target !== undefined)) {
     return false
@@ -54,6 +55,10 @@ function valid({ action, target, text, worktree, ...other }) {
     }
 
     return target === 'remote-branch' && /^refs\/remotes\/[a-zA-Z0-9][\w.-]{0,63}\/[^\n]+$/.test(text)
+  }
+
+  if (action === 'approve focused') {
+    return validFocus(target, paths) && text.startsWith('STATUS: BLOCKED\n')
   }
 
   if (action === 'approve full') {
@@ -110,6 +115,7 @@ export function approvalQueue(listAgents, {
   let deviceUntil = 0
   let bashUntil = 0
   let codexUntil = 0
+  let focusedUntil = 0
 
   // Keep device metadata in memory only, separate from proposals and Mac reviews
   function report(entry, status, reason = entry.retryReason) {
@@ -231,7 +237,7 @@ export function approvalQueue(listAgents, {
     const view = { ...proposal, session: name || 'Claude', sessionId, cwd, checkout }
 
     const serialized = JSON.stringify(view)
-    const largeDiff = proposal.action === 'merge' || proposal.action === 'approve full'
+    const largeDiff = ['merge', 'approve full', 'approve focused'].includes(proposal.action)
 
     // Bash is device-only and must fit the complete encoded preview in fitsDevice
     if (!printable(view.session, 256) || (!largeDiff && proposal.action !== 'bash' && serialized.length > 8000)) {
@@ -365,6 +371,10 @@ export function approvalQueue(listAgents, {
   }
 
   function remainingConnection(entry) {
+    if (entry.proposal.action === 'approve focused') {
+      return focusedUntil - performance.now()
+    }
+
     if (entry.proposal.action === 'codex') {
       return codexUntil - performance.now()
     }
@@ -503,7 +513,7 @@ export function approvalQueue(listAgents, {
     }
   }
 
-  function summary(receipt) {
+  function summary(receipt, supportsFocused = false) {
     // A final recheck still needs the Bridge even after the buttons disappear
     const active = [...pending.values()].filter(e => e.expires > Date.now())
 
@@ -521,6 +531,7 @@ export function approvalQueue(listAgents, {
     const state = codexReceipts.indexOf(receipt >>> 28)
     deviceUntil = performance.now() + 10_000
     codexUntil = state >= 0 ? deviceUntil : 0
+    focusedUntil = supportsFocused ? deviceUntil : 0
     bashUntil = state >= 0 || receipt >>> 31 ? deviceUntil : 0
 
     if (state >= 0) {
@@ -537,7 +548,7 @@ export function approvalQueue(listAgents, {
         continue
       }
 
-      if (entry.deviceOnly && remainingConnection(entry) <= 0) {
+      if (remainingConnection(entry) <= 0) {
         watchConnection(entry)
         continue
       }

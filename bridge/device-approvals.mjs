@@ -1,7 +1,7 @@
 import { recheckUnavailable } from './approvals.mjs'
 
 // This codec is used only by the verified Cardputer peer on the private socket
-const actions = ['', 'commit', 'push', 'merge', 'post', 'test', 'delete', 'approve full', 'bash', 'codex']
+const actions = ['', 'commit', 'push', 'merge', 'post', 'test', 'delete', 'approve full', 'bash', 'codex', 'approve focused']
 const outcomes = ['unknown', 'approved', 'declined', 'test-only', 'expired', 'stale', 'cancelled', 'waiting', 'checking']
 const reportStates = [...outcomes, 'handoff', 'fallback']
 const reportReasons = [
@@ -48,7 +48,7 @@ function encodeReport(row) {
 // Quote every value separately so a proposed message cannot add a field
 function render(view) {
   const { session, sessionId, cwd, action, target, text, checkout } = view
-  const fields = { action, session, sessionId, cwd, target, ...checkout, text, ...view.input }
+  const fields = { action, session, sessionId, cwd, target, paths: view.paths, ...checkout, text, ...view.input }
   const lines = Object.entries(fields).filter(([, value]) => value !== undefined)
     .map(([name, value]) => name + ' ' + JSON.stringify(value))
   const escaped = lines.join('\n').replace(/[^\x20-\x7e\nА-Яа-яЁё]/g, c =>
@@ -64,13 +64,13 @@ export async function deviceApproval(queue, data) {
   const op = data[0]
 
   // A legacy ADV rejects the entire list if it sees an unfamiliar action
-  const version = data.length === 1 ? 1 : data.length === 2 && [2, 3, 4].includes(data[1]) ? data[1] : 0
+  const version = data.length === 1 ? 1 : data.length === 2 && [2, 3, 4, 5].includes(data[1]) ? data[1] : 0
 
   if (op === 20 && version) {
     const visible = queue.list(true).filter(item => {
       const code = actions.indexOf(item.action)
 
-      return code > 0 && code <= [0, 5, 7, 8, 9][version]
+      return code > 0 && code <= [0, 5, 7, 8, 9, 10][version]
     })
     const items = visible.map(({ id, session, action }) => {
       const item = Buffer.alloc(49)
@@ -106,7 +106,7 @@ export async function deviceApproval(queue, data) {
     const word = data.toString('latin1', 17).replace(/\0+$/, '').toLowerCase()
 
     // The fixed seven-byte answer slot carries the short wire name only
-    const decision = word === 'full' ? 'approve full' : word
+    const decision = word === 'full' || word === 'focused' ? 'approve ' + word : word
 
     if (decision && (actions.includes(decision) || decision === 'decline')) {
       const status = await queue.answer(uuid(data.subarray(1, 17)), decision)

@@ -289,13 +289,37 @@ async function branchTip(read, ref) {
   throw new ApprovalGitError('invalid_branch')
 }
 
-// The helper reports the budget in its first sentence. A focused follow-up
-// can spend the full budget too, but cannot authorize a full review here
-async function fullReview(read, branch, target, text) {
-  const cycles = /^STATUS: BLOCKED\nThe full reviews of task '([^'\n]+)' have used their \d+ automatic cycles \(\d+ runs so far\)\.$/
-  const runs = /^STATUS: BLOCKED\n\d+ full reviews of task '([^'\n]+)' already ran in cycle \d+(?:: the review and its one automatic follow-up)?\.$/
+const commitId = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/
+
+export function validFocus(target, paths) {
+  if (typeof target !== 'string' || (!commitId.test(target) &&
+      (!/^origin\/[\w./-]+$/.test(target) || target.includes('..')))) {
+    return false
+  }
+
+  if (paths === undefined) {
+    return commitId.test(target)
+  }
+
+  return Array.isArray(paths) && paths.length > 0 && paths.length <= 64 && new Set(paths).size === paths.length &&
+    paths.every(path => typeof path === 'string' && path.length <= 512 && path === path.trim() &&
+      /^[\p{L}\p{N}_. @+/-]+$/u.test(path) && !path.startsWith('-') &&
+      path.split('/').every(part => part && part !== '.' && part !== '..'))
+}
+
+// A follow-up can use the full budget without authorizing another full review
+async function reviewScope(read, branch, target, text, focused) {
+  const cycles = /^STATUS: BLOCKED\nThe (.+) have used their \d+ automatic cycles \(\d+ runs so far\)\.$/
+  const runs = /^STATUS: BLOCKED\n\d+ (.+) already ran in cycle \d+(?:: the review and its one automatic follow-up)?\.$/
+  const label = cycles.exec(text)?.[1] ?? runs.exec(text)?.[1]
+  const budget = /^(full|focused) reviews of task '([^'\n]+)'( \(a focused check after the full review counts here\))?$/.exec(label)
+
+  if (!budget || (budget[3] && budget[1] !== 'full') || focused !== (budget[1] === 'focused' || Boolean(budget[3]))) {
+    throw new ApprovalGitError('invalid_review')
+  }
+
   const name = branch.slice('refs/heads/'.length)
-  const task = cycles.exec(text)?.[1] || runs.exec(text)?.[1]
+  const task = budget[2]
   const defaultRef = await read('symbolic-ref', '--quiet', 'refs/remotes/origin/HEAD').catch(error => {
     if (error.code !== 1) {
       throw error
@@ -309,6 +333,29 @@ async function fullReview(read, branch, target, text) {
   if (!task || task.trim() !== task || task.length > 200 ||
       (ticket ? task !== ticket : !isDefault && task !== name)) {
     throw new ApprovalGitError('invalid_review')
+  }
+
+  if (focused && commitId.test(target)) {
+    // A remote with this exact name makes the helper classify the run as full
+    const remote = await read('rev-parse', '--verify', '--quiet', 'refs/remotes/' + target).catch(error => {
+      if (error.code !== 1) {
+        throw error
+      }
+
+      return null
+    })
+
+    const base = await read('rev-parse', '--verify', '--quiet', '--end-of-options', target + '^{commit}')
+      .catch(error => {
+        checkAvailability(error)
+        throw new ApprovalGitError('invalid_review')
+      })
+
+    if (remote || base !== target) {
+      throw new ApprovalGitError('invalid_review')
+    }
+
+    return { task, base, runs: 1 }
   }
 
   const base = await branchTip(read, 'refs/remotes/' + target)
@@ -345,11 +392,17 @@ async function checkMergeHead(dir, source) {
 }
 
 export function acceptsWorktree(action) {
-  return ['commit', 'push', 'merge', 'post', 'delete', 'approve full'].includes(action)
+  return ['commit', 'push', 'merge', 'post', 'delete', 'approve full', 'approve focused'].includes(action)
 }
 
 // Always read the live checkout, never the cached dashboard summary
-export async function approvalGit(cwd, { action, target, text, worktree }) {
+export async function approvalGit(cwd, { action, target, text, worktree, paths }) {
+  const focused = action === 'approve focused'
+
+  if (focused ? !validFocus(target, paths) : paths !== undefined) {
+    throw new ApprovalGitError('invalid_review')
+  }
+
   const session = await locate(cwd)
 
   let tree = session
@@ -429,7 +482,7 @@ export async function approvalGit(cwd, { action, target, text, worktree }) {
     return { ...scope, tip }
   }
 
-  if (action === 'merge' || action === 'approve full') {
+  if (action === 'merge' || action === 'approve full' || focused) {
     const status = await inspect(tree)
 
     if (merging && (status.conflicts || await read('ls-files', '--unmerged', '-z'))) {
@@ -440,9 +493,19 @@ export async function approvalGit(cwd, { action, target, text, worktree }) {
       throw new ApprovalGitError('dirty_worktree')
     }
 
-    if (action === 'approve full') {
-      Object.assign(scope, await fullReview(read, branch, target, text))
-      range = [await read('merge-base', head, scope.base), head]
+    if (action === 'approve full' || focused) {
+      Object.assign(scope, await reviewScope(read, branch, target, text, focused))
+      const base = focused ? await read('merge-base', scope.base, head) : await read('merge-base', head, scope.base)
+
+      if (focused) {
+        if (commitId.test(target) && base !== target) {
+          throw new ApprovalGitError('invalid_review')
+        }
+
+        scope.mergeBase = base
+      }
+
+      range = [base, head]
     } else {
       scope.source = await read('rev-parse', '--verify', '--end-of-options', target + '^{commit}')
       const base = await read('merge-base', head, scope.source)
@@ -467,20 +530,33 @@ export async function approvalGit(cwd, { action, target, text, worktree }) {
 
   const args = ['diff', '--no-ext-diff', '--no-textconv', '--no-color', '--no-renames',
     '--ignore-submodules=none', ...range]
-  const raw = await git(root, ...args, '--raw', '--no-abbrev', '-z', '--')
+  const selection = ['--', ...(paths ?? []).map(path => ':(literal)' + path)]
+  const raw = await git(root, ...args, '--raw', '--no-abbrev', '-z', ...selection)
 
   if (!raw) {
     throw new ApprovalGitError(action === 'commit' ? 'empty_index' : 'empty_diff')
   }
 
-  const stat = await read(...args, '--stat=120', '--')
-  const names = await git(root, ...args, '--name-only', '-z', '--')
+  const stat = await read(...args, '--stat=120', ...selection)
+  const names = await git(root, ...args, '--name-only', '-z', ...selection)
 
   if (raw.includes('\ufffd')) {
     throw new ApprovalGitError('unreadable_diff')
   }
 
-  if (!stat || raw !== await git(root, ...args, '--raw', '--no-abbrev', '-z', '--')) {
+  const files = names.split('\0').slice(0, -1)
+
+  if (paths && (files.length !== paths.length || !files.every(file => paths.includes(file)))) {
+    throw new ApprovalGitError('invalid_review')
+  }
+
+  if (!stat || raw !== await git(root, ...args, '--raw', '--no-abbrev', '-z', ...selection)) {
+    throw new ApprovalGitError('diff_changed')
+  }
+
+  if (focused && (head !== await read('rev-parse', '--verify', 'HEAD^{commit}') ||
+      branch !== await read('symbolic-ref', '--quiet', 'HEAD') ||
+      scope.base !== await read('rev-parse', '--verify', '--end-of-options', target + '^{commit}'))) {
     throw new ApprovalGitError('diff_changed')
   }
 
@@ -494,7 +570,7 @@ export async function approvalGit(cwd, { action, target, text, worktree }) {
     }
   }
 
-  return { ...scope, files: names.split('\0').slice(0, -1), stat,
+  return { ...scope, files, stat,
     digest: createHash('sha256').update(raw).digest('hex') }
 }
 

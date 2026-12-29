@@ -49,6 +49,55 @@ test('Git approvals in a workspace with nested repositories', async t => {
   git(root, 'init', '-q', sibling)
   git(cwd, 'init', '-q', 'another')
 
+  await t.test('focused reviews bind the helper budget, base and literal changed files', async () => {
+    // Use only synthetic history in the disposable sibling, independent of CI fetch depth
+    git(sibling, 'symbolic-ref', 'HEAD', 'refs/heads/features/DEMO-1')
+    const snapshot = (...parents) => {
+      git(sibling, 'add', '.')
+      const id = git(sibling, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.org',
+        'commit-tree', git(sibling, 'write-tree'), ...parents, '-m', 'Fixture')
+      git(sibling, 'update-ref', 'HEAD', id)
+
+      return id
+    }
+    await writeFile(join(sibling, 'one.txt'), 'before\n')
+    const base = snapshot()
+    git(sibling, 'update-ref', 'refs/remotes/origin/main', base)
+    await writeFile(join(sibling, 'one.txt'), 'after\n')
+    await writeFile(join(sibling, 'two.txt'), 'new\n')
+    const head = snapshot('-p', base)
+    const text = "STATUS: BLOCKED\n2 focused reviews of task 'DEMO-1' already ran in cycle 1: the review and its one automatic follow-up."
+    const follow = text.replace('focused reviews', 'full reviews')
+      .replace(' already', ' (a focused check after the full review counts here) already')
+    const check = { action: 'approve focused', target: base, text }
+    const scoped = { ...check, target: 'origin/main', paths: ['two.txt'], text: follow }
+    const all = await approvalGit(sibling, check)
+    assert.deepEqual(all.files, ['one.txt', 'two.txt'])
+    assert.deepEqual([all.task, all.base, all.mergeBase, all.head, all.runs], ['DEMO-1', base, base, head, 1])
+    const part = await approvalGit(sibling, scoped)
+    assert.deepEqual(part.files, scoped.paths)
+    assert.notEqual(part.digest, all.digest)
+    assert.doesNotMatch(part.stat, /one\.txt/)
+    const cycles = "STATUS: BLOCKED\nThe focused reviews of task 'DEMO-1' have used their 3 automatic cycles (6 runs so far)."
+    assert.equal((await approvalGit(sibling, { ...check, text: cycles })).digest, all.digest)
+    assert.equal((await approvalGit(sibling, { ...check, text: follow })).digest, all.digest)
+    const full = { action: 'approve full', target: 'origin/main', text: text.replace('focused', 'full') }
+    assert.equal((await approvalGit(sibling, full)).digest, all.digest)
+
+    for (const bad of [{ ...full, text: follow }, { ...full, text }, { ...check, text: full.text },
+      { ...check, text: follow + ' Extra' }, { ...check, text: text.replace('DEMO-1', 'DEMO-2') },
+      { ...check, text: follow.replace('full reviews', 'focused reviews') },
+      { ...check, target: 'origin/main' }, { ...check, paths: ['two.txt', 'missing'] },
+      { ...check, target: '0'.repeat(40) }]) {
+      await assert.rejects(approvalGit(sibling, bad), error => approvalGitFailure(error) === 'invalid_review')
+    }
+
+    git(sibling, 'update-ref', 'refs/remotes/' + base, base)
+    await assert.rejects(approvalGit(sibling, check), error => approvalGitFailure(error) === 'invalid_review')
+    await writeFile(join(sibling, 'extra.txt'), 'local\n')
+    await assert.rejects(approvalGit(sibling, scoped), error => approvalGitFailure(error) === 'dirty_worktree')
+  })
+
   await t.test('a long Bash heredoc is bound to the session HEAD through the final decision', async t => {
     t.mock.method(console, 'error', () => {})
     const head = git(repo, 'rev-parse', 'HEAD')

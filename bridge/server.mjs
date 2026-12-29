@@ -422,15 +422,16 @@ createServer(async (req, res) => {
       res.setHeader('Content-Type', 'application/json')
       const poll = req.headers['x-agentdeck-question-poll']
       const ack = req.headers['x-agentdeck-alert']
-      const extended = typeof ack === 'string' && /^[0-9a-f]{8}$/.test(ack)
+      const extended = typeof ack === 'string' && /^(?:v5:)?[0-9a-f]{8}$/.test(ack)
       const paired = typeof poll === 'string' && /^\d{13}$/.test(poll) && Math.abs(Date.now() - Number(poll)) < 5000 &&
         await verifyDevice('/questions', extended ? poll + ':' + ack : poll, req.headers['x-agentdeck-proof'])
       const lists = await sessions()
       const fresh = paired && Math.abs(Date.now() - Number(poll)) < 5000
 
       if (approvalSummary) {
-        const receipt = extended ? Number.parseInt(ack, 16) : null
-        const { count, generation, alert } = approvalSummary(fresh ? receipt : undefined)
+        const receipt = extended ? Number.parseInt(ack.slice(-8), 16) : null
+        const { count, generation, alert } = approvalSummary(fresh ? receipt : undefined,
+          fresh && extended && ack.startsWith('v5:'))
         // An unauthenticated status check counts all requests for maintenance
         // A rejected device poll must not expose the Desktop queue on ADV
         res.setHeader('X-AgentDeck-Reviews', poll && !fresh ? '255,0' : count + ',' + generation)

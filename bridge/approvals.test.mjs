@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { test as nodeTest } from 'node:test'
 import { setImmediate as flush } from 'node:timers/promises'
-import { waitForClaudeApproval } from './approval-channel.mjs'
+import { supportsReview, waitForClaudeApproval } from './approval-channel.mjs'
 import { approvalQueue, codexInput } from './approvals.mjs'
 import { bashInput, bashPermission } from './bash-permission.mjs'
 import { deviceApproval, fitsDevice } from './device-approvals.mjs'
@@ -14,6 +14,10 @@ const resultCodes = { approved: 1, declined: 2, expired: 4, stale: 5 }
 const full = {
   action: 'approve full', target: 'origin/main',
   text: "STATUS: BLOCKED\n2 full reviews of task 'DEMO-1' already ran in cycle 1: the review and its one automatic follow-up."
+}
+const focused = {
+  action: 'approve focused', target: 'd'.repeat(40),
+  text: full.text.replace('full reviews', 'focused reviews')
 }
 
 function setup(t, options = {}) {
@@ -456,9 +460,88 @@ async function checkLargePreview(t, proposal) {
   assert.equal(notify.mock.callCount(), 1)
 }
 
-for (const proposal of [merge, full]) {
+for (const proposal of [merge, full, focused]) {
   test(proposal.action + ' reaches Mac intact up to the 64 KiB UTF-8 limit', t => checkLargePreview(t, proposal))
 }
+
+test('only Desktop forms that understand focused scope can offer it', () => {
+  assert.equal(supportsReview({}, focused.action), false)
+  assert.equal(supportsReview({ actionsVersion: 2 }, focused.action), false)
+  assert.equal(supportsReview({ actionsVersion: 2 }, full.action), true)
+  assert.equal(supportsReview({ actionsVersion: 2, focusedReview: true }, focused.action), true)
+})
+
+test('focused checks use their own ADV action and ticket, never a full decision', async t => {
+  const { queue, submit, agents: [agent], checkout } = setup(t)
+  queue.summary(0x50000000, true)
+  const paths = [checkout.files[0]]
+  const proposal = { ...focused, target: 'origin/main', paths }
+
+  for (const word of ['full', 'focused']) {
+    const job = submit(agent, proposal)
+    await flush()
+    const [item] = queue.list(true)
+    assert.ok(item)
+    assert.equal((await deviceApproval(queue, Buffer.from([20, 4])))[3], 0)
+    assert.equal((await deviceApproval(queue, Buffer.from([20, 5])))[20], 10)
+    const { action, body, ticket } = await preview(queue, item.id)
+    assert.equal(action, 10)
+    assert.ok(body.includes('paths ' + JSON.stringify(paths)))
+    assert.equal(await answer(queue, ticket, word), word === 'focused' ? 1 : 6)
+    assert.equal((await job).status, word === 'focused' ? 'approved' : 'cancelled')
+    assert.equal(await answer(queue, ticket, 'focused'), resultCodes.expired)
+  }
+})
+
+test('focused checks become stale when the selected changes differ before the answer', async t => {
+  const { queue, submit, agents: [agent], checkout } = setup(t)
+  queue.summary(0x50000000, true)
+  const job = submit(agent, focused)
+  await flush()
+  const { ticket } = await preview(queue, queue.list(true)[0].id)
+  checkout.digest = 'e'.repeat(64)
+  assert.equal(await answer(queue, ticket, 'focused'), resultCodes.stale)
+  assert.equal((await job).reason, 'scope_changed')
+})
+
+test('legacy and downgraded ADV hand focused checks to Mac without broadening scope', async t => {
+  const { queue, submit, agents: [agent], notify, signal } = setup(t)
+
+  for (const downgrade of [false, true]) {
+    queue.summary(0x50000000, downgrade)
+    const job = submit(agent, focused)
+    await flush()
+
+    if (downgrade) {
+      const { ticket } = await preview(queue, queue.list(true)[0].id)
+      queue.summary(0x50000000)
+      await flush()
+      assert.equal(await answer(queue, ticket, 'focused'), resultCodes.expired)
+    }
+
+    assert.deepEqual(queue.list(true), [])
+    const [{ id }] = queue.list()
+    const reply = confirmation => async () => ({ action: 'accept', content: { confirmation } })
+    assert.equal(await queue.review(id, reply('approve full'), signal), 'invalid_reply')
+    assert.equal(await queue.review(id, reply('Approve Focused'), signal), 'approved')
+    assert.equal((await job).status, 'approved')
+  }
+
+  assert.equal(notify.mock.callCount(), 2)
+})
+
+test('focused checks reject ambiguous bases and unsafe or empty file lists before Git', async t => {
+  const { submit, agents: [agent], queue } = setup(t, { git: assert.fail })
+
+  for (const invalid of [{ ...full, paths: ['demo'] }, { ...focused, target: 'origin/main' },
+    { ...focused, target: 'HEAD~1' }, { ...focused, target: 'abcd' },
+    ...[[], ['a', 'a'], ['.'], ['../a'], ['/a'], ['a//b'], ['a/'], ['*.js'], [':!a'], ['a\nb'], [5]]
+      .map(paths => ({ ...focused, paths }))]) {
+    assert.equal((await submit(agent, invalid)).status, 'invalid')
+  }
+
+  assert.equal(queue.summary().count, 0)
+})
 
 function advance(t, queue, ms) {
   while (ms > 0) {

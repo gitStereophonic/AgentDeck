@@ -132,6 +132,14 @@ export async function waitForClaudeApproval(socket, queue, source, proposal, sig
   }
 }
 
+export function supportsReview(request, action) {
+  if (action === 'approve focused') {
+    return request.actionsVersion === 2 && request.focusedReview === true
+  }
+
+  return request.actionsVersion === 2 || !['delete', 'approve full'].includes(action)
+}
+
 async function serve(socket, queue, questions) {
   const { read, send, signal } = channel(socket)
   const peer = await step('verify_client', () => identify(socket))
@@ -173,9 +181,9 @@ async function serve(socket, queue, questions) {
     const result = await waitForClaudeApproval(socket, queue, source, request.proposal, signal)
     send({ result })
   } else if (peer.role === 'codex' && request.op === 'list') {
-    // Older forms cannot show deletion inventories or the full review scope
+    // Advertise each new scope only to forms that can explain it
     const items = queue.list(false, request.id, request.threadId).filter(item =>
-      request.actionsVersion === 2 || !['delete', 'approve full'].includes(item.action))
+      supportsReview(request, item.action))
 
     if (typeof request.id === 'string' && request.noticeStatus === true) {
       if (!items.length) {
@@ -197,8 +205,8 @@ async function serve(socket, queue, questions) {
     record('list', items.length ? 'available' : 'empty')
     send({ result: items })
   } else if (peer.role === 'codex' && request.op === 'review') {
-    if (request.actionsVersion !== 2 && queue.list(false, request.id).some(item =>
-      item.id === request.id && ['delete', 'approve full'].includes(item.action))) {
+    if (queue.list(false, request.id).some(item =>
+      item.id === request.id && !supportsReview(request, item.action))) {
       return send({ result: { status: 'client_update_required' } })
     }
 
