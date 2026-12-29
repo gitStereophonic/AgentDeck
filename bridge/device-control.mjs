@@ -284,15 +284,30 @@ export function controlServer(key, allowed, handle = command, snapshot = null) {
     let buffer = Buffer.alloc(0)
     let finished = false
     let lastPoll = -Infinity
+    let polls = 0
+    let longest = 0
+    let endReason = 'peer_closed'
+
+    // Report only authenticated status streams, never peer addresses or payloads
+    socket.once('close', hadError => {
+      if (polls) {
+        console.warn(new Date().toISOString(), 'AgentDeck REMOTE', hadError ? 'socket_error' : endReason,
+          'polls', polls, 'max_bridge_ms', longest, 'since_poll_ms', Math.round(performance.now() - lastPoll))
+      }
+    })
 
     function challenge() {
       randomBytes(12).copy(aad, 4)
       socket.write(aad.subarray(0, 16))
-      socket.setTimeout(5000)
+      socket.setTimeout(polls ? 7500 : 5000)
       finished = false
     }
 
-    socket.on('timeout', () => socket.destroy())
+    socket.on('timeout', () => {
+      endReason = 'timeout'
+      socket.destroy()
+    })
+
     challenge()
 
     socket.on('data', async chunk => {
@@ -306,6 +321,7 @@ export function controlServer(key, allowed, handle = command, snapshot = null) {
         const n = buffer.readUInt16LE()
 
         if (n < 29 || n > 1053) {
+          endReason = 'invalid_frame'
           socket.destroy()
 
           return
@@ -326,6 +342,7 @@ export function controlServer(key, allowed, handle = command, snapshot = null) {
           decipher.setAuthTag(frame.subarray(-16))
           data = Buffer.concat([decipher.update(frame.subarray(12, -16)), decipher.final()])
         } catch {
+          endReason = 'invalid_frame'
           socket.destroy()
 
           return
@@ -349,15 +366,28 @@ export function controlServer(key, allowed, handle = command, snapshot = null) {
         const poll = snapshot && !audio.length && data.length === 1 && version
 
         if (poll && (buffer.length || performance.now() - lastPoll < 500)) {
+          endReason = 'poll_order'
           socket.destroy()
 
           return
         }
 
-        lastPoll = performance.now()
+        if (poll) {
+          polls++
+          lastPoll = performance.now()
+        }
+
         const paired = !audio.length && (data[0] === 13 || data[0] === 14)
         const reply = await (paired ? requestClaude(data, key) : poll ? snapshot(version) : handle(data, audio, post, key))
-          .catch(() => null)
+          .catch(error => {
+            endReason = error?.name === 'TimeoutError' ? 'bridge_timeout' : 'bridge_error'
+
+            return null
+          })
+
+        if (poll) {
+          longest = Math.max(longest, Math.round(performance.now() - lastPoll))
+        }
 
         if (socket.destroyed || (poll && !reply)) {
           socket.destroy()

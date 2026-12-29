@@ -56,11 +56,18 @@ bool send(WiFiClient& client, mbedtls_gcm_context& ctx, uint8_t* aad, uint8_t* f
 }
 
 int receive(WiFiClient& client, mbedtls_gcm_context& ctx, uint8_t* aad, uint8_t* frame,
-            uint8_t* data, size_t capacity, uint32_t timeout, uint32_t index = 0) {
+            uint8_t* data, size_t capacity, uint32_t timeout, uint32_t index = 0, bool singleBudget = false) {
+  const uint32_t start = millis();
   uint16_t size = 0;
 
   if (!readExact(client, reinterpret_cast<uint8_t*>(&size), 2, timeout) ||
-      size < 29 || size > capacity + 28 || !readExact(client, frame, size, timeout)) {
+      size < 29 || size > capacity + 28) {
+    return 0;
+  }
+
+  const uint32_t spent = singleBudget ? millis() - start : 0;
+
+  if (spent >= timeout || !readExact(client, frame, size, timeout - spent)) {
     return 0;
   }
 
@@ -155,7 +162,10 @@ Phase fetchStatus(WiFiClientSecure& client, mbedtls_gcm_context& ctx, Snapshot& 
     phase.store(Phase::Handshake);
   }
 
-  if (wanted.load() != next.generation || !DeckWire::challenge(client, aad, 5000)) {
+  // On a reused link the Mac sent the next challenge with the previous reply
+  const uint32_t pollStart = millis();
+
+  if (wanted.load() != next.generation || !DeckWire::challenge(client, aad, connected ? 2000 : 5000)) {
     return Phase::HandshakeFailed;
   }
 
@@ -170,7 +180,15 @@ Phase fetchStatus(WiFiClientSecure& client, mbedtls_gcm_context& ctx, Snapshot& 
     phase.store(Phase::Waiting);
   }
 
-  next.size = DeckWire::receive(client, ctx, aad, frame, next.data, sizeof(next.data), 5500);
+  // Leave room for recovery before the UI marks a 6.5 s old snapshot offline
+  const uint32_t spent = connected ? millis() - pollStart : 0;
+  const uint32_t budget = connected ? 5000 : 5500;
+
+  if (spent >= budget) {
+    return Phase::NoReply;
+  }
+
+  next.size = DeckWire::receive(client, ctx, aad, frame, next.data, sizeof(next.data), budget - spent, 0, true);
   next.at = millis();
 
   return next.size > 0 ? Phase::Ready : Phase::NoReply;
@@ -213,6 +231,7 @@ void worker(void*) {
       continue;
     }
 
+    const bool reused = connected;
     phase.store(result);
     connected = result == Phase::Ready;
 
@@ -222,6 +241,11 @@ void worker(void*) {
       delay(1250);
     } else {
       client.stop();
+
+      // Reconnect once immediately after losing a working status stream
+      if (reused) {
+        continue;
+      }
 
       for (uint32_t waited = 0; waited < retry && wanted.load() == id; waited += 100) {
         delay(100);
