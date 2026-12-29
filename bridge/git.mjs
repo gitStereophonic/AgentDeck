@@ -334,6 +334,10 @@ async function checkMergeHead(dir, source) {
   }
 }
 
+export function acceptsWorktree(action) {
+  return ['commit', 'push', 'merge', 'post', 'delete', 'approve full'].includes(action)
+}
+
 // Always read the live checkout, never the cached dashboard summary
 export async function approvalGit(cwd, { action, target, text, worktree }) {
   const session = await locate(cwd)
@@ -341,7 +345,7 @@ export async function approvalGit(cwd, { action, target, text, worktree }) {
   let tree = session
 
   if (worktree !== undefined) {
-    if (!['commit', 'push', 'merge', 'delete', 'approve full'].includes(action)) {
+    if (!acceptsWorktree(action)) {
       throw new ApprovalGitError('invalid_worktree')
     }
 

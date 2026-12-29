@@ -31,6 +31,8 @@ export const tools = role === 'claude' ? [
     'For commit, verify only the intended changes are staged and show git diff --cached --stat first. ' +
     'For a merge already in progress, resolve all conflicts and show git diff --cached --stat HEAD. ' +
     'The source ref must match the single MERGE_HEAD. Only finish that exact merge. ' +
+    'For post, specify the exact operation and destination in target and the full verbatim text in text. ' +
+    'Use worktree to identify the checkout separately from the destination. ' +
     'For delete, show the exact inventory first. No wildcards, no bypassing cleanup or project rules. ' +
     'Use approve full only after the review helper returned BLOCKED for a full review of this task and base. ' +
     'One extra full run only, never a focused or architecture review. Recheck scope before acting. ' +
@@ -39,7 +41,7 @@ export const tools = role === 'claude' ? [
     'Show the user the exact proposal first. For a channel test send exactly {"action":"test"}. ' +
     'Omit text, target and worktree entirely for test. Test never grants approval.', {
     action: { type: 'string', enum: ['test', 'commit', 'push', 'merge', 'post', 'delete', 'approve full'] },
-    worktree: { type: 'string', description: 'Canonical absolute checkout root for Git actions and deletion. ' +
+    worktree: { type: 'string', description: 'Canonical absolute checkout root for Git actions, post and deletion. ' +
       'Inside Git use only a registered worktree of that repository. Outside Git specify the exact root ' +
       'of a descendant checkout with its own .git directory. No symlinks or intervening repositories' },
     target: { type: 'string', description: 'Push remote name, full merge source ref, exact post destination and operation, ' +

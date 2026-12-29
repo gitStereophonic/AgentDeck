@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { realpath, stat } from 'node:fs/promises'
 import { isDeepStrictEqual } from 'node:util'
-import { approvalGit, approvalGitFailure } from './git.mjs'
+import { acceptsWorktree, approvalGit, approvalGitFailure } from './git.mjs'
 import { alertToken, approvalAlert } from './approval-alerts.mjs'
 import { bashInput } from './bash-permission.mjs'
 import { projectTrust } from './approval-trust.mjs'
@@ -25,7 +25,7 @@ function printable(value, limit, multiline = false) {
 function valid({ action, target, text, worktree, ...other }) {
   const required = fields.get(action)
 
-  if (worktree !== undefined && (!['commit', 'push', 'merge', 'delete', 'approve full'].includes(action) ||
+  if (worktree !== undefined && (!acceptsWorktree(action) ||
       !printable(worktree, 512) || !worktree.startsWith('/'))) {
     return false
   }
