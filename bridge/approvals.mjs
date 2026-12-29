@@ -68,9 +68,12 @@ export function recheckUnavailable(reason) {
   return reason === 'sessions_unavailable' || reason === 'git_unavailable'
 }
 
-export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = approvalGit, notify } = {}) {
+export function approvalQueue(listAgents, {
+  lifetime = approvalLifetime, git = approvalGit, notify, fitsDevice = () => true
+} = {}) {
   const pending = new Map()
   const receipts = new Map()
+  const closed = new Map()
   let generation = 0
   let token = 0
   let deviceUntil = 0
@@ -134,8 +137,14 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
 
     const view = { ...proposal, session: name || 'Claude', sessionId, cwd, checkout }
 
-    if (!printable(view.session, 256) || JSON.stringify(view).length > 8000) {
+    const serialized = JSON.stringify(view)
+
+    if (!printable(view.session, 256) || (proposal.action !== 'merge' && serialized.length > 8000)) {
       return { error: 'invalid_preview' }
+    }
+
+    if (proposal.action === 'merge' && Buffer.byteLength(serialized) > 64 * 1024) {
+      return { error: 'preview_too_large' }
     }
 
     return { source, view }
@@ -159,6 +168,16 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
 
     if (entry.ticket) {
       remember(entry.ticket, status)
+    }
+
+    // Remember delivery only, never the decision or the contents of a closed form
+    if (entry.originThread) {
+      if (closed.size >= 64) {
+        closed.delete(closed.keys().next().value)
+      }
+
+      closed.set(entry.id, { threadId: entry.originThread, until: performance.now() + 300_000 })
+      setTimeout(id => closed.delete(id), 300_000, entry.id).unref()
     }
 
     entry.round.resolve(status)
@@ -193,18 +212,21 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
       return
     }
 
-    const available = () => pending.has(entry.id) && !entry.reviewing && !entry.deciding &&
+    const available = () => pending.has(entry.id) && !entry.opened && !entry.reviewing && !entry.deciding &&
       Date.now() < entry.expires
     // Origin matching uses the original Claude call time, even after a late handoff
-    const { id, source, proposal, created } = entry
-    const setRoute = (direct, threadId) => {
+    const { id, source, proposal, created, expires } = entry
+    const setRoute = (direct, threadId, provisional = false) => {
       if (entry.route === null) {
-        entry.route = direct ? 'direct' : 'shared'
         entry.originThread = direct ? threadId : undefined
+
+        if (!provisional) {
+          entry.route = direct ? 'direct' : 'shared'
+        }
       }
     }
 
-    step('notify', () => notify(available, { id, source, proposal, created }, setRoute)).catch(() => {
+    step('notify', () => notify(available, { id, source, proposal, created, expires }, setRoute)).catch(() => {
       if (available()) {
         record('route', entry.route === 'direct' ? 'check_origin' : 'check_shared')
       }
@@ -299,7 +321,9 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
       pending.set(entry.id, entry)
       record('queue', 'pending')
 
-      if (remainingConnection(entry) > 0) {
+      const connected = remainingConnection(entry) > 0
+
+      if (connected && fitsDevice(entry.view)) {
         entry.alert = approvalAlert()
         generation = (generation + 1) & 255
         token = alertToken(token)
@@ -308,6 +332,10 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
       } else if (deviceOnly) {
         finish(entry, 'fallback')
       } else {
+        if (connected) {
+          record('route', 'adv_preview_too_large')
+        }
+
         sendToMac(entry)
       }
     })
@@ -315,7 +343,7 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
 
   function list(device = false, id, threadId) {
     const visible = entry => entry.route === 'shared' ||
-      (entry.route === 'direct' && typeof threadId === 'string' && entry.originThread === threadId)
+      (typeof threadId === 'string' && entry.originThread === threadId)
 
     return [...pending.values()].filter(entry =>
       !entry.deciding && entry.expires > Date.now() &&
@@ -330,6 +358,31 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
 
         return structuredClone({ id: entry.id, expires, ...view })
       })
+  }
+
+  function noticeState(id, threadId) {
+    const previous = closed.get(id)
+
+    if (previous && previous.threadId === threadId && performance.now() < previous.until) {
+      return 'already_closed'
+    }
+
+    const entry = pending.get(id)
+
+    if (entry?.originThread && entry.originThread === threadId && (entry.reviewing || entry.deciding)) {
+      return 'review_in_progress'
+    }
+
+    return 'unavailable'
+  }
+
+  function opened(id, threadId) {
+    const entry = pending.get(id)
+
+    if (entry?.originThread && entry.originThread === threadId) {
+      entry.opened = true
+      entry.route = 'direct'
+    }
   }
 
   function summary(receipt) {
@@ -579,5 +632,5 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
     }
   }
 
-  return { request, bash, list, review, summary, preview, answer, outcome }
+  return { request, bash, list, noticeState, opened, review, summary, preview, answer, outcome }
 }

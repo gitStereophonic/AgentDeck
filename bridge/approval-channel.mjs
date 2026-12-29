@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { approvalLifetime, approvalQueue } from './approvals.mjs'
 import { notifyCodex } from './approval-notify.mjs'
-import { deviceApproval } from './device-approvals.mjs'
+import { deviceApproval, fitsDevice } from './device-approvals.mjs'
 import { verifyDevice } from './paired.mjs'
 import { diagnosticError, record, step, traceApproval } from './approval-diagnostics.mjs'
 
@@ -113,8 +113,8 @@ function channel(socket, signal) {
     })
   }
 
-  function send(frame) {
-    socket.write(JSON.stringify(frame) + '\n')
+  function send(frame, written) {
+    socket.write(JSON.stringify(frame) + '\n', written)
   }
 
   return { read, send, signal: controller.signal }
@@ -167,6 +167,24 @@ async function serve(socket, queue, questions) {
     // Older forms cannot show deletion inventories or the full review scope
     const items = queue.list(false, request.id, request.threadId).filter(item =>
       request.actionsVersion === 2 || !['delete', 'approve full'].includes(item.action))
+
+    if (typeof request.id === 'string' && request.noticeStatus === true) {
+      if (!items.length) {
+        const status = queue.noticeState(request.id, request.threadId)
+        record('list', status)
+
+        return send({ result: { status } })
+      }
+
+      record('list', 'available')
+
+      return send({ result: items }, error => {
+        if (!error) {
+          queue.opened(request.id, request.threadId)
+        }
+      })
+    }
+
     record('list', items.length ? 'available' : 'empty')
     send({ result: items })
   } else if (peer.role === 'codex' && request.op === 'review') {
@@ -188,6 +206,7 @@ async function serve(socket, queue, questions) {
 
 export async function startApprovals(listAgents, questions) {
   const queue = approvalQueue(listAgents, {
+    fitsDevice,
     notify: (available, request, setRoute) => notifyCodex(folder, available, request, setRoute)
   })
   const path = join(await directory(true), process.pid + '.sock')

@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
+import { constants } from 'node:fs'
 import { open, readdir, readFile, realpath, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path'
@@ -129,7 +130,7 @@ async function inspect({ root, repository, worktree }) {
 const gitFailures = new Set([
   'checkout_missing', 'detached_head', 'invalid_remote', 'git_busy', 'dirty_worktree',
   'already_merged', 'empty_index', 'empty_diff', 'unreadable_diff', 'diff_changed', 'invalid_worktree',
-  'invalid_deletion', 'branch_in_use', 'invalid_review', 'invalid_branch'
+  'invalid_deletion', 'branch_in_use', 'invalid_review', 'invalid_branch', 'merge_mismatch', 'unresolved_merge'
 ])
 
 class ApprovalGitError extends Error {}
@@ -231,7 +232,7 @@ async function branchTip(read, ref) {
 // can spend the full budget too, but cannot authorize a full review here
 async function fullReview(read, branch, target, text) {
   const cycles = /^STATUS: BLOCKED\nThe full reviews of task '([^'\n]+)' have used their \d+ automatic cycles \(\d+ runs so far\)\.$/
-  const runs = /^STATUS: BLOCKED\n\d+ full reviews of task '([^'\n]+)' already ran in cycle \d+\.$/
+  const runs = /^STATUS: BLOCKED\n\d+ full reviews of task '([^'\n]+)' already ran in cycle \d+(?:: the review and its one automatic follow-up)?\.$/
   const name = branch.slice('refs/heads/'.length)
   const task = cycles.exec(text)?.[1] || runs.exec(text)?.[1]
   const defaultRef = await read('symbolic-ref', '--quiet', 'refs/remotes/origin/HEAD').catch(error => {
@@ -263,6 +264,23 @@ async function fileTargets(root, text) {
     checkAvailability(error)
     throw new ApprovalGitError('invalid_deletion')
   })
+}
+
+// A prepared merge must have exactly one parent in addition to HEAD
+async function checkMergeHead(dir, source) {
+  const flags = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK
+  const file = await open(join(dir, 'MERGE_HEAD'), flags)
+
+  try {
+    const info = await file.stat()
+
+    if (!info.isFile() || info.size !== source.length + 1 ||
+        await file.readFile('utf8') !== source + '\n') {
+      throw new ApprovalGitError('merge_mismatch')
+    }
+  } finally {
+    await file.close()
+  }
 }
 
 // Always read the live checkout, never the cached dashboard summary
@@ -315,10 +333,12 @@ export async function approvalGit(cwd, { action, target, text, worktree }) {
     return { ...scope, remote: await pushRemote(read, target) }
   }
 
-  const metadata = await readdir(await read('rev-parse', '--absolute-git-dir'))
+  const metadata = await readdir(tree.gitDir)
+  const merging = metadata.includes('MERGE_HEAD')
 
-  if (['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-apply', 'rebase-merge', 'sequencer']
-    .some(name => metadata.includes(name))) {
+  if ((merging && action !== 'merge') ||
+      ['CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-apply', 'rebase-merge', 'sequencer']
+        .some(name => metadata.includes(name))) {
     throw new ApprovalGitError('git_busy')
   }
 
@@ -349,7 +369,11 @@ export async function approvalGit(cwd, { action, target, text, worktree }) {
   if (action === 'merge' || action === 'approve full') {
     const status = await inspect(tree)
 
-    if (status.changed || status.untracked || status.conflicts) {
+    if (merging && (status.conflicts || await read('ls-files', '--unmerged', '-z'))) {
+      throw new ApprovalGitError('unresolved_merge')
+    }
+
+    if (status.unstaged || status.untracked || status.conflicts || (!merging && status.changed)) {
       throw new ApprovalGitError('dirty_worktree')
     }
 
@@ -364,7 +388,13 @@ export async function approvalGit(cwd, { action, target, text, worktree }) {
         throw new ApprovalGitError('already_merged')
       }
 
-      range = [base, scope.source]
+      if (merging) {
+        await checkMergeHead(tree.gitDir, scope.source)
+        scope.mergeMode = 'staged'
+        range = ['--cached', head]
+      } else {
+        range = [base, scope.source]
+      }
     }
   } else if (action === 'commit') {
     range = ['--cached', head]
@@ -389,6 +419,16 @@ export async function approvalGit(cwd, { action, target, text, worktree }) {
 
   if (!stat || raw !== await git(root, ...args, '--raw', '--no-abbrev', '-z', '--')) {
     throw new ApprovalGitError('diff_changed')
+  }
+
+  if (merging) {
+    await checkMergeHead(tree.gitDir, scope.source)
+
+    if (head !== await read('rev-parse', '--verify', 'HEAD^{commit}') ||
+        branch !== await read('symbolic-ref', '--quiet', 'HEAD') ||
+        scope.source !== await read('rev-parse', '--verify', '--end-of-options', target + '^{commit}')) {
+      throw new ApprovalGitError('diff_changed')
+    }
   }
 
   return { ...scope, files: names.split('\0').slice(0, -1), stat,

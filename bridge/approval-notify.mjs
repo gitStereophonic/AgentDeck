@@ -7,11 +7,18 @@ import { DatabaseSync } from 'node:sqlite'
 import { promisify } from 'node:util'
 import { setTimeout as delay } from 'node:timers/promises'
 import { approvalOrigin } from './approval-origin.mjs'
-import { trustedProject } from './approval-trust.mjs'
+import { projectTrust } from './approval-trust.mjs'
 import { record, step } from './approval-diagnostics.mjs'
 
 const run = promisify(execFile)
 const message = 'AgentDeck · Проверь ожидающие запросы Claude'
+
+async function trustedProject(cwd) {
+  const reason = await projectTrust(cwd)
+  record('route_trust', reason)
+
+  return reason === 'trusted'
+}
 
 async function destination(folder) {
   const flags = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK
@@ -59,6 +66,25 @@ function threadInfo(threadId) {
     `).get(threadId)
   } finally {
     db.close()
+  }
+}
+
+// Turn activity only affects timing. A missing history database never changes the destination
+function activeTurn(threadId) {
+  const root = process.env.CODEX_HOME || join(homedir(), '.codex')
+  let db
+
+  try {
+    db = new DatabaseSync(join(root, 'thread_history_1.sqlite'), { readOnly: true, timeout: 50 })
+    const turn = db.prepare(`
+      SELECT status FROM thread_turns WHERE thread_id = ? ORDER BY rollout_ordinal DESC LIMIT 1
+    `).get(threadId)
+
+    return turn?.status === 'inProgress'
+  } catch {
+    return false
+  } finally {
+    db?.close()
   }
 }
 
@@ -117,12 +143,44 @@ export async function notifyCodex(folder, available, request, setRoute) {
   const direct = settings.routeToOrigin && origin && origin.threadId !== settings.threadId &&
     threadInfo(origin.threadId)?.cwd === origin.cwd
   const target = direct ? origin : settings
-  const before = threadInfo(target.threadId)
+  let before = threadInfo(target.threadId)
 
   if (before?.cwd !== target.cwd || !await trustedProject(target.cwd) || !available()) {
     record('route', available() ? 'target_unavailable' : 'closed')
 
     return
+  }
+
+  if (direct) {
+    // Expose the request to pending immediately, before queuing a new turn
+    setRoute(true, target.threadId, true)
+    const wait = Math.min(15, Math.floor((request.expires - Date.now() - 30_000) / 1000))
+    let elapsed = 0
+
+    while (elapsed < wait && request.expires - Date.now() >= 31_000 && available() && activeTurn(target.threadId)) {
+      await delay(1000)
+      elapsed++
+    }
+
+    if (!available()) {
+      setRoute(true, target.threadId)
+      record('route', 'notice_skipped')
+
+      return
+    }
+
+    if (elapsed) {
+      const current = await destination(folder)
+      before = threadInfo(target.threadId)
+
+      if (!current?.routeToOrigin || current.threadId !== settings.threadId || current.cwd !== settings.cwd ||
+          before?.cwd !== target.cwd || !await trustedProject(target.cwd) ||
+          await approvalOrigin(folder, request) !== target.threadId || !available()) {
+        record('route', 'notice_skipped')
+
+        return
+      }
+    }
   }
 
   // An ambiguous queue result may already have posted. Never send a second message

@@ -9,28 +9,53 @@ const python = ['/opt/homebrew/bin/python3', '/usr/local/bin/python3', '/usr/bin
 
 // Read only an explicit project decision. Never infer trust from the presence
 // of a local config, an ancestor directory or the caller's message
-export async function trustedProject(cwd) {
-  if (!python || !isAbsolute(cwd)) {
-    return false
+export async function projectTrust(cwd) {
+  if (typeof cwd !== 'string' || !isAbsolute(cwd)) {
+    return 'invalid_directory'
+  }
+
+  if (!python) {
+    return 'python_unavailable'
   }
 
   const root = process.env.CODEX_HOME || join(homedir(), '.codex')
 
   try {
-    await run(python, ['-I', '-S', '-c', `
-import sys, tomllib
+    const { stdout } = await run(python, ['-I', '-S', '-c', `
+import sys
 from pathlib import Path
 
-config, cwd = sys.argv[1:]
-with open(config, 'rb') as source:
-  project = tomllib.load(source).get('projects', {}).get(cwd, {})
+try:
+  import tomllib
+except ImportError:
+  print('python_unavailable')
+  sys.exit()
 
-if project.get('trust_level') != 'trusted' or str(Path(cwd).resolve(strict=True)) != cwd:
-  sys.exit(1)
+config, cwd = sys.argv[1:]
+
+try:
+  with open(config, 'rb') as source:
+    projects = tomllib.load(source).get('projects', {})
+except (OSError, ValueError):
+  print('config_unavailable')
+  sys.exit()
+
+path = Path(cwd)
+
+if not path.is_dir():
+  print('directory_missing')
+elif str(path.resolve(strict=True)) != cwd:
+  print('noncanonical')
+elif cwd not in projects:
+  print('not_listed')
+elif projects[cwd].get('trust_level') != 'trusted':
+  print('not_trusted')
+else:
+  print('trusted')
 `, join(root, 'config.toml'), cwd], { timeout: 2000 })
 
-    return true
-  } catch {
-    return false
+    return stdout.trim()
+  } catch (error) {
+    return error.killed ? 'trust_timeout' : 'check_failed'
   }
 }
