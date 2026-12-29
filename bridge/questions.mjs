@@ -176,11 +176,16 @@ export function questionQueue(identify, { now = Date.now, timeout = lifetime } =
       return frame(op, entry.questions.length, Buffer.concat([entry.ticket, Buffer.from([ttl]), entry.body]))
     }
 
-    if ((op === 24 && data.length === 21) || (op === 25 && data.length === 17)) {
+    if ((op === 24 && data.length === 21) || ((op === 25 || op === 28) && data.length === 17)) {
       const entry = [...pending.values()].find(e => e.ticket?.equals(data.subarray(1, 17)))
 
       if (!active(entry)) {
         return frame(op, 0)
+      }
+
+      // Validate the original ticket without issuing a new one or extending the deadline
+      if (op === 28) {
+        return frame(op, 1)
       }
 
       if (op === 25) {

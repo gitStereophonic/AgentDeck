@@ -1,3 +1,5 @@
+import { recheckUnavailable } from './approvals.mjs'
+
 // This codec is used only by the verified Cardputer peer on the private socket
 const actions = ['', 'commit', 'push', 'merge', 'post', 'test', 'delete', 'approve full']
 const outcomes = ['unknown', 'approved', 'declined', 'test-only', 'expired', 'stale', 'cancelled', 'waiting', 'checking']
@@ -69,7 +71,7 @@ export async function deviceApproval(queue, data) {
   }
 
   if (op === 22 && data.length === 24) {
-    const word = data.toString('latin1', 17).replace(/\0+$/, '')
+    const word = data.toString('latin1', 17).replace(/\0+$/, '').toLowerCase()
 
     // The fixed seven-byte answer slot carries the short wire name only
     const decision = word === 'full' ? 'approve full' : word
@@ -77,7 +79,7 @@ export async function deviceApproval(queue, data) {
     if (decision && (actions.includes(decision) || decision === 'decline')) {
       const status = await queue.answer(uuid(data.subarray(1, 17)), decision)
 
-      return frame(op, Math.max(0, outcomes.indexOf(status)))
+      return frame(op, Math.max(0, outcomes.indexOf(recheckUnavailable(status) ? 'waiting' : status)))
     }
   }
 

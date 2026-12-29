@@ -138,6 +138,14 @@ export function approvalGitFailure(error) {
   return error instanceof ApprovalGitError && gitFailures.has(error.message) ? error.message : 'git_unavailable'
 }
 
+// A timeout while reading a ref or worktree says nothing about its identity
+function checkAvailability(error) {
+  if (error?.killed || error?.name === 'TimeoutError' ||
+      ['ETIMEDOUT', 'EAGAIN', 'EBUSY', 'EMFILE', 'ENFILE', 'EINTR'].includes(error?.code)) {
+    throw error
+  }
+}
+
 // Consult the session's registry before running Git in a requested directory
 async function registeredTree(session, path) {
   const records = await git(session.root, 'worktree', 'list', '--porcelain', '-z')
@@ -211,7 +219,8 @@ async function branchTip(read, ref) {
     if (!symbolic) {
       return await read('show-ref', '--verify', '--hash', ref)
     }
-  } catch {
+  } catch (error) {
+    checkAvailability(error)
     // Invalid or absent refs cannot identify a branch for this decision
   }
 
@@ -225,7 +234,13 @@ async function fullReview(read, branch, target, text) {
   const runs = /^STATUS: BLOCKED\n\d+ full reviews of task '([^'\n]+)' already ran in cycle \d+\.$/
   const name = branch.slice('refs/heads/'.length)
   const task = cycles.exec(text)?.[1] || runs.exec(text)?.[1]
-  const defaultRef = await read('symbolic-ref', '--quiet', 'refs/remotes/origin/HEAD').catch(() => '')
+  const defaultRef = await read('symbolic-ref', '--quiet', 'refs/remotes/origin/HEAD').catch(error => {
+    if (error.code !== 1) {
+      throw error
+    }
+
+    return ''
+  })
   const ticket = name.toUpperCase().match(/[A-Z][A-Z0-9]+-\d+/)?.[0]
   const isDefault = ['main', 'master', 'develop'].includes(name) || defaultRef === 'refs/remotes/origin/' + name
 
@@ -244,7 +259,8 @@ async function fullReview(read, branch, target, text) {
 }
 
 async function fileTargets(root, text) {
-  return await deletionScope(root, text).catch(() => {
+  return await deletionScope(root, text).catch(error => {
+    checkAvailability(error)
     throw new ApprovalGitError('invalid_deletion')
   })
 }
@@ -268,7 +284,8 @@ export async function approvalGit(cwd, { action, target, text, worktree }) {
       throw new ApprovalGitError('invalid_worktree')
     }
 
-    tree = await registeredTree(session, worktree).catch(() => {
+    tree = await registeredTree(session, worktree).catch(error => {
+      checkAvailability(error)
       throw new ApprovalGitError('invalid_worktree')
     })
   }
