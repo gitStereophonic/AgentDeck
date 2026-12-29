@@ -349,6 +349,7 @@ void draw();
 #include "git.h"
 #include "offline_view.h"
 #include "voice_outbox.h"
+#include "storage_view.h"
 #include "approval_view.h"
 #include "question_view.h"
 
@@ -394,8 +395,19 @@ void keyboard() {
     return;
   }
 
+  if (Storage::active && !(count == 2 && state.fn && (keys.isKeyPressed('a') || keys.isKeyPressed('q')))) {
+    Storage::key(keys, state);
+
+    return;
+  }
+
   if (NoticeView::active) {
-    NoticeView::key(keys, state);
+    if (NoticeView::diagnostics && count == 1 && keys.isKeyPressed('m')) {
+      NoticeView::active = false;
+      Storage::open();
+    } else {
+      NoticeView::key(keys, state);
+    }
 
     return;
   }
@@ -446,6 +458,13 @@ void keyboard() {
 
   if (Inbox::page != Inbox::Closed && Control::page == Control::Closed) {
     Inbox::key(keys, state);
+
+    return;
+  }
+
+  if (count == 2 && state.fn && keys.isKeyPressed('m') && Control::page == Control::Closed) {
+    GitMonitor::active = false;
+    Storage::open();
 
     return;
   }
@@ -792,6 +811,8 @@ void draw() {
     Outbox::draw();
   } else if (Offline::page != Offline::Closed) {
     Offline::draw();
+  } else if (Storage::active) {
+    Storage::draw();
   } else if (NoticeView::active) {
     NoticeView::draw();
   } else if (SoundMenu::active) {
@@ -929,7 +950,7 @@ void draw() {
         120, 120, TFT_YELLOW);
     } else {
       text(!WiFi.isConnected() ? "W Wi-Fi  Q cache  V record  R queue" : !linked ? Remote::hint() :
-         detail ? "Enter chat  F Git  L list  Esc back" : "Enter chat  I info  L list  J log  Q SD",120,120,muted);
+         detail ? "Enter chat  F Git  L list  Esc back" : "Enter chat I info L list J Q Fn+M SD",120,120,muted);
     }
   }
 
