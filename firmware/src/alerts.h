@@ -169,7 +169,7 @@ bool prepare(const char* file, SoundFiles::Clip& audio) {
         SoundMenu::catalog = listing;
       }
 
-      SoundMenu::notice = SoundMenu::catalog.count ? "" : "No WAV in /ADSOUNDS   R scan";
+      SoundMenu::notice = SoundMenu::catalog.count ? "" : "Built-in sounds only   R scan";
     } else if (match && ok && current) {
       audio = std::move(clip);
     }
@@ -186,7 +186,7 @@ bool prepare(const char* file, SoundFiles::Clip& audio) {
       job.compare_exchange_strong(queued, SoundFiles::Idle);
 
       if (!*requested && SoundMenu::active) {
-        SoundMenu::notice = "Card unavailable   R scan";
+        SoundMenu::notice = "Built-in only   SD unavailable";
       }
     }
 
@@ -205,7 +205,7 @@ bool prepare(const char* file, SoundFiles::Clip& audio) {
     if (ready) {
       submit("");
     } else {
-      SoundMenu::notice = "Card unavailable   R scan";
+      SoundMenu::notice = "Built-in only   SD unavailable";
     }
   }
 
@@ -273,11 +273,12 @@ void update(bool online, bool quiet) {
     (mask & (1 << SoundFiles::Attention)) ? SoundFiles::Attention : SoundFiles::Completion;
   const int row = urgent ? int(alert) : test ? Settings::preview : id * 3 + kind;
   const char* file = (test ? Settings::soundDraft : Settings::sounds).at(row);
+  const int builtIn = SoundLibrary::index(file);
   const auto channel = Settings::channel(row);
   const auto volume = Settings::level(channel);
   const bool off = !volume || !strcmp(file, "-");
 
-  if (!off && !prepare(file, audio)) {
+  if (!off && !prepare(builtIn < 0 ? file : nullptr, audio)) {
     return;
   }
 
@@ -285,7 +286,8 @@ void update(bool online, bool quiet) {
     Settings::preview = -1;
   } else if (test) {
     Settings::preview = -1;
-    SoundMenu::notice = off ? "Sound off" : *file && !audio.samples ? "WAV unavailable   Using default" : "";
+    SoundMenu::notice = off ? "Sound off" :
+      builtIn < 0 && *file && !audio.samples ? "WAV unavailable   Using default" : "";
   } else {
     watches[id].pending = 0;
   }
@@ -294,11 +296,12 @@ void update(bool online, bool quiet) {
     return;
   }
 
-  const int count = audio.samples ? audio.length : AlertSounds::render(row, samples);
+  const auto* sound = builtIn < 0 ? nullptr : &SoundLibrary::bank[builtIn];
+  const int count = sound ? sound->length : audio.samples ? audio.length : AlertSounds::render(row, samples);
+  const int16_t* pcm = sound ? sound->samples : audio.samples ? audio.samples.get() : samples;
   speaker.setVolume(volume);
 
-  const bool sent = speaker.playRaw(audio.samples ? audio.samples.get() : samples, count,
-                                    audio.samples ? audio.rate : AlertSounds::sampleRate);
+  const bool sent = speaker.playRaw(pcm, count, audio.samples ? audio.rate : AlertSounds::sampleRate);
 
   if (alert == AlertSounds::Approval || alert == AlertSounds::Reminder) {
     approvals.finish(!sent, millis());

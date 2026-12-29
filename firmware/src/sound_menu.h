@@ -32,18 +32,9 @@ void open() {
 
 void choose(int step) {
   auto& file = Settings::soundDraft.at(cursor);
-  int pos = *file == '-' && !file[1] ? 1 : 0;
-
-  for (int i = 0; i < catalog.count; i++) {
-    if (!strcasecmp(file, catalog.files[i])) {
-      pos = i + 2;
-      break;
-    }
-  }
-
-  pos = (pos + step + catalog.count + 2) % (catalog.count + 2);
+  const char* selection = catalog.next(SoundLibrary::bank, file, step);
   memset(file, 0, sizeof(file));
-  strcpy(file, pos == 0 ? "" : pos == 1 ? "-" : catalog.files[pos - 2]);
+  strcpy(file, selection);
 }
 
 void key(Keyboard_Class& keys, const Keyboard_Class::KeysState& state) {
@@ -122,12 +113,16 @@ void draw() {
       text(events[i], 68, y + 4, i == cursor ? TFT_WHITE : muted);
     }
 
-    caption(!*file ? "Default" : off ? "Off" : file, 163, y + (alerts ? 12 : 4), 24,
+    const char* label = !*file ? "Default" : off ? "Off" : *file == '@' ? file + 1 : file;
+    caption(label, 163, y + (alerts ? 12 : 4), 24,
       i == cursor ? tick - started : 0, off ? muted : TFT_WHITE);
   }
 
   const int volume = Settings::shown(Settings::channel(cursor));
-  const String hint = String("< > file  Space test  -/+ ") + (volume * 10) + "%";
+  const int builtIn = SoundLibrary::index(Settings::soundDraft.at(cursor));
+  const String source = builtIn < 0 ? String("< > sound") :
+    String("Built-in ") + (builtIn + 1) + "/" + SoundLibrary::count;
+  const String hint = source + "  Space test  -/+ " + (volume * 10) + "%";
   box(0, 116, 240, 19, 0x2148);
   text(Settings::failed ? "Save failed   Enter retry" : *notice ? String(notice) : hint,
     120, 122, Settings::failed || *notice ? TFT_YELLOW : muted);

@@ -2,11 +2,19 @@
 
 #include <memory>
 #include "alert_sounds.h"
+#include "sound_library.h"
+#include <sound_bank.h>
+
+namespace SoundLibrary {
+constexpr int count = sizeof(bank) / sizeof(bank[0]);
+
+inline int index(const char* id) {
+  return find(bank, id);
+}
+}
 
 namespace SoundFiles {
-constexpr int maxFiles = 16, width = 25;
 constexpr char folder[] = "/ADSOUNDS";
-using Name = char[width];
 enum Event : uint8_t { Attention, Completion, Error };
 
 struct Choices {
@@ -35,11 +43,6 @@ bool valid(const char* name) {
 
   return true;
 }
-
-struct Catalog {
-  Name files[maxFiles];
-  int count;
-};
 
 struct Clip {
   std::unique_ptr<int16_t[]> samples;

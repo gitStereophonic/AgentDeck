@@ -70,7 +70,8 @@ void begin() {
   for (int row = 0; row < AlertSounds::Count; ++row) {
     const auto& file = panel.sounds.at(row);
 
-    if (!*file || !strncmp(file, "-", sizeof(file)) || SoundFiles::valid(file)) {
+    if (!*file || !strncmp(file, "-", sizeof(file)) || SoundFiles::valid(file) ||
+        (memchr(file, 0, sizeof(file)) && SoundLibrary::index(file) >= 0)) {
       memcpy(sounds.at(row), file, sizeof(file));
     } else {
       migrate = true;
