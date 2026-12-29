@@ -125,7 +125,7 @@ void key(Keyboard_Class& keys, const Keyboard_Class::KeysState& input) {
   const auto status = NoticeLog::state.load();
 
   if (c == 'r' && (status == NoticeLog::NoCard || status == NoticeLog::FileError)) {
-    NoticeLog::state.store(NoticeLog::Loading);
+    NoticeLog::retryMount();
 
     return;
   }

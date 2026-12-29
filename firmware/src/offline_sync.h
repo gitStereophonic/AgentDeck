@@ -240,7 +240,7 @@ void update(bool available) {
     return;
   }
 
-  if (scanned && mounted != NoticeLog::mountId.load()) {
+  if ((scanned || failed) && mounted != NoticeLog::mountId.load()) {
     reset();
   }
 

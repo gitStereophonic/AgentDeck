@@ -4,7 +4,7 @@ namespace NoticeView {
 using namespace NoticeLog;
 constexpr uint16_t muted = 0xb59c;
 const char* kinds[] = {"Input", "Done", "Error"};
-bool active, editing, failed;
+bool active, editing, failed, diagnostics;
 int field, position, agent = -1, kind = -1;
 char project[18];
 char previousProject[18];
@@ -18,7 +18,7 @@ bool confirming, promptShown;
 void open() {
   checkCard.store(true);
   active = true;
-  editing = failed = pinned = false;
+  editing = failed = pinned = diagnostics = false;
   confirming = promptShown = false;
   highlighted = {};
   position = 0;
@@ -30,7 +30,13 @@ bool matches(const Event& event) {
 }
 
 void changeProject(int step) {
-  if (state.load() != Ready || !xSemaphoreTake(lock, 0)) {
+  if (!lock || !xSemaphoreTake(lock, 0)) {
+    return;
+  }
+
+  if (state.load() != Ready) {
+    xSemaphoreGive(lock);
+
     return;
   }
 
@@ -61,6 +67,20 @@ void key(Keyboard_Class& keys, const Keyboard_Class::KeysState& input) {
 
   const char c = input.word.empty() ? 0 : input.word.back();
   const bool back = keys.isKeyPressed('`') || input.del;
+
+  if (diagnostics) {
+    if (c == 'r') {
+      retryMount();
+    } else if (c == 'd' || back || c == 'j') {
+      diagnostics = false;
+
+      if ((back || c == 'j') && state.load() != Ready) {
+        active = false;
+      }
+    }
+
+    return;
+  }
 
   if (confirming) {
     if (c == 'y' && promptShown && !removing.load() && state.load() == Ready &&
@@ -130,10 +150,10 @@ void key(Keyboard_Class& keys, const Keyboard_Class::KeysState& input) {
   const int vertical = c == ';' ? -1 : c == '.' ? 1 : 0;
 
   if (!editing) {
-    const State status = state.load();
-
-    if (c == 'r' && (status == NoCard || status == FileError)) {
-      state.store(Loading);
+    if (c == 'r') {
+      retryMount();
+    } else if (c == 'd' && state.load() == Ready) {
+      diagnostics = true;
     } else if (c == 'a') {
       agent = kind = -1;
       project[0] = 0;
@@ -192,6 +212,51 @@ void filters() {
     "Up/Down  < > change  Enter save  Esc", 120, 121, failed || shorter ? TFT_YELLOW : muted);
 }
 
+void drawStorage(State status, const Recovery& info) {
+  const char* messages[] = {"Card init failed", "Cannot read card ID", "Cannot mount FAT/exFAT",
+                            "Cannot read or write log", "Card link lost", "Different card detected"};
+  const bool ready = status == Ready;
+  const bool waiting = status == NoCard || status == FileError;
+  const uint32_t now = millis();
+  const unsigned seconds = (info.remaining(now) + 999) / 1000;
+  char line[48];
+  const char* title = ready ? (info.recoveries ? "Recovered" : "Ready") :
+    status == Loading ? "Connecting" : status == Unavailable ? "Worker unavailable" : "Offline";
+  text("microSD", 32, 20, TFT_WHITE);
+  text(title, 169, 20, ready ? colors[1] : TFT_YELLOW);
+  snprintf(line, sizeof(line), "Tries %u   Recoveries %u", unsigned(info.attempts), unsigned(info.recoveries));
+  text(line, 120, 36, muted);
+  snprintf(line, sizeof(line), "Init %u kHz   Data %u MHz", unsigned(SD_MAX_INIT_RATE_KHZ), unsigned(info.mhz));
+  text(line, 120, 49, muted);
+
+  if (info.failures) {
+    snprintf(line, sizeof(line), "Last: %s", messages[info.problem]);
+    text(line, 120, 64, ready ? muted : TFT_YELLOW);
+    snprintf(line, sizeof(line), "SD %02X / %02X   %u s ago", unsigned(info.code), unsigned(info.data),
+             unsigned((now - info.failedAt) / 1000));
+    text(line, 120, 77, TFT_WHITE);
+  } else {
+    text(ready ? "No errors since boot" : "Waiting for card", 120, 69, muted);
+  }
+
+  if (waiting && info.waitMs) {
+    snprintf(line, sizeof(line), "Auto retry in %u s", seconds);
+    text(line, 120, 91, colors[1]);
+
+    if (info.streak >= 3) {
+      text("If stuck: power off and unplug USB", 120, 103, muted);
+    }
+  } else if (waiting) {
+    text(info.problem == Changed ? "Restore card or reboot to switch" : "Check card before retry",
+         120, 96, TFT_YELLOW);
+  } else if (ready && info.failures) {
+    snprintf(line, sizeof(line), "Errors %u   Last limit %u MHz", unsigned(info.failures), unsigned(info.failedMHz));
+    text(line, 120, 96, muted);
+  }
+
+  text(waiting ? "R retry now    Esc back" : "Esc back", 120, 121, muted);
+}
+
 void draw() {
   promptShown = false;
 
@@ -203,27 +268,25 @@ void draw() {
 
   box(0, 16, 240, 16, 0x2148);
   box(0, 115, 240, 20, 0x2148);
-  text("LOG", 17, 20, TFT_WHITE);
+
+  if (!lock || state.load() == Unavailable) {
+    drawStorage(Unavailable, {});
+
+    return;
+  }
+
+  if (!xSemaphoreTake(lock, 0)) {
+    return;
+  }
+
   const State status = state.load();
 
-  if (status != Ready) {
+  if (diagnostics || status != Ready) {
+    const Recovery info = NoticeLog::display;
+    xSemaphoreGive(lock);
     confirming = false;
     highlighted = {};
-    const bool retry = status == NoCard || status == FileError;
-
-    if (retry) {
-      const char* messages[] = {"Card init failed", "Cannot read card ID", "Cannot mount FAT/exFAT",
-                                "Cannot read or write log", "Card changed or removed"};
-      char detail[40];
-      snprintf(detail, sizeof(detail), "SPI %u MHz   SD %02X / %02X", unsigned(clockMHz.load()),
-               unsigned(errorCode.load()), unsigned(errorData.load()));
-      text(messages[problem.load()], 120, 54, TFT_YELLOW);
-      text(detail, 120, 76, muted);
-    } else {
-      text(status == Loading ? "Reading microSD..." : "Log unavailable", 120, 65, TFT_YELLOW);
-    }
-
-    text(retry ? "Check card   R retry   Esc back" : "Esc back", 120, 121, muted);
+    drawStorage(status, info);
 
     return;
   }
@@ -232,10 +295,6 @@ void draw() {
   int count = 0, first = 0;
   const uint32_t oldest = cutoff();
   uint8_t slots[capacity];
-
-  if (!xSemaphoreTake(lock, 0)) {
-    return;
-  }
 
   for (int i = 0; i < capacity; i++) {
     const int slot = (next + capacity - 1 - i) % capacity;
@@ -273,6 +332,7 @@ void draw() {
 
   xSemaphoreGive(lock);
   const bool filtered = agent >= 0 || kind >= 0 || *project;
+  text("LOG", 17, 20, TFT_WHITE);
   text(String(count ? position + 1 : 0) + "/" + count, 64, 20, TFT_WHITE);
   text(String(int(retention.load())) + "d  8K", 133, 20, muted);
   text(!oldest ? "Clock?" : missed.load() ? "Gaps" : filtered ? "Filtered" : "microSD",
@@ -305,7 +365,7 @@ void draw() {
 
   promptShown = confirming;
   const char* hint = confirming ? "Y remove this event   Esc cancel" :
-    removing.load() ? "Removing..." : count ? "Up/Down  X remove  F filter  A all Esc" : "F filters   A all   Esc";
+    removing.load() ? "Removing..." : count ? "Up/Dn X remove F filter A all D SD Esc" : "F filters   A all   D SD   Esc";
   text(hint, 120, 121, confirming ? TFT_YELLOW : muted);
 }
 }

@@ -10,7 +10,7 @@ void refresh() {
   const auto state = NoticeLog::state.load();
 
   if (state == NoticeLog::NoCard || state == NoticeLog::FileError) {
-    NoticeLog::state.store(NoticeLog::Loading);
+    NoticeLog::retryMount();
   } else if (state == NoticeLog::Ready) {
     NoticeLog::checkCard.store(true);
   }

@@ -53,6 +53,12 @@ void address(Store::Entry& e, int agent, const Row& row) {
 }
 
 bool start(Task action, int slot, const Store::Entry& e) {
+  if (action != Load && generation != NoticeLog::mountId.load()) {
+    message = "Card reconnected   Review again";
+
+    return false;
+  }
+
   const auto op = action == Load ? Store::Scan : action == Record ? Store::Start :
     action == Sync ? Store::Upload : Store::Change;
 
@@ -188,6 +194,7 @@ void complete(Task done, bool ok) {
   if (!ok) {
     ready = false;
     failed = true;
+    generation = Store::mount;
     message = "Card error   R retry";
 
     if (page == Editor && done != Sent) {
@@ -206,6 +213,7 @@ void complete(Task done, bool ok) {
   if (done == Load) {
     ready = true;
     generation = Store::mount;
+    message = "";
     memset(retry, 0, sizeof(retry));
     memset(manual, 0, sizeof(manual));
     selectSaved();
@@ -320,6 +328,10 @@ void update(bool available) {
   if (NoticeLog::state.load() != NoticeLog::Ready || generation != NoticeLog::mountId.load()) {
     ready = false;
 
+    if (generation != NoticeLog::mountId.load()) {
+      failed = false;
+    }
+
     if (page != Closed) {
       page = List;
     }
@@ -408,11 +420,7 @@ void key(Keyboard_Class& keys, const Keyboard_Class::KeysState& state) {
 
   if (c == 'r' && !ready) {
     failed = false;
-    const auto status = NoticeLog::state.load();
-
-    if (status == NoticeLog::NoCard || status == NoticeLog::FileError) {
-      NoticeLog::state.store(NoticeLog::Loading);
-    }
+    NoticeLog::retryMount();
 
     return;
   }
