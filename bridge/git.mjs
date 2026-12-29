@@ -9,6 +9,7 @@ import { promisify } from 'node:util'
 import { claudeFile } from './activity.mjs'
 import { address } from './delivery.mjs'
 import { deletionScope } from './approval-files.mjs'
+import { forgeMonitor } from './git-forge.mjs'
 
 const run = promisify(execFile)
 const home = homedir()
@@ -67,7 +68,9 @@ async function filterOverrides(root) {
   }
 }
 
-function parseStatus(output) {
+const revision = Symbol('local Git revision')
+
+function parseStatus(output, root) {
   const rows = output.split('\0')
   const counts = { changed: 0, staged: 0, unstaged: 0, untracked: 0, conflicts: 0 }
   let branch, head, ahead = null, behind = null
@@ -112,6 +115,7 @@ function parseStatus(output) {
   }
 
   return {
+    [revision]: { root, head: head === '(initial)' ? null : head },
     branch: branch === '(detached)' ? null : branch,
     head: head === '(initial)' ? null : head.slice(0, 8),
     upstream, ahead, behind, ...counts
@@ -123,7 +127,7 @@ async function inspect({ root, repository, worktree }) {
   const output = await git(root, ...overrides, 'status', '--porcelain=v2', '-z', '--branch',
     '--ahead-behind', '--renames', '--untracked-files=all', '--ignore-submodules=dirty')
 
-  return { state: 'ready', repository, worktree, ...parseStatus(output), checkedAt: Date.now() }
+  return { state: 'ready', repository, worktree, ...parseStatus(output, root), checkedAt: Date.now() }
 }
 
 // Only deliberate, fixed codes can cross the approval channel
@@ -552,6 +556,21 @@ function oncePerKey(cache, key, load) {
 
 const latest = new Map()
 let refreshAfter = 0
+const monitor = forgeMonitor(git)
+
+// Resolve only the session key from the authenticated request, never a supplied URL
+export function deviceGit(lists, agent, key) {
+  const matches = lists[agent]?.filter(row => row.key === key)
+  const local = matches?.length === 1 ? matches[0].git : null
+
+  if (local?.state !== 'ready') {
+    return local ?? { state: 'unavailable' }
+  }
+
+  const { [revision]: checkout, ...snapshot } = local
+
+  return { ...snapshot, forge: monitor({ ...checkout, branch: local.branch }) }
+}
 
 async function refresh(jobs) {
   const paths = new Map()

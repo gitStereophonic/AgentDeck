@@ -30,8 +30,8 @@ function encode(text) {
   return Buffer.from(bytes)
 }
 
-async function readLocal(path) {
-  const response = await fetch(origin + path, { headers, signal: AbortSignal.timeout(5000) })
+async function readLocal(path, fields = headers) {
+  const response = await fetch(origin + path, { headers: fields, signal: AbortSignal.timeout(5000) })
 
   if (!response.ok) {
     throw new Error('Bridge unavailable')
@@ -61,14 +61,55 @@ function gitSync(git) {
   return git.ahead || git.behind ? 'Ahead ' + git.ahead + '   Behind ' + git.behind : 'In sync with upstream'
 }
 
-// See GitMonitor::Snapshot on ADV, one response for the requested agent and session
-async function gitSnapshot(request) {
-  const lists = await readLocal('/sessions')
+async function selectedGit(request, pairingKey) {
   const key = request.toString('hex', 2)
+
+  if (request[0] === 30) {
+    const path = '/git/' + request[1] + '/' + key
+    const stamp = String(Date.now())
+
+    return readLocal(path, {
+      ...headers, 'X-AgentDeck-Time': stamp, 'X-AgentDeck-Proof': deviceProof(pairingKey, path, stamp)
+    })
+  }
+
+  const lists = await readLocal('/sessions')
   const matches = lists[request[1]]?.filter(row => row.key === key)
-  const git = matches?.length === 1 ? matches[0].git : null
+
+  return matches?.length === 1 ? matches[0].git : null
+}
+
+function writeForge(packet, git) {
+  const info = git.forge
+  const sources = ['loading', 'github', 'gitlab', 'untracked', 'unsupported']
+  const reviews = ['none', 'open', 'draft', 'merged', 'closed', 'multiple']
+  const checks = ['none', 'pending', 'running', 'passed', 'failed', 'skipped', 'cancelled', 'manual', 'different']
+  const source = sources.indexOf(info?.state === 'ready' ? info.provider : info?.state)
+  packet[248] = source < 0 ? 5 : source
+
+  if (/^[0-9a-f]{8}$/.test(git.head)) {
+    packet.write(git.head, 256, 8, 'ascii')
+  }
+
+  if (source !== 1 && source !== 2) {
+    return
+  }
+
+  const ci = checks.indexOf(info.ci)
+  packet[249] = Math.max(0, reviews.indexOf(info.review))
+  packet[250] = ci < 0 ? 9 : ci
+  packet[251] = Number(!!info.conflict) | (info.changes ? 2 : 0)
+
+  if (Number.isInteger(info.number) && info.number > 0 && info.number <= 0xffffffff) {
+    packet.writeUInt32LE(info.number, 252)
+  }
+}
+
+// Command 12 keeps the old 248-byte layout. Command 30 appends the forge summary
+async function gitSnapshot(request, pairingKey) {
+  const git = await selectedGit(request, pairingKey)
   const states = ['loading', 'ready', 'none', 'ambiguous', 'unavailable']
-  const packet = Buffer.alloc(248)
+  const packet = Buffer.alloc(request[0] === 30 ? 264 : 248)
   request.copy(packet)
   packet[10] = states.includes(git?.state) ? states.indexOf(git.state) : 4
 
@@ -86,6 +127,10 @@ async function gitSnapshot(request) {
   gitLabel(packet, 32, 80, [git.repository, git.worktree].filter(Boolean).join(' / '))
   gitLabel(packet, 112, 96, git.branch || 'HEAD ' + git.head)
   gitLabel(packet, 208, 40, gitSync(git))
+
+  if (request[0] === 30) {
+    writeForge(packet, git)
+  }
 
   return packet
 }
@@ -145,8 +190,8 @@ export async function command(data, audio, post, pairingKey) {
     return sessionIndex(await readLocal('/history/' + data[1] + '/' + key))
   }
 
-  if (data[0] === 12 && data.length === 10 && data[1] <= 1) {
-    return gitSnapshot(data)
+  if ((data[0] === 12 || data[0] === 30) && data.length === 10 && data[1] <= 1) {
+    return gitSnapshot(data, pairingKey)
   }
 
   if (data[0] !== 1 || data.length < 19 || data.length > 786 || data[1] > 1) {
