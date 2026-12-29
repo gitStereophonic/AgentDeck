@@ -1,6 +1,7 @@
 import { createPublicKey, generateKeyPairSync, sign } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { digest, folder, latest, releases, slotSize } from '../bridge/ota.mjs'
+import { labelFor, releaseNotes, series } from './archive.mjs'
 
 const privateFile = new URL('ota-signing.pem', folder)
 const publicFile = new URL('ota-public.pem', folder)
@@ -8,17 +9,16 @@ const options = { type: 'spki', format: 'pem' }
 const fresh = { mode: 0o600, flag: 'wx' }
 const action = process.argv[2]
 
-if (!['prepare', 'publish'].includes(action)) {
-  throw new Error('Expected prepare or publish')
+if (!['prepare', 'publish'].includes(action) || process.argv.length > (action === 'publish' ? 4 : 3)) {
+  throw new Error('Expected prepare or publish ["release notes"]')
 }
 
 mkdirSync(releases, { recursive: true, mode: 0o700 })
 // The signed OTA counter must stay ahead of all previously installed builds
-const series = { major: 1, first: 12 }
 const previous = latest()
-// Stable session and cache lists ship with v1.13
-const version = Math.max(series.first + 13, previous + 1)
-const label = 'v' + series.major + '.' + (version - series.first)
+// Partition diagnostics ship with v1.14
+const version = Math.max(series.first + 14, previous + 1)
+const label = labelFor(version)
 const tag = 'AgentDeck-ADV/' + String(version).padStart(9, '0') + ' ' + label
 
 if (version > 999999999) {
@@ -41,7 +41,9 @@ if (createPublicKey(privateKey).export(options) !== publicKey) {
 if (action === 'prepare') {
   process.stdout.write(JSON.stringify({ version, series, tag, publicKey }))
 } else {
-  const image = readFileSync(new URL('.pio/build/adv/firmware.bin', import.meta.url))
+  const binary = new URL('.pio/build/adv/firmware.bin', import.meta.url)
+  const builtAt = statSync(binary).mtime
+  const image = readFileSync(binary)
   const host = readFileSync(new URL('funnel', folder), 'utf8').trim().toLowerCase().replace(/\.$/, '')
   const pair = readFileSync(new URL('key', folder))
 
@@ -57,16 +59,22 @@ if (action === 'prepare') {
   header.write('ADV1')
   header.writeUInt32LE(version, 4)
   header.writeUInt32LE(image.length, 8)
-  digest(image).copy(header, 12)
+  const hash = digest(image)
+  hash.copy(header, 12)
   const signature = sign('sha256', header, privateKey)
+  const notes = releaseNotes(version, hash, builtAt, process.argv[3] ?? '', privateKey)
   const staging = new URL(version + '-' + process.pid + '.tmp', releases)
+  const metadata = new URL(version + '-' + process.pid + '.json.tmp', releases)
   const target = new URL(version + '.adv', releases)
-  writeFileSync(staging, Buffer.concat([header, Buffer.from([signature.length]), signature, image]), fresh)
 
   if (existsSync(target)) {
     throw new Error('This OTA version is already published')
   }
 
+  // The Bridge discovers the release only when the package becomes visible
+  writeFileSync(staging, Buffer.concat([header, Buffer.from([signature.length]), signature, image]), fresh)
+  writeFileSync(metadata, notes, fresh)
+  renameSync(metadata, new URL(version + '.json', releases))
   renameSync(staging, target)
   console.log('Signed AgentDeck ADV', label, 'build', version, image.length, 'bytes')
 }
