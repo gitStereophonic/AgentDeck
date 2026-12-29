@@ -80,6 +80,19 @@ struct Snapshot {
       (header.count ? header.count <= 6 && at(header.count - 1) : !header.project[0]);
   }
 
+  bool contentId(uint8_t* output) const {
+    const auto* sha = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
+    uint8_t digest[32];
+
+    if (!sha || mbedtls_md(sha, body, sizeof(body), digest)) {
+      return false;
+    }
+
+    memcpy(output, digest, sizeof(CacheProof::content));
+
+    return true;
+  }
+
   // A zero-count slot keeps a fingerprint in place of the title, never the message
   bool fingerprint(uint8_t* digest) const {
     const Record* latest = at(0);

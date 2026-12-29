@@ -201,10 +201,20 @@ String stamp(const Header& row) {
   return String(value);
 }
 
+void drawFreshness(Freshness status, int x, int y) {
+  switch (status) {
+    case Freshness::Fresh: text("Fresh", x, y, 0x77f2); break;
+    case Freshness::Stale: text("Stale", x, y, TFT_YELLOW); break;
+    case Freshness::Sync: text("Sync", x, y, 0x7edf); break;
+    case Freshness::Offline: text("Offline", x, y, muted); break;
+    case Freshness::Retry: text("Retry", x, y, 0xfbae); break;
+  }
+}
+
 void draw() {
   box(0, 16, 240, 16, 0x2148);
   box(0, 115, 240, 20, 0x2148);
-  text("CACHE", 21, 20, TFT_YELLOW);
+  text(page == Reading ? "Q" : "CACHE", page == Reading ? 9 : 21, 20, TFT_YELLOW);
   const auto status = NoticeLog::state.load();
   const auto work = job.load();
 
@@ -261,9 +271,11 @@ void draw() {
     const Header& h = reader->header;
     const Record& record = *reader->at(message);
     const int pages = renderBody(true);
-    text(record.flags == 4 ? "You" : names[h.agent], 67, 20, colors[h.agent]);
-    text(String(message + 1) + "/" + h.count, 113, 20, TFT_WHITE);
-    text(stamp(h), 188, 20, muted);
+    const int slot = chats.count ? chats.items[chats.pos].slot() : -1;
+    text(record.flags == 4 ? "You" : names[h.agent], 39, 20, colors[h.agent]);
+    text(String(message + 1) + "/" + h.count, 75, 20, TFT_WHITE);
+    drawFreshness(freshness(h, slot, true), 116, 20);
+    text(stamp(h), 192, 20, muted);
     text(String("Up/Down msg   < > ") + (number + 1) + "/" + pages + "   Esc list", 120, 121, muted);
 
     return;
@@ -301,7 +313,8 @@ void draw() {
     const Header& h = catalog[slot];
     caption(h.project, 95, y + 3, 15, 0, muted);
     text(stamp(h), 191, y + 3, muted);
-    caption(h.title, 120, y + 15, 37, i == pos ? tick - started : 0, TFT_WHITE);
+    caption(h.title, 96, y + 15, 29, i == pos ? tick - started : 0, TFT_WHITE);
+    drawFreshness(freshness(h, slot), 211, y + 15);
   }
 
   chats.shown = count && chats.items[pos].slot() >= 0;
