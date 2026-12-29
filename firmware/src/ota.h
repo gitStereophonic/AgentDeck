@@ -4,8 +4,9 @@
 #include <esp_flash.h>
 #include <mbedtls/pk.h>
 #include <mbedtls/sha256.h>
+#include "ota_health.h"
 
-// Defer Arduino's default confirmation until the display and main loop are running
+// Keep a pending image unconfirmed until the device and Bridge checks pass
 extern "C" bool verifyRollbackLater() {
   return true;
 }
@@ -19,22 +20,8 @@ bool fromA, details;
 constexpr size_t slotSize = 0x180000;
 constexpr size_t blockSize = 4096;
 
-void confirmBoot() {
-  static bool checked = false;
-
-  if (checked || millis() < 5000) {
-    return;
-  }
-
-  checked = true;
-  esp_ota_img_states_t state;
-
-  if (esp_ota_get_state_partition(esp_ota_get_running_partition(), &state) == ESP_OK &&
-      state == ESP_OTA_IMG_PENDING_VERIFY && esp_ota_mark_app_valid_cancel_rollback() != ESP_OK) {
-    page = Result;
-    message = "Boot confirmation failed";
-  }
-}
+BootHealth health;
+bool storageReady;
 
 // Both supported layouts have the same system partitions and AgentDeck slots
 struct Expected {
@@ -59,6 +46,7 @@ constexpr Expected expected[] = {
 struct Report {
   const esp_partition_t *a, *b, *running, *boot, *dest;
   const char *issue, *state;
+  esp_ota_img_states_t imageState;
   char reason[32];
 
   const char* mismatch(const char* label, const char* field) {
@@ -121,23 +109,34 @@ const char* checkLayout() {
   return issue;
 }
 
-const char* stateName(const esp_partition_t* running) {
+const char* stateName() {
   esp_ota_img_states_t state;
-  const auto result = esp_ota_get_state_partition(running, &state);
+  const auto result = esp_ota_get_state_partition(report.running, &state);
+  report.imageState = ESP_OTA_IMG_UNDEFINED;
 
   if (result != ESP_OK) {
-    return result == ESP_ERR_NOT_FOUND ? "No record" : "Read error";
+    if (result == ESP_ERR_NOT_FOUND) {
+      return "No record";
+    }
+
+    report.issue = "OTA state read error";
+
+    return "Read error";
   }
+
+  report.imageState = state;
 
   switch (state) {
     case ESP_OTA_IMG_NEW: return "New";
     case ESP_OTA_IMG_PENDING_VERIFY: return "Pending";
     case ESP_OTA_IMG_VALID: return "Valid";
-    case ESP_OTA_IMG_INVALID: return "Invalid";
-    case ESP_OTA_IMG_ABORTED: return "Aborted";
     case ESP_OTA_IMG_UNDEFINED: return "Undefined";
-    default: return "Unknown";
+    default: break;
   }
+
+  report.issue = "Unsafe OTA state";
+
+  return state == ESP_OTA_IMG_INVALID ? "Invalid" : state == ESP_OTA_IMG_ABORTED ? "Aborted" : "Unknown";
 }
 
 void inspect() {
@@ -157,14 +156,80 @@ void inspect() {
     return;
   }
 
-  report.state = stateName(report.running);
+  report.state = stateName();
 
   if (report.boot != report.running) {
     report.issue = "Boot slot mismatch";
+  }
+
+  if (!report.issue) {
+    report.dest = report.running == report.a ? report.b : report.a;
+  }
+}
+
+bool keyboardReady() {
+  // Read the TCA8418 matrix configuration, never the key event queue
+  uint8_t rows = 0, columns = 0;
+
+  return M5.getBoard() == m5::board_t::board_M5CardputerADV &&
+         m5::In_I2C.readRegister(0x34, 0x1d, &rows, 1, 400000) && rows == 0x7f &&
+         m5::In_I2C.readRegister(0x34, 0x1e, &columns, 1, 400000) && columns == 0xff;
+}
+
+void confirmBoot() {
+  const uint32_t now = millis();
+
+  if (!health.due(now)) {
     return;
   }
 
-  report.dest = report.running == report.a ? report.b : report.a;
+  const bool display = tick > 0 && screen.getBuffer() && M5Cardputer.Display.width() == 240 &&
+                       M5Cardputer.Display.height() == 135;
+  const bool sessions = Diagnostics::seen && !Diagnostics::badFrame &&
+                        (!agents[0].unavailable || !agents[1].unavailable);
+  health.sample(now, storageReady, display, keyboardReady(), linked && WiFi.isConnected(), sessions, received);
+
+  if (health.phase != BootHealth::Ready) {
+    return;
+  }
+
+  inspect();
+
+  if (!report.dest) {
+    health.phase = BootHealth::Blocked;
+
+    return;
+  }
+
+  if (report.imageState == ESP_OTA_IMG_PENDING_VERIFY) {
+    const auto result = esp_ota_mark_app_valid_cancel_rollback();
+    inspect();
+
+    if (result != ESP_OK || !report.dest || report.imageState != ESP_OTA_IMG_VALID) {
+      health.phase = BootHealth::Failed;
+
+      return;
+    }
+  }
+
+  health.phase = BootHealth::Passed;
+}
+
+String healthLabel() {
+  switch (health.phase) {
+    case BootHealth::Starting: return "Starting";
+    case BootHealth::Storage: return "Check settings storage";
+    case BootHealth::Display: return "Check display";
+    case BootHealth::Keyboard: return "Check keyboard";
+    case BootHealth::Stabilizing:
+      return String("Self-test   ") + ((BootHealth::duration - (health.last - health.since) + 999) / 1000) + " s";
+    case BootHealth::Mac: return "Waiting for Mac";
+    case BootHealth::Sessions: return "Waiting for session data";
+    case BootHealth::Passed: return "Self-test passed";
+    case BootHealth::Blocked: return "Self-test blocked";
+    case BootHealth::Failed: return "Boot confirmation failed";
+    default: return "Checking";
+  }
 }
 
 bool available() {
@@ -361,14 +426,15 @@ void key(bool back, bool enter) {
     return;
   }
 
-  if (page != Review || !enter) {
+  if (page != Review || !enter || health.phase != BootHealth::Passed) {
     return;
   }
 
   inspect();
   const auto* dest = report.dest;
 
-  if (!dest || fromA != (report.running == report.a) || !available() || offeredVersion != wanted || millis() < 5000) {
+  if (!dest || report.imageState == ESP_OTA_IMG_PENDING_VERIFY || fromA != (report.running == report.a) ||
+      !available() || offeredVersion != wanted) {
     message = "Recheck update";
     page = Result;
 
@@ -428,11 +494,12 @@ void drawReport() {
   text(String("OTA PARTITIONS   ") + versionLabel(otaVersion), 120, 20, 0x67df);
   text(String("Run ") + slotName(report.running) + "   Boot " + slotName(report.boot) +
        "   Target " + slotName(report.dest), 120, 36, TFT_WHITE);
-  drawSlot("A", report.a, 51);
-  drawSlot("B", report.b, 65);
-  text(String("OTA state   ") + report.state, 120, 80, 0xb59c);
+  drawSlot("A", report.a, 49);
+  drawSlot("B", report.b, 62);
+  text(String("OTA state   ") + report.state, 120, 75, 0xb59c);
   text(report.issue ? String("Blocked: ") + report.issue : String("Layout OK"),
-       120, 96, report.issue ? TFT_YELLOW : 0x77d8);
+       120, 88, report.issue ? TFT_YELLOW : 0x77d8);
+  text(healthLabel(), 120, 101, health.phase == BootHealth::Passed ? 0x77d8 : TFT_YELLOW);
   box(0, 115, 240, 20, 0x2148);
   text("R refresh   D / Esc back", 120, 121, 0xb59c);
 }
@@ -458,15 +525,20 @@ void render() {
                       page == Writing ? "Downloading" : message;
   text(label, 120, 63, accent);
 
+  const bool ready = health.phase == BootHealth::Passed;
+
   if (page == Writing) {
     box(20, 80, 200, 6, 0x31cb);
     box(20, 80, 2 * progress, 6, 0x67df);
     text(String(progress) + "%", 120, 93, TFT_WHITE);
+  } else if (!ready && (page == Review || page == Result)) {
+    text(healthLabel(), 120, 85, TFT_YELLOW);
   } else if (page == Review) {
     text("Keep power on", 120, 85, TFT_WHITE);
   }
 
-  const char* hint = page == Review ? "Enter install  D details  Esc back" : page == Result ? "D details   Esc back" :
+  const char* hint = page == Review && ready ? "Enter install  D details  Esc back" :
+                     page == Result || page == Review ? "D details   Esc back" :
                      page == Writing ? "Esc cancel" : "Keep power on";
   text(hint, 120, 119, 0xb59c);
 }

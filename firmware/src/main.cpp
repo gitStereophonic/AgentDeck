@@ -934,7 +934,7 @@ void setup() {
   M5Cardputer.begin(config, true);
   Serial.begin(115200);
   Serial.println(otaTag);
-  layout.begin("agentdeck", false);
+  Ota::storageReady = layout.begin("agentdeck", false);
   CodexVisibility::begin();
   Offline::enabled = layout.getBool(Offline::preference, false);
   NoticeLog::begin();
