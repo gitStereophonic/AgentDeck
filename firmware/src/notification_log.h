@@ -205,6 +205,28 @@ bool writeSlot(int slot, const Event& event) {
   return true;
 }
 
+// The UI owns the request until publication, then only the SD worker touches it
+struct Removal {
+  Event event;
+  uint32_t mount;
+} removal;
+std::atomic<bool> removing{false};
+
+bool removeSelected() {
+  if (!removing.load()) {
+    return true;
+  }
+
+  const Event& expected = removal.event;
+  const int slot = expected.sequence % capacity;
+  const bool matches = expected.time && mountId.load() == removal.mount &&
+    !memcmp(&events[slot], &expected, sizeof(Event));
+  const bool ok = !matches || writeSlot(slot, {});
+  removing.store(false);
+
+  return ok;
+}
+
 bool prune() {
   const uint32_t oldest = cutoff();
 
@@ -240,6 +262,10 @@ void worker(void*) {
         const bool streaming = VoiceStore::serviceCard();
 
         if (!streaming) {
+          if (!removeSelected()) {
+            break;
+          }
+
           SoundFiles::serviceCard();
           Offline::serviceCard();
         }
@@ -273,6 +299,7 @@ void worker(void*) {
     }
 
     state.store(Loading);
+    removing.store(false);
     VoiceStore::serviceCard();
     file.close();
     card.end();

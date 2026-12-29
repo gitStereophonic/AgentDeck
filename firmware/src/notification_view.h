@@ -12,11 +12,15 @@ int previousAgent, previousKind;
 uint8_t draftDays;
 uint16_t anchor;
 bool pinned;
+Removal highlighted;
+bool confirming, promptShown;
 
 void open() {
   checkCard.store(true);
   active = true;
   editing = failed = pinned = false;
+  confirming = promptShown = false;
+  highlighted = {};
   position = 0;
 }
 
@@ -57,6 +61,31 @@ void key(Keyboard_Class& keys, const Keyboard_Class::KeysState& input) {
 
   const char c = input.word.empty() ? 0 : input.word.back();
   const bool back = keys.isKeyPressed('`') || input.del;
+
+  if (confirming) {
+    if (c == 'y' && promptShown && !removing.load() && state.load() == Ready &&
+        mountId.load() == highlighted.mount) {
+      removal = highlighted;
+      removing.store(true);
+    }
+
+    confirming = promptShown = false;
+    highlighted = {};
+
+    return;
+  }
+
+  if (!editing && c == 'x' && highlighted.event.time && !removing.load() &&
+      state.load() == Ready && mountId.load() == highlighted.mount) {
+    confirming = true;
+    promptShown = false;
+    pinned = true;
+    anchor = highlighted.event.sequence;
+
+    return;
+  }
+
+  highlighted = {};
 
   if (editing && (back || c == 'j')) {
     agent = previousAgent;
@@ -164,6 +193,8 @@ void filters() {
 }
 
 void draw() {
+  promptShown = false;
+
   if (editing) {
     filters();
 
@@ -176,6 +207,8 @@ void draw() {
   const State status = state.load();
 
   if (status != Ready) {
+    confirming = false;
+    highlighted = {};
     const bool retry = status == NoCard || status == FileError;
 
     if (retry) {
@@ -218,7 +251,15 @@ void draw() {
   }
 
   position = min(position, max(0, count - 1));
-  pinned = position > 0;
+  const Removal current = count ? Removal{events[slots[position]], mountId.load()} : Removal{};
+
+  if (confirming && (current.mount != highlighted.mount ||
+      memcmp(&current.event, &highlighted.event, sizeof(Event)))) {
+    confirming = false;
+  }
+
+  highlighted = current;
+  pinned = confirming || position > 0;
 
   if (pinned) {
     anchor = events[slots[position]].sequence;
@@ -262,6 +303,9 @@ void draw() {
     caption(event.project, 9 + 3 * strlen(event.project), y + 15, 17, 0, TFT_WHITE);
   }
 
-  text("Up/Down   F filters   A all   Esc", 120, 121, muted);
+  promptShown = confirming;
+  const char* hint = confirming ? "Y remove this event   Esc cancel" :
+    removing.load() ? "Removing..." : count ? "Up/Down  X remove  F filter  A all Esc" : "F filters   A all   Esc";
+  text(hint, 120, 121, confirming ? TFT_YELLOW : muted);
 }
 }
