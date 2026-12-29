@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import { claudeVersion } from './activity.mjs'
+import { redactCacheText } from './cache-redaction.mjs'
 import { address } from './delivery.mjs'
 import { command } from './device-control.mjs'
 import { sessionHistory } from './inbox.mjs'
@@ -31,6 +32,81 @@ function openSlot(packet) {
 
   return Buffer.concat([reader.update(slot.subarray(28)), reader.final()])
 }
+
+test('cache keeps prose, source paths and contextual Git object names', () => {
+  for (const text of [
+    'Осталось 4000 токенов контекста. Секретов нет',
+    'Всё готово\nИсправлена обработка cookie\nТесты прошли',
+    'Сменили пароль и проверили ключ доступа',
+    'Токен доступа не найден',
+    'Cookie handling was fixed',
+    'Check password handling and token expiration',
+    'Открой src/components/notifications/NotificationPanel.tsx',
+    '/workspace/project/bridge/notifications/notification-panel.mjs:42',
+    'Commit ' + 'a'.repeat(40),
+    'HEAD: ' + '09'.repeat(32)
+  ]) {
+    assert.equal(redactCacheText(text), text)
+  }
+})
+
+test('cache masks credentials even when their values resemble file paths or Git IDs', () => {
+  for (const text of [
+    'API_KEY=hidden', 'accessToken: hidden', 'MY_SECRET=hidden', '--password hidden',
+    'токен: hidden', 'ключ доступа = hidden', 'Bearer hidden', 'Authorization: Basic hidden',
+    'Cookie: a=hidden; b=hidden', 'https://demo:hidden@example.invalid/path',
+    'https://example.invalid/?token=hidden&next=1', 'password:\n  hidden',
+    'private_key: |\n  hidden\n  second-hidden', 'token=' + 'hidden'.repeat(10) + '/file.js',
+    'password=one&hidden', 'token: Bearer hidden', 'password: one hidden', 'пароль hidden',
+    'API key is hidden', 'токен — hidden', 'пароль:\n  one hidden\n  hidden',
+    'Set-Cookie: a=hidden; b=hidden', 'AWS_SECRET_ACCESS_KEY=hidden', 'secret="one\\"hidden"',
+    'Cookie: "hidden"; a=hidden', 'токен доступа: hidden', 'secret: hidden\n  hidden',
+    'prefix ' + 'hidden'.repeat(9), 'ghp_hidden123456789', 'sk-hidden123456789',
+    'eyJhidden123456789.short.signature', 'abc/ghp_hidden123456789/file.js'
+  ]) {
+    const result = redactCacheText('Before\n' + text + '\nAfter')
+    assert.match(result, /^Before\n.*\[redacted\].*\nAfter$/s, text)
+    assert.doesNotMatch(result, /hidden|signature/, text)
+  }
+
+  const hex = 'b'.repeat(40)
+  assert.equal(redactCacheText('Commit ' + hex + ' token=' + hex), 'Commit ' + hex + ' token=[redacted]')
+  assert.equal(redactCacheText(hex), '[redacted]')
+  assert.equal(redactCacheText('{"password":"one two","ok":true}'), '{"password":"[redacted]","ok":true}')
+  assert.equal(redactCacheText('password="one\ntwo" done'), 'password="[redacted]" done')
+  assert.equal(redactCacheText('API_KEY="hidden\nhidden'), 'API_KEY="[redacted]')
+  assert.equal(redactCacheText('HEAD=' + hex), 'HEAD=' + hex)
+  assert.equal(redactCacheText('x'.repeat(38) + '=='), '[redacted]')
+  assert.equal(redactCacheText('token=hidden and done'), 'token=[redacted] and done')
+  assert.equal(redactCacheText('{"cookie":"hidden","ok":true}'), '{"cookie":"[redacted]","ok":true}')
+})
+
+test('cache hides complete and truncated private key blocks before fitting records', () => {
+  const start = '-----BEGIN OPENSSH PRIVATE KEY-----'
+  const end = '-----END OPENSSH PRIVATE KEY-----'
+  assert.equal(redactCacheText('Before\n' + start + '\nshort\nlines\n' + end + '\nAfter'),
+    'Before\n[redacted]\nAfter')
+  assert.equal(redactCacheText('Before\n' + start + '\nshort\nlines'), 'Before\n[redacted]')
+  assert.equal(redactCacheText('fragment\n' + end + '\nAfter'), '[redacted]\nAfter')
+})
+
+test('cache filters both labels and each record before encryption in both formats', async t => {
+  const items = [
+    { ...message, project: 'token=hidden', sessionName: 'secret: hidden', body: 'Ready\nAPI_KEY=hidden\nDone' },
+    { ...message, body: 'Updated cookie handling' }
+  ]
+  t.mock.method(globalThis, 'fetch', () => Response.json({ items, cacheRevision: revision.slice(0, 16) }))
+
+  for (const request of [legacy, extended]) {
+    const plain = openSlot(await snapshot(request))
+    assert.equal(plain.includes('hidden'), false)
+    assert.equal(plain[15], 2)
+    assert.ok(plain.includes('token=[redacted]'))
+    assert.ok(plain.includes('secret: [redacted]'))
+    assert.ok(plain.includes('Ready\nAPI_KEY=[redacted]\nDone'))
+    assert.ok(plain.includes('Updated cookie handling'))
+  }
+})
 
 test('only opted-in requests receive freshness data outside the original card slot', async t => {
   let cacheRevision = revision.slice(0, 16)
