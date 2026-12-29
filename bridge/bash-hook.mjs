@@ -9,7 +9,7 @@ async function run() {
     data += chunk
 
     if (data.length > 128 * 1024) {
-      return
+      return record('bash_hook', 'input_too_large')
     }
   }
 
