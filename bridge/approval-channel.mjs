@@ -113,8 +113,8 @@ function channel(socket, signal) {
     })
   }
 
-  function send(frame) {
-    socket.write(JSON.stringify(frame) + '\n')
+  function send(frame, written) {
+    socket.write(JSON.stringify(frame) + '\n', written)
   }
 
   return { read, send, signal: controller.signal }
@@ -167,6 +167,24 @@ async function serve(socket, queue, questions) {
     // Older forms cannot show deletion inventories or the full review scope
     const items = queue.list(false, request.id, request.threadId).filter(item =>
       request.actionsVersion === 2 || !['delete', 'approve full'].includes(item.action))
+
+    if (typeof request.id === 'string' && request.noticeStatus === true) {
+      if (!items.length) {
+        const status = queue.noticeState(request.id, request.threadId)
+        record('list', status)
+
+        return send({ result: { status } })
+      }
+
+      record('list', 'available')
+
+      return send({ result: items }, error => {
+        if (!error) {
+          queue.opened(request.id, request.threadId)
+        }
+      })
+    }
+
     record('list', items.length ? 'available' : 'empty')
     send({ result: items })
   } else if (peer.role === 'codex' && request.op === 'review') {

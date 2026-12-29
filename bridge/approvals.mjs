@@ -73,6 +73,7 @@ export function approvalQueue(listAgents, {
 } = {}) {
   const pending = new Map()
   const receipts = new Map()
+  const closed = new Map()
   let generation = 0
   let token = 0
   let deviceUntil = 0
@@ -169,6 +170,16 @@ export function approvalQueue(listAgents, {
       remember(entry.ticket, status)
     }
 
+    // Remember delivery only, never the decision or the contents of a closed form
+    if (entry.originThread) {
+      if (closed.size >= 64) {
+        closed.delete(closed.keys().next().value)
+      }
+
+      closed.set(entry.id, { threadId: entry.originThread, until: performance.now() + 300_000 })
+      setTimeout(id => closed.delete(id), 300_000, entry.id).unref()
+    }
+
     entry.round.resolve(status)
     entry.resolve({ status, id: entry.id, action: entry.proposal.action, ...(reason ? { reason } : {}) })
 
@@ -201,18 +212,21 @@ export function approvalQueue(listAgents, {
       return
     }
 
-    const available = () => pending.has(entry.id) && !entry.reviewing && !entry.deciding &&
+    const available = () => pending.has(entry.id) && !entry.opened && !entry.reviewing && !entry.deciding &&
       Date.now() < entry.expires
     // Origin matching uses the original Claude call time, even after a late handoff
-    const { id, source, proposal, created } = entry
-    const setRoute = (direct, threadId) => {
+    const { id, source, proposal, created, expires } = entry
+    const setRoute = (direct, threadId, provisional = false) => {
       if (entry.route === null) {
-        entry.route = direct ? 'direct' : 'shared'
         entry.originThread = direct ? threadId : undefined
+
+        if (!provisional) {
+          entry.route = direct ? 'direct' : 'shared'
+        }
       }
     }
 
-    step('notify', () => notify(available, { id, source, proposal, created }, setRoute)).catch(() => {
+    step('notify', () => notify(available, { id, source, proposal, created, expires }, setRoute)).catch(() => {
       if (available()) {
         record('route', entry.route === 'direct' ? 'check_origin' : 'check_shared')
       }
@@ -329,7 +343,7 @@ export function approvalQueue(listAgents, {
 
   function list(device = false, id, threadId) {
     const visible = entry => entry.route === 'shared' ||
-      (entry.route === 'direct' && typeof threadId === 'string' && entry.originThread === threadId)
+      (typeof threadId === 'string' && entry.originThread === threadId)
 
     return [...pending.values()].filter(entry =>
       !entry.deciding && entry.expires > Date.now() &&
@@ -344,6 +358,31 @@ export function approvalQueue(listAgents, {
 
         return structuredClone({ id: entry.id, expires, ...view })
       })
+  }
+
+  function noticeState(id, threadId) {
+    const previous = closed.get(id)
+
+    if (previous && previous.threadId === threadId && performance.now() < previous.until) {
+      return 'already_closed'
+    }
+
+    const entry = pending.get(id)
+
+    if (entry?.originThread && entry.originThread === threadId && (entry.reviewing || entry.deciding)) {
+      return 'review_in_progress'
+    }
+
+    return 'unavailable'
+  }
+
+  function opened(id, threadId) {
+    const entry = pending.get(id)
+
+    if (entry?.originThread && entry.originThread === threadId) {
+      entry.opened = true
+      entry.route = 'direct'
+    }
   }
 
   function summary(receipt) {
@@ -593,5 +632,5 @@ export function approvalQueue(listAgents, {
     }
   }
 
-  return { request, bash, list, review, summary, preview, answer, outcome }
+  return { request, bash, list, noticeState, opened, review, summary, preview, answer, outcome }
 }
