@@ -4,8 +4,8 @@ namespace Reviews {
 enum Page { Closed, Loading, List, Reading, Confirm, Result, Outcome };
 Page page = Closed;
 Inbox::Transfer job;
-constexpr uint8_t testAction = 5, deleteAction = 6, fullAction = 7;
-const char* actions[] = {"", "commit", "push", "merge", "post", "test", "delete", "approve full"};
+constexpr uint8_t testAction = 5, deleteAction = 6, fullAction = 7, bashAction = 8;
+const char* actions[] = {"", "commit", "push", "merge", "post", "test", "delete", "approve full", "bash"};
 const char* results[] = {"Unknown - check Claude", "Approved", "Declined", "Test only",
                          "Expired or already answered", "Scope changed", "Cancelled",
                          "Still waiting for a decision", "Checking scope..."};
@@ -13,6 +13,7 @@ const char* notice;
 constexpr uint16_t accent = 0x67df, muted = 0xb59c;
 uint32_t started, deadline;
 int count, cursor, length, part, pages;
+int commandStart, commandEnd;
 uint16_t offsets[96];
 uint8_t action;
 char label[33];
@@ -131,16 +132,47 @@ void lowercase(uint8_t c, int x, int y, uint16_t color) {
   }
 }
 
+// Values are JSON strings. Only a physical line boundary starts a new field
+bool findCommand(const uint8_t* body) {
+  constexpr char prefix[] = "command \"";
+  const int width = sizeof(prefix) - 1;
+  commandStart = commandEnd = -1;
+
+  for (int pos = 0; pos + width < length; pos++) {
+    if ((pos && body[pos - 1] != '\n') || memcmp(body + pos, prefix, width)) {
+      continue;
+    }
+
+    if (commandStart >= 0) {
+      return false;
+    }
+
+    commandStart = pos;
+    commandEnd = pos + width;
+
+    while (commandEnd < length && body[commandEnd] != '\n') {
+      commandEnd++;
+    }
+
+    if (commandEnd <= pos + width + 1 || body[commandEnd - 1] != '"') {
+      return false;
+    }
+  }
+
+  return commandStart >= 0;
+}
+
 int layout(int pos, bool draw) {
   const auto* body = job.data.get() + 21;
 
   for (int line = 0; line < 8 && pos < length; line++) {
     const int y = 36 + line * 10;
     const bool field = !pos || body[pos - 1] == '\n';
+    const bool command = action == bashAction && pos >= commandStart && pos < commandEnd;
     bool key = field;
 
-    if (draw && field) {
-      box(1, y, 2, 7, accent);
+    if (draw && (field || command)) {
+      box(1, y, 2, 7, command ? TFT_YELLOW : accent);
     }
 
     for (int col = 0; col < 38 && pos < length && body[pos] != '\n'; col++, pos++) {
@@ -150,7 +182,7 @@ int layout(int pos, bool draw) {
 
       const int x = 6 + col * 6;
       uint8_t c = body[pos];
-      const uint16_t color = key ? accent : TFT_WHITE;
+      const uint16_t color = command ? TFT_YELLOW : key ? accent : TFT_WHITE;
 
       if (c == ' ') {
         key = false;
@@ -218,7 +250,7 @@ void update() {
   if (op == Inbox::answerOp || op == Inbox::outcomeOp) {
     const int limit = op == Inbox::answerOp ? 6 : 8;
     const int status = data && job.size == 4 && data[3] <= limit ? data[3] : 0;
-    finish(results[status]);
+    finish(last.action == bashAction && status == 1 ? "Bash allowed once" : results[status]);
 
     if (last.action && (op == Inbox::outcomeOp || !status)) {
       page = Outcome;
@@ -247,7 +279,7 @@ void update() {
     for (int i = 0; i < nextCount; i++) {
       const int code = data[20 + 49 * i];
 
-      if (code < 1 || code > fullAction) {
+      if (code < 1 || code > bashAction) {
         listFailure("Invalid action");
 
         return;
@@ -272,7 +304,13 @@ void update() {
   length = job.size - 21;
 
   if (length <= 0 || data[3] != action || !data[20]) {
-    finish("Unavailable - check Desktop");
+    finish(action == bashAction ? "Check Claude on Mac" : "Unavailable - check Desktop");
+
+    return;
+  }
+
+  if (action == bashAction && !findCommand(data + 21)) {
+    finish("Invalid Bash preview");
 
     return;
   }
@@ -289,7 +327,7 @@ void update() {
 
   for (int pos = 0; pos < length; pos = layout(pos, false)) {
     if (pages >= int(sizeof(offsets) / sizeof(offsets[0]))) {
-      finish("Too long - use Desktop");
+      finish(action == bashAction ? "Too long - check Claude" : "Too long - use Desktop");
 
       return;
     }
@@ -404,6 +442,7 @@ void draw() {
     } else {
       caption(label, 120, 41, 32, 0, TFT_WHITE);
       const char* warning = action == testAction ? "Test only - no approval" :
+                            action == bashAction ? "Run this command once?" :
                             action == deleteAction ? "Delete listed items only" :
                             action == fullAction ? "One extra Codex review" : "One request only";
       text(warning, 120, 57, TFT_YELLOW);
@@ -419,7 +458,7 @@ void draw() {
 
       box(6, 76, 111, 28, action == deleteAction ? 0x98c0 : 0x036b);
       box(123, 76, 111, 28, action == deleteAction ? 0x2148 : 0x9106);
-      text(String("Y  ") + actions[action], 61, 86, TFT_WHITE);
+      text(action == bashAction ? String("Y  Allow once") : String("Y  ") + actions[action], 61, 86, TFT_WHITE);
       text("N  decline", 178, 86, TFT_WHITE);
       text("Del review    Esc exit", 120, 122, muted);
     }

@@ -247,7 +247,7 @@ void sendStatus(uint32_t now) {
   auto& request = probe.bytes;
   esp_fill_random(request + 4, 12);
 
-  const uint32_t receipt = approvalReceipt.load();
+  const uint32_t receipt = approvalStatus();
 
   if (mbedtls_gcm_crypt_and_tag(&gcm, MBEDTLS_GCM_ENCRYPT, 4, request + 4, 12,
                                request, 4, reinterpret_cast<const uint8_t*>(&receipt), request + 16, 16, request + 20) ||
