@@ -185,7 +185,7 @@ void serviceCard() {
     return;
   }
 
-  ok = mount == NoticeLog::mountId.load() && NoticeLog::sameCard() &&
+  ok = NoticeLog::state.load() == NoticeLog::Ready && mount == NoticeLog::mountId.load() && NoticeLog::sameCard() &&
     (*requested ? load(requested, clip) : list(listing)) && NoticeLog::sameCard();
 
   if (!ok) {

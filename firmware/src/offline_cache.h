@@ -251,6 +251,14 @@ void serviceCard() {
     return;
   }
 
+  if (NoticeLog::state.load() != NoticeLog::Ready || mounted != NoticeLog::mountId.load()) {
+    success = false;
+    encrypted.reset();
+    job.store(Done);
+
+    return;
+  }
+
   FsFile file;
   snapshot.reset(new (std::nothrow) Snapshot);
 
@@ -262,6 +270,10 @@ void serviceCard() {
 
   if (file.isOpen() && !file.close()) {
     success = false;
+  }
+
+  if (!success) {
+    NoticeLog::checkCard.store(true);
   }
 
   encrypted.reset();

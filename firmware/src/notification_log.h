@@ -4,6 +4,7 @@
 #include <SdFat.h>
 #include <esp_crc.h>
 #include <esp_timer.h>
+#include "sd_recovery.h"
 
 namespace Offline {
 void serviceCard();
@@ -100,54 +101,80 @@ bool valid(const Event& event, int slot) {
 SdFs card;
 FsFile file;
 cid_t mountedId;
-enum Step : uint8_t { Init, Identity, Volume, Journal, Changed };
-std::atomic<Step> problem{Init};
-std::atomic<uint8_t> errorCode{0}, errorData{0}, clockMHz{0};
+bool knownCard, linkFailed;
+Recovery recovery, display;
 
-void report(Step step) {
-  const auto code = card.sdErrorCode();
-  const auto data = card.sdErrorData();
-  problem.store(step);
-  errorCode.store(code);
-  errorData.store(data);
-  Serial.printf("DECK sd=error step=%u mhz=%u code=%02X data=%02X\n",
-                unsigned(step), unsigned(clockMHz.load()), unsigned(code), unsigned(data));
+// Publish a consistent snapshot without holding the UI lock during SPI calls
+void publish(State status) {
+  xSemaphoreTake(lock, portMAX_DELAY);
+  display = recovery;
+  state.store(status);
+  xSemaphoreGive(lock);
 }
 
-bool mountCard() {
-  for (const uint8_t mhz : {16, 4}) {
-    // SdFat ends the bus even with USER_SPI_BEGIN, including after a failed probe
-    pinMode(12, OUTPUT);
-    digitalWrite(12, HIGH);
-    SPI.begin(40, 39, 14, 12);
-    delay(20);
-    clockMHz.store(mhz);
+void retryMount() {
+  State status = state.load();
 
-    if (!card.cardBegin(SdSpiConfig(12, USER_SPI_BEGIN | SHARED_SPI, SD_SCK_MHZ(mhz), &SPI))) {
-      report(Init);
-    } else if (!card.card()->readCID(&mountedId)) {
-      report(Identity);
-    } else if (!card.volumeBegin()) {
-      report(Volume);
-    } else {
-      Serial.printf("DECK sd=mounted mhz=%u fs=%u\n", unsigned(mhz), unsigned(card.fatType()));
-
-      return true;
-    }
-
-    if (mhz == 16) {
-      card.end();
-      delay(150);
-    }
+  if (status == NoCard || status == FileError) {
+    state.compare_exchange_strong(status, Loading);
   }
+}
+
+void report(Step step) {
+  recovery.fail(step, card.sdErrorCode(), card.sdErrorData(), millis());
+  Serial.printf("DECK sd=error try=%u step=%u init_khz=%u mhz=%u code=%02X data=%02X retry_ms=%u\n",
+                unsigned(recovery.attempts), unsigned(step), unsigned(SD_MAX_INIT_RATE_KHZ),
+                unsigned(recovery.mhz), unsigned(recovery.code), unsigned(recovery.data), unsigned(recovery.waitMs));
+}
+
+bool sameCard() {
+  if (linkFailed) {
+    return false;
+  }
+
+  cid_t id;
+
+  if (!card.card()->readCID(&id)) {
+    report(Lost);
+  } else if (memcmp(&id, &mountedId, sizeof(id))) {
+    report(Changed);
+  } else {
+    return true;
+  }
+
+  linkFailed = true;
 
   return false;
 }
 
-bool sameCard() {
+bool mountCard() {
+  linkFailed = false;
+  recovery.start();
+  publish(Loading);
+  // SdFat ends the bus even with USER_SPI_BEGIN, including after a failed probe
+  pinMode(12, OUTPUT);
+  digitalWrite(12, HIGH);
+  SPI.begin(40, 39, 14, 12);
+  delay(100);
   cid_t id;
 
-  return card.card()->readCID(&id) && !memcmp(&id, &mountedId, sizeof(id));
+  if (!card.cardBegin(SdSpiConfig(12, USER_SPI_BEGIN | SHARED_SPI, SD_SCK_MHZ(recovery.mhz), &SPI))) {
+    report(Init);
+  } else if (!card.card()->readCID(&id)) {
+    report(Identity);
+  } else if (knownCard && memcmp(&id, &mountedId, sizeof(id))) {
+    report(Changed);
+  } else if (!card.volumeBegin()) {
+    report(Volume);
+  } else {
+    mountedId = id;
+    knownCard = true;
+    Serial.printf("DECK sd=mounted mhz=%u fs=%u\n", unsigned(recovery.mhz), unsigned(card.fatType()));
+
+    return true;
+  }
+
+  return false;
 }
 
 bool load() {
@@ -242,32 +269,42 @@ bool prune() {
 void worker(void*) {
   for (;;) {
     const bool mounted = mountCard();
-    State failure = mounted ? FileError : NoCard;
 
     if (mounted && load() && prune()) {
       mountId++;
-      state.store(Ready);
-      Serial.println("DECK log=ready");
+      recovery.ready();
+      publish(Ready);
+      Serial.printf("DECK log=ready try=%u recovered=%u\n", unsigned(recovery.attempts), unsigned(recovery.recoveries));
       uint32_t checked = 0;
+      uint32_t lastProbe = millis();
 
-      for (;;) {
+      while (!linkFailed) {
         Event event;
+        const bool streaming = VoiceStore::serviceCard();
 
-        if (checkCard.exchange(false) && !sameCard()) {
-          report(Changed);
-          failure = NoCard;
+        if (linkFailed) {
           break;
         }
 
-        const bool streaming = VoiceStore::serviceCard();
-
         if (!streaming) {
+          if (checkCard.exchange(false) || millis() - lastProbe >= 15000) {
+            lastProbe = millis();
+
+            if (!sameCard()) {
+              break;
+            }
+          }
+
           if (!removeSelected()) {
             break;
           }
 
           SoundFiles::serviceCard();
           Offline::serviceCard();
+
+          if (linkFailed) {
+            break;
+          }
         }
 
         if (xQueueReceive(incoming, &event, pdMS_TO_TICKS(streaming ? 4 : 100)) == pdTRUE) {
@@ -294,8 +331,11 @@ void worker(void*) {
       }
     }
 
-    if (failure == FileError) {
-      report(Journal);
+    if (mounted && !linkFailed) {
+      // A missing card during a file operation can recover, a bad log needs inspection
+      if (sameCard()) {
+        report(Journal);
+      }
     }
 
     state.store(Loading);
@@ -303,13 +343,19 @@ void worker(void*) {
     VoiceStore::serviceCard();
     file.close();
     card.end();
-    xQueueReset(incoming);
-    Serial.println(failure == NoCard ? "DECK log=no-card" : "DECK log=error");
-    state.store(failure);
 
-    while (state.load() != Loading) {
+    if (uxQueueMessagesWaiting(incoming)) {
+      missed.store(true);
+    }
+
+    xQueueReset(incoming);
+    publish(recovery.problem == Journal ? FileError : NoCard);
+
+    while (state.load() != Loading && !recovery.due(millis())) {
       VoiceStore::serviceCard();
-      delay(200);
+      SoundFiles::serviceCard();
+      Offline::serviceCard();
+      delay(100);
     }
   }
 }
