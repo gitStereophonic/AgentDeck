@@ -123,18 +123,32 @@ void observe(const Agent (&sessions)[2], bool continuous) {
 
 // A new generation can replace an answered request without changing the count
 struct ApprovalAlert {
+  enum Sound : uint32_t { Deferred = 1, Queued, Muted, Failed };
   uint8_t count = 255, generation = 0;
-  uint32_t last = 0;
+  uint32_t last = 0, token = 0, revision = 0;
   bool pending = false, retry = false;
 
-  void observe(uint8_t total, uint8_t sequence) {
-    const bool fresh = !count || count > 16 || generation != sequence || total > count;
+  void report(Sound sound) {
+    approvalReceipt.store(token ? token | (sound << 28) : 0);
+  }
+
+  void observe(uint8_t total, uint8_t sequence, uint32_t alert) {
+    const uint32_t next = alert & 0x0fffffffu;
+    const bool resend = alert & 0x10000000u;
+    const bool fresh = !count || count > 16 || generation != sequence || total > count || next != token;
+
+    if (total != count || generation != sequence || next != token) {
+      revision++;
+    }
+
     count = total;
     generation = sequence;
+    token = next;
 
     if (!count || count > 16) {
       pending = false;
       retry = false;
+      approvalReceipt.store(0);
 
       return;
     }
@@ -146,8 +160,10 @@ struct ApprovalAlert {
     // Only a new status packet can schedule a reminder for a still-open queue
     const uint32_t now = millis();
 
-    if (fresh || retry || now - last >= 60000u) {
+    // A missed return packet should repeat the receipt, never a queued tone
+    if (fresh || retry || (resend && !approvalReceipt.load()) || now - last >= 60000u) {
       pending = Settings::level(Settings::ApprovalVolume) != 0;
+      report(pending ? Deferred : Muted);
       retry = false;
       last = now;
     }
@@ -281,8 +297,9 @@ void update(bool online, bool quiet) {
     audio.samples.reset();
   }
 
-  if (!alertsEnabled) {
+  if (!alertsEnabled && approvals.pending) {
     approvals.pending = false;
+    approvals.report(ApprovalAlert::Muted);
   }
 
   const bool approval = online && approvals.pending;
@@ -332,6 +349,7 @@ void update(bool online, bool quiet) {
   if (approval) {
     approvals.pending = false;
     approvals.retry = !sent;
+    approvals.report(sent ? ApprovalAlert::Queued : ApprovalAlert::Failed);
     approvals.last = millis();
   }
 

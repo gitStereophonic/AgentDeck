@@ -3,6 +3,9 @@
 #include <WiFiClientSecure.h>
 #include <atomic>
 
+// Only the UI publishes receipts. The TLS worker reads one consistent word
+std::atomic<uint32_t> approvalReceipt{0};
+
 // TCP and TLS can split a single frame across reads
 namespace DeckWire {
 bool readExact(WiFiClient& client, uint8_t* out, size_t length, uint32_t timeout) {
@@ -150,7 +153,7 @@ bool connect(WiFiClientSecure& client) {
 
 Phase fetchStatus(WiFiClientSecure& client, mbedtls_gcm_context& ctx, Snapshot& next, bool connected) {
   uint8_t aad[32], frame[1444];
-  const uint8_t poll = 26; // ADQA signals that the device can accept questions
+  uint8_t poll[5] = {29}; // ADQB includes the last approval alert receipt
 
   if (!connected) {
     phase.store(Phase::Connecting);
@@ -172,7 +175,10 @@ Phase fetchStatus(WiFiClientSecure& client, mbedtls_gcm_context& ctx, Snapshot& 
   // Measure the status exchange separately from TLS setup and the initial greeting
   next.started = millis();
 
-  if (wanted.load() != next.generation || !DeckWire::send(client, ctx, aad, frame, &poll, 1, 0)) {
+  const uint32_t receipt = approvalReceipt.load();
+  memcpy(poll + 1, &receipt, 4);
+
+  if (wanted.load() != next.generation || !DeckWire::send(client, ctx, aad, frame, poll, sizeof(poll), 0)) {
     return Phase::SendFailed;
   }
 

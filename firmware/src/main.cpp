@@ -142,10 +142,14 @@ void drawInputMode(InputMode mode, int x, int y) {
 #include "codex_visibility.h"
 
 bool loadSessions(const uint8_t* data, int length) {
-  if (length < 18 || data[0] != 'A' || data[1] != 'I') {
+  if (length < 22 || data[0] != 'A' || data[1] != 'I') {
     return false;
   }
 
+  // Keep the clock and OTA offsets relative to the original ADQA trailer
+  length -= 4;
+  uint32_t alert;
+  memcpy(&alert, data + length, 4);
   const int a = data[2] == 255 ? 0 : data[2];
   const int b = data[3] == 255 ? 0 : data[3];
   const int stride = data[4], projectSize = data[5];
@@ -163,7 +167,7 @@ bool loadSessions(const uint8_t* data, int length) {
   NoticeLog::syncClock(data + length - 8);
   Alerts::observe(agents, linked);
   memcpy(&offeredVersion, data + length - 12, 4);
-  Alerts::approvals.observe(data[length - 2], data[length - 1]);
+  Alerts::approvals.observe(data[length - 2], data[length - 1], alert);
 
   return true;
 }
@@ -174,7 +178,7 @@ bool loadSessions(const uint8_t* data, int length) {
 namespace LocalPoll {
 constexpr uint32_t interval = 1250, retry = 1800, maxAge = 4600;
 struct Probe {
-  uint8_t bytes[32] = {'A','D','Q','A'};
+  uint8_t bytes[36] = {'A','D','Q','B'};
   uint32_t sent;
 };
 
@@ -243,8 +247,10 @@ void sendStatus(uint32_t now) {
   auto& request = probe.bytes;
   esp_fill_random(request + 4, 12);
 
-  if (mbedtls_gcm_crypt_and_tag(&gcm, MBEDTLS_GCM_ENCRYPT, 0, request + 4, 12,
-                               request, 4, plain, packet, 16, request + 16) ||
+  const uint32_t receipt = approvalReceipt.load();
+
+  if (mbedtls_gcm_crypt_and_tag(&gcm, MBEDTLS_GCM_ENCRYPT, 4, request + 4, 12,
+                               request, 4, reinterpret_cast<const uint8_t*>(&receipt), request + 16, 16, request + 20) ||
       !udp.beginPacket(target, 8765) || udp.write(request, sizeof(request)) != sizeof(request) ||
       !udp.endPacket()) {
     Diagnostics::localIssue = "UDP send failed";
