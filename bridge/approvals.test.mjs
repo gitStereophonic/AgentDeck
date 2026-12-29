@@ -15,7 +15,7 @@ const full = {
   text: "STATUS: BLOCKED\n2 full reviews of task 'DEMO-1' already ran in cycle 1: the review and its one automatic follow-up."
 }
 
-function setup(t) {
+function setup(t, options = {}) {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1000 })
   t.mock.method(performance, 'now', () => Date.now())
   t.mock.method(console, 'error', () => {})
@@ -29,7 +29,7 @@ function setup(t) {
   }
   const notify = t.mock.fn((available, request, setRoute) => setRoute(false))
   const queue = approvalQueue(async () => agents, {
-    git: async () => structuredClone(checkout), fitsDevice, notify
+    git: async () => structuredClone(checkout), fitsDevice, notify, ...options
   })
   const controller = new AbortController()
   t.after(() => controller.abort())
@@ -60,6 +60,123 @@ async function answer(queue, ticket, word) {
 
   return (await deviceApproval(queue, frame))[3]
 }
+
+function desktop(t) {
+  const chat = { id: randomUUID(), cwd: '/demo', turn: randomUUID(), session: 'Build' }
+  const source = { sessionId: chat.id, cwd: chat.cwd }
+  const input = { workdir: '/demo/app', command: 'printf "ok"', description: 'Print once' }
+  const state = { trust: 'trusted', root: '1/2' }
+  const env = setup(t, {
+    trust: async cwd => cwd === chat.cwd ? state.trust : 'not_listed',
+    directory: async path => path === '/demo/app' ? state.root : null,
+    identifySession: async ({ agent, id }) => agent === 1 && id === chat.id ? chat : null
+  })
+  const run = () => env.queue.codex(source, input, env.signal)
+  env.queue.summary(0x50000000)
+
+  return { ...env, chat, state, source, input, run }
+}
+
+test('only the original Codex call receives one decision for the exact ADV preview', async t => {
+  const { queue, input, source, run, notify, signal } = desktop(t)
+  const job = run()
+  input.command = 'another command'
+  await flush()
+  const [{ id }] = queue.list(true)
+  assert.equal((await run()).status, 'already_pending')
+  assert.deepEqual(queue.list(false, id), [])
+  assert.equal(await queue.review(id, assert.fail, signal), 'unavailable')
+  assert.equal((await deviceApproval(queue, Buffer.from([20, 3])))[3], 0)
+  const list = await deviceApproval(queue, Buffer.from([20, 4]))
+  assert.equal(list[3], 1)
+  assert.equal(list[20], 9)
+  const { ticket, body, action, seconds } = await preview(queue, id)
+  assert.equal(action, 9)
+  assert.equal(seconds, 120)
+  assert.ok(body.includes('sessionId ' + JSON.stringify(source.sessionId)))
+  assert.ok(body.includes('workdir "/demo/app"'))
+  assert.ok(body.includes('command ' + JSON.stringify('printf "ok"')))
+  assert.ok(body.includes('description "Print once"'))
+  assert.equal(await answer(queue, ticket, 'codex'), resultCodes.approved)
+  assert.equal(await answer(queue, ticket, 'codex'), resultCodes.expired)
+  assert.deepEqual(await job, { status: 'approved', id, action: 'codex' })
+  assert.equal(notify.mock.callCount(), 0)
+})
+
+test('Codex commands require an active trusted turn and valid non-sensitive input', async t => {
+  const { queue, input, source, signal, state, run } = desktop(t)
+  assert.equal((await queue.request(source, { action: 'codex', input }, signal)).status, 'invalid')
+
+  for (const fields of [{ command: 'cat .env' }, { workdir: '../app' }, { description: '' },
+    { command: 'printf x\r' }, { sessionId: randomUUID() }, { description: 'password' }]) {
+    assert.equal((await queue.codex(source, { ...input, ...fields }, signal)).status, 'invalid')
+  }
+
+  state.trust = 'not_listed'
+  assert.equal((await run()).status, 'untrusted_project')
+  state.trust = 'trusted'
+  state.root = null
+  assert.equal((await run()).status, 'invalid_workdir')
+  source.turn = randomUUID()
+  assert.equal((await run()).status, 'session_changed')
+  assert.equal(queue.summary().count, 0)
+})
+
+test('Codex rechecks the turn, workdir and trust after preview', async t => {
+  const { queue, state, chat, run } = desktop(t)
+
+  for (const change of [() => chat.turn = randomUUID(), () => state.root = '1/3', () => state.trust = 'not_trusted']) {
+    const job = run()
+    await flush()
+    const { ticket } = await preview(queue, queue.list(true)[0].id)
+    change()
+    assert.equal(await answer(queue, ticket, 'codex'), resultCodes.stale)
+    assert.equal((await job).status, 'stale')
+  }
+})
+
+test('Codex falls back on older firmware and disconnect, never on explicit refusal', async t => {
+  const { queue, run, notify } = desktop(t)
+  queue.summary(0x80000000)
+  assert.equal((await run()).status, 'fallback')
+  queue.summary(0x50000000)
+  const job = run()
+  await flush()
+  const { ticket } = await preview(queue, queue.list(true)[0].id)
+  t.mock.timers.tick(10001)
+  assert.equal((await job).status, 'fallback')
+  assert.equal(await answer(queue, ticket, 'codex'), resultCodes.expired)
+  assert.equal((await run()).status, 'fallback')
+  queue.summary(0x50000000)
+  const next = run()
+  await flush()
+  const { alert } = queue.summary(0x50000000)
+
+  for (const state of [6, 7, 13, 14]) {
+    assert.equal(queue.summary((state << 28) | alert).count, 1)
+  }
+
+  const current = await preview(queue, queue.list(true)[0].id)
+  assert.equal(await answer(queue, current.ticket, 'decline'), resultCodes.declined)
+  assert.equal((await next).status, 'declined')
+  assert.equal(notify.mock.callCount(), 0)
+})
+
+test('Codex and Claude Bash share the alert without sharing decisions', async t => {
+  const { queue, agents, signal, run } = desktop(t)
+  const job = run()
+  const bash = queue.bash(agents[0], { command: 'printf ok' }, signal)
+  await flush()
+  assert.equal(queue.list(true).length, 2)
+  const legacy = await deviceApproval(queue, Buffer.from([20, 3]))
+  assert.equal(legacy[3], 1)
+  assert.equal(legacy[20], 8)
+  assert.equal(queue.summary(0x80000000).count, 1)
+  assert.equal((await job).status, 'fallback')
+  const { ticket } = await preview(queue, queue.list(true)[0].id)
+  assert.equal(await answer(queue, ticket, 'bash'), resultCodes.approved)
+  assert.equal((await bash).status, 'approved')
+})
 
 test('a merge above 8000 characters reaches ADV intact and a changed digest invalidates it', async t => {
   const { agents, checkout, queue, notify, submit } = setup(t)

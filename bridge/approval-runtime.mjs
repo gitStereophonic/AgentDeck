@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { parentPort, workerData } from 'node:worker_threads'
 import { callApprovals } from './approval-channel.mjs'
+import { codexInput } from './approvals.mjs'
 import { projectTrust } from './approval-trust.mjs'
 import { validQuestions } from './questions.mjs'
 import { diagnostic, diagnosticError, record, step, traceApproval } from './approval-diagnostics.mjs'
@@ -46,6 +47,15 @@ export const tools = role === 'claude' ? [
       'or STATUS: BLOCKED followed by a newline and only the first complete full review budget sentence' }
   }, ['action'])
 ] : [
+  tool('confirm_command', 'Ask the human on ADV (Fn+A) about one exact Codex shell command in this turn. ' +
+    'Use only when project rules allow this channel. This tool never runs commands or changes permissions. ' +
+    'No secrets, persistent grants, Git approvals, deletion, publication, or overriding native permission prompts. ' +
+    'Only approved applies once to this exact command and workdir, subject to all other rules. ' +
+    'On fallback ask on Mac. Stop on decline, expiry or uncertainty. Never retry automatically.', {
+    workdir: { type: 'string', maxLength: 512, description: 'Canonical absolute working directory' },
+    command: { type: 'string', maxLength: 4000, description: 'Exact shell command to run once' },
+    description: { type: 'string', maxLength: 512, description: 'Purpose and side effects in the user’s language' }
+  }, ['workdir', 'command', 'description']),
   tool('ask', 'Ask the user 1–4 ordinary choice questions on the paired ADV. Use the normal Mac question UI ' +
     'if the device is unavailable or the status is fallback. Never use this for permissions, actionable approvals ' +
     'or secrets. Only answered returns preferences. Never treat selections as authorization.', {
@@ -213,6 +223,26 @@ async function call(name, args, signal, meta) {
         ? 'Check the exact Codex chat directory. Trust in another workspace does not apply. Do not change trust automatically.'
         : 'Check the Codex chat directory, user config and Python with tomllib. No access was granted.'
     }
+  }
+
+  if (name === 'confirm_command') {
+    if (!codexInput(args)) {
+      return { status: 'invalid' }
+    }
+
+    if (typeof meta?.threadId !== 'string' || !meta.threadId) {
+      return { status: 'fallback', reason: 'missing_thread' }
+    }
+
+    const result = await callApprovals({
+      op: 'confirm_command', sessionId: meta.threadId, turn: meta.turnId, cwd, input: args
+    }, signal)
+
+    if (result?.status === 'approved' && (result.action !== 'codex' || typeof result.id !== 'string')) {
+      return { status: 'invalid_reply' }
+    }
+
+    return result
   }
 
   if (name === 'ask') {

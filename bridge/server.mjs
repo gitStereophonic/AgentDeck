@@ -204,7 +204,7 @@ async function codex(lookup = false) {
   }
 }
 
-const questions = questionQueue(async ({ agent, id, cwd, pid }) => {
+async function identifySession({ agent, id, cwd, pid }) {
   if (typeof id !== 'string' || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(id)) {
     throw diagnosticError('invalid_session')
   }
@@ -235,7 +235,9 @@ const questions = questionQueue(async ({ agent, id, cwd, pid }) => {
   const row = session(id, cwd, '', 0, null, item.name, null, { keySalt: claudeSalt })
 
   return { id, cwd, key: row.key, session: row.sessionName, pid, startedAt: item.startedAt }
-})
+}
+
+const questions = questionQueue(identifySession)
 
 // Only sessions included in the paired device's snapshot can carry a question
 function questionListed(lists, { agent }, owner) {
@@ -497,7 +499,7 @@ createServer(async (req, res) => {
     res.writeHead(500).end()
   }
 }).listen(port, host, () => {
-  startApprovals(listAgents, questions).then(({ summary }) => {
+  startApprovals(listAgents, questions, identifySession).then(({ summary }) => {
     approvalSummary = summary
   }).catch(() => console.error('Local approval channel unavailable'))
   startWhisper()
