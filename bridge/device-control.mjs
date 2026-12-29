@@ -177,11 +177,12 @@ export async function command(data, audio, post, pairingKey) {
     return deviceMessage(data.subarray(1))
   }
 
-  if (data[0] === 18 && data.length === 10 && data[1] <= 1) {
-    const key = data.toString('hex', 2)
-    const { items } = await readLocal('/history/' + data[1] + '/' + key)
+  // v1.16 appends a format byte to opt into the freshness trailer
+  if (data[0] === 18 && data[1] <= 1 && (data.length === 10 || (data.length === 11 && data[10] === 1))) {
+    const key = data.toString('hex', 2, 10)
+    const { items, cacheRevision } = await readLocal('/history/' + data[1] + '/' + key)
 
-    return cacheSnapshot(pairingKey, data[1], key, items)
+    return cacheSnapshot(pairingKey, data[1], key, items, data.length === 10 ? undefined : cacheRevision ?? null)
   }
 
   if (data[0] === 16 && data.length === 10 && data[1] <= 1) {

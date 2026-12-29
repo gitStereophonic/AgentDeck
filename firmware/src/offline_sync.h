@@ -11,6 +11,10 @@ int cursor, attempted;
 Inbox::Transfer network;
 std::unique_ptr<Snapshot> reader;
 uint32_t nextFetch;
+CacheCheck checks[slots];
+CacheProof pendingProof;
+uint8_t readingId[sizeof(CacheProof::content)];
+bool readingIdValid;
 
 struct Version {
   uint8_t key[8], revision[8], state;
@@ -67,11 +71,26 @@ struct ChatList {
   }
 } chats;
 
+Freshness freshness(const Header& h, int slot, bool reading = false) {
+  const Row* row = Control::liveRow(h.agent, h.key);
+
+  if (slot < 0 || (reading && !readingIdValid)) {
+    return slot < 0 ? Freshness::Offline : Freshness::Retry;
+  }
+
+  const bool active = (fetching && !discard && h.matches(network.request[1], network.request + 2)) ||
+    (job.load() != Idle && pendingJob == Save && h.matches(expected[0], expected + 1));
+
+  return checks[slot].status(row ? row->revision : nullptr, row ? row->state : 0, active, millis(),
+                             reading ? readingId : nullptr);
+}
+
 void reset() {
   scanned = failed = false;
   retrying = false;
   chats = {};
   discard = fetching;
+  memset(checks, 0, sizeof(checks));
   memset(seen, 0, sizeof(seen));
   snapshot.reset();
   reader.reset();
@@ -153,24 +172,34 @@ void completed() {
     compact();
     scanned = true;
   } else if (pendingJob == Save) {
+    Version& last = seen[attempted];
+    const bool verified = last.checked && pendingProof.verified &&
+      !memcmp(last.revision, pendingProof.revision, sizeof(last.revision));
+    last.interval = !verified || last.state == Alerts::Working ? 60000 : 600000;
+
     if (!suppressed) {
       install();
+      checks[target].saved(pendingProof, last.state, last.checked, last.interval);
+
+      if (!last.checked) {
+        checks[target].invalidate();
+      }
     }
 
-    retrying = false;
-    Version& last = seen[attempted];
-    last.interval = last.state == Alerts::Working ? 60000 : 600000;
+    retrying = !pendingProof.verified;
   } else if (pendingJob == Remove) {
     if (chats.chosen() == target) {
       chats.removed();
     }
 
     catalog[target] = snapshot->header;
+    checks[target] = {};
   } else if (pendingJob == Clear) {
     reset();
     enabled = !layout.putBool(preference, false);
     failed = enabled;
   } else if (page == List && chats.chosen() == target && !hidden(snapshot->header)) {
+    readingIdValid = snapshot->contentId(readingId);
     reader = std::move(snapshot);
     page = Reading;
   }
@@ -230,6 +259,11 @@ void update(bool available) {
     wasLinked = linked;
     memset(seen, 0, sizeof(seen));
     discard = fetching;
+    retrying = false;
+
+    for (CacheCheck& check : checks) {
+      check.invalidate();
+    }
   }
 
   if (job.load() == Done) {
@@ -279,18 +313,31 @@ void update(bool available) {
     const uint8_t* request = network.request;
 
     if (!discard && network.data && Control::liveRow(request[1], request + 2)) {
-      for (int i = 0; i < slots; i++) {
-        if (!catalog[i].saved) {
-          memcpy(expected, request + 1, sizeof(expected));
-          encrypted = std::move(network.data);
-          submit(Save, i);
+      memcpy(&pendingProof, network.data.get() + 3 + bytes, sizeof(pendingProof));
 
-          return;
+      if (pendingProof.valid()) {
+        for (int i = 0; i < slots; i++) {
+          if (!catalog[i].saved) {
+            memcpy(expected, request + 1, sizeof(expected));
+            encrypted = std::move(network.data);
+            submit(Save, i);
+
+            return;
+          }
         }
       }
     }
 
     retrying = linked && !discard;
+
+    if (retrying) {
+      for (int i = 0; i < slots; i++) {
+        if (catalog[i].matches(request[1], request + 2)) {
+          checks[i].retry = true;
+        }
+      }
+    }
+
     network.data.reset();
   }
 

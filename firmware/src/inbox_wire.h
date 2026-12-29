@@ -1,6 +1,7 @@
 #pragma once
 
 #include <memory>
+#include "cache_freshness.h"
 
 namespace Inbox {
 constexpr uint8_t listOp = 16, bodyOp = 10, cacheOp = 18;
@@ -44,7 +45,7 @@ struct Transfer {
     const bool ticketOnly = op == previewOp || op == handoffOp || op == outcomeOp || op == questionCheckOp;
     const int requestSize = op == reviewsOp ? 2 : ticketOnly ? 17 :
                             op == choicesOp ? 21 : op == answerOp ? 24 :
-                            list || cache || op == questionOp ? 10 : 13;
+                            cache ? 11 : list || op == questionOp ? 10 : 13;
 
     if (!DeckWire::challenge(client, aad, 5000) ||
         !DeckWire::send(client, ctx, aad, frame, request, requestSize, 0)) {
@@ -74,7 +75,7 @@ struct Transfer {
             return false;
           }
         } else if (cache) {
-          if (size != 3 + cacheBytes) {
+          if (size != 3 + cacheBytes + sizeof(Offline::CacheProof)) {
             return false;
           }
         } else if (list) {
@@ -179,6 +180,10 @@ struct Transfer {
     } else {
       request[1] = agent;
       memcpy(request + 2, key, 8);
+
+      if (cache) {
+        request[10] = 1;
+      }
     }
 
     return launch();
