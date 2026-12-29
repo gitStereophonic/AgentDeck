@@ -165,7 +165,7 @@ async function serve(socket, queue, questions) {
     }
   } else if (peer.role === 'codex' && request.op === 'list') {
     // Older forms cannot show deletion inventories or the full review scope
-    const items = queue.list(false, request.id).filter(item =>
+    const items = queue.list(false, request.id, request.threadId).filter(item =>
       request.actionsVersion === 2 || !['delete', 'approve full'].includes(item.action))
     record('list', items.length ? 'available' : 'empty')
     send({ result: items })

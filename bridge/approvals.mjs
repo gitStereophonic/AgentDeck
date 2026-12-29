@@ -197,9 +197,13 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
       Date.now() < entry.expires
     // Origin matching uses the original Claude call time, even after a late handoff
     const { id, source, proposal, created } = entry
-    const setRoute = direct => {
-      entry.route ??= direct ? 'direct' : 'shared'
+    const setRoute = (direct, threadId) => {
+      if (entry.route === null) {
+        entry.route = direct ? 'direct' : 'shared'
+        entry.originThread = direct ? threadId : undefined
+      }
     }
+
     step('notify', () => notify(available, { id, source, proposal, created }, setRoute)).catch(() => {
       if (available()) {
         record('route', entry.route === 'direct' ? 'check_origin' : 'check_shared')
@@ -309,11 +313,14 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
     })
   }
 
-  function list(device = false, id) {
+  function list(device = false, id, threadId) {
+    const visible = entry => entry.route === 'shared' ||
+      (entry.route === 'direct' && typeof threadId === 'string' && entry.originThread === threadId)
+
     return [...pending.values()].filter(entry =>
       !entry.deciding && entry.expires > Date.now() &&
       (device ? entry.alert : !entry.alert && !entry.reviewing &&
-        (id === undefined ? entry.route === 'shared' : entry.id === id)))
+        (id === undefined ? visible(entry) : entry.id === id)))
       .map(entry => {
         const { expires, view } = entry
 
