@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { approvalLifetime, approvalQueue } from './approvals.mjs'
 import { notifyCodex } from './approval-notify.mjs'
-import { deviceApproval } from './device-approvals.mjs'
+import { deviceApproval, fitsDevice } from './device-approvals.mjs'
 import { verifyDevice } from './paired.mjs'
 import { diagnosticError, record, step, traceApproval } from './approval-diagnostics.mjs'
 
@@ -188,6 +188,7 @@ async function serve(socket, queue, questions) {
 
 export async function startApprovals(listAgents, questions) {
   const queue = approvalQueue(listAgents, {
+    fitsDevice,
     notify: (available, request, setRoute) => notifyCodex(folder, available, request, setRoute)
   })
   const path = join(await directory(true), process.pid + '.sock')

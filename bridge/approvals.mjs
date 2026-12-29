@@ -68,7 +68,9 @@ export function recheckUnavailable(reason) {
   return reason === 'sessions_unavailable' || reason === 'git_unavailable'
 }
 
-export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = approvalGit, notify } = {}) {
+export function approvalQueue(listAgents, {
+  lifetime = approvalLifetime, git = approvalGit, notify, fitsDevice = () => true
+} = {}) {
   const pending = new Map()
   const receipts = new Map()
   let generation = 0
@@ -134,8 +136,14 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
 
     const view = { ...proposal, session: name || 'Claude', sessionId, cwd, checkout }
 
-    if (!printable(view.session, 256) || JSON.stringify(view).length > 8000) {
+    const serialized = JSON.stringify(view)
+
+    if (!printable(view.session, 256) || (proposal.action !== 'merge' && serialized.length > 8000)) {
       return { error: 'invalid_preview' }
+    }
+
+    if (proposal.action === 'merge' && Buffer.byteLength(serialized) > 64 * 1024) {
+      return { error: 'preview_too_large' }
     }
 
     return { source, view }
@@ -299,7 +307,9 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
       pending.set(entry.id, entry)
       record('queue', 'pending')
 
-      if (remainingConnection(entry) > 0) {
+      const connected = remainingConnection(entry) > 0
+
+      if (connected && fitsDevice(entry.view)) {
         entry.alert = approvalAlert()
         generation = (generation + 1) & 255
         token = alertToken(token)
@@ -308,6 +318,10 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
       } else if (deviceOnly) {
         finish(entry, 'fallback')
       } else {
+        if (connected) {
+          record('route', 'adv_preview_too_large')
+        }
+
         sendToMac(entry)
       }
     })

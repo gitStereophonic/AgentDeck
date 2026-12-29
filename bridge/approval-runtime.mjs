@@ -27,6 +27,8 @@ export const tools = role === 'claude' ? [
   tool('request', 'Request one human decision in Codex Desktop or on the paired ADV when enabled by the user. ' +
     'For Git actions in another registered worktree, pass its exact root and run all checks there. ' +
     'For commit, verify only the intended changes are staged and show git diff --cached --stat first. ' +
+    'For a merge already in progress, resolve all conflicts and show git diff --cached --stat HEAD. ' +
+    'The source ref must match the single MERGE_HEAD. Only finish that exact merge. ' +
     'For delete, show the exact inventory first. No wildcards, no bypassing cleanup or project rules. ' +
     'Use approve full only after the review helper returned BLOCKED for a full review of this task and base. ' +
     'One extra full run only, never a focused or architecture review. Recheck scope before acting. ' +
@@ -96,6 +98,10 @@ function question(view) {
       JSON.stringify(checkout.remote))
   } else if (action === 'merge') {
     lines.push('Влить ' + JSON.stringify(target) + ' · ' + checkout.source)
+
+    if (checkout.mergeMode === 'staged') {
+      lines.push('Завершить начатое слияние с текущим содержимым индекса, без push')
+    }
   } else if (action === 'post') {
     lines.push('Действие и адресат ' + JSON.stringify(target))
   } else if (action === 'commit') {
@@ -121,7 +127,8 @@ function question(view) {
   }
 
   if (checkout?.stat) {
-    lines.push('git diff --stat', checkout.stat, 'Файлы ' + JSON.stringify(checkout.files))
+    const command = checkout.mergeMode === 'staged' ? 'git diff --cached --stat HEAD' : 'git diff --stat'
+    lines.push(command, checkout.stat, 'Файлы ' + JSON.stringify(checkout.files))
   }
 
   if (text && action !== 'delete') {

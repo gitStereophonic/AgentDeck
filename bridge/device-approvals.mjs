@@ -13,6 +13,10 @@ function frame(op, status, payload = Buffer.alloc(0)) {
   return Buffer.concat([header, payload])
 }
 
+export function fitsDevice(view) {
+  return render(view) !== null
+}
+
 // Quote every value separately so a proposed message cannot add a field
 function render(view) {
   const { session, sessionId, cwd, action, target, text, checkout } = view
