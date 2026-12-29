@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { constants } from 'node:fs'
-import { open, readdir, readFile, realpath, stat } from 'node:fs/promises'
+import { lstat, open, readdir, readFile, realpath } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -184,9 +184,56 @@ async function registeredTree(session, path) {
     throw new ApprovalGitError('invalid_worktree')
   }
 
-  // Pin both the checkout and its registration across preview and decision
-  const identity = await Promise.all([session.common, session.gitDir, tree.root, tree.gitDir].map(async dir => {
-    const info = await stat(dir, { bigint: true })
+  return tree
+}
+
+// A session outside Git may select one exact checkout, never search for candidates
+async function workspaceTree(cwd, path) {
+  if (cwd === home || cwd === sep || !path.startsWith(cwd + sep) ||
+      /(?:^|\/)\.git(?:\/|$)/i.test(path) || resolve(path) !== path ||
+      await realpath(cwd) !== cwd || await realpath(path) !== path) {
+    throw new ApprovalGitError('invalid_worktree')
+  }
+
+  // Do not cross another checkout or a broken Git pointer on the way down
+  for (let parent = dirname(path); parent === cwd || parent.startsWith(cwd + sep); parent = dirname(parent)) {
+    const marker = await lstat(join(parent, '.git')).catch(error => {
+      if (error.code !== 'ENOENT') {
+        throw error
+      }
+    })
+
+    if (marker) {
+      throw new ApprovalGitError('invalid_worktree')
+    }
+  }
+
+  const gitDir = join(path, '.git')
+
+  if (!(await lstat(gitDir)).isDirectory()) {
+    throw new ApprovalGitError('invalid_worktree')
+  }
+
+  const tree = await locate(path)
+
+  if (tree?.root !== path || tree.gitDir !== gitDir || tree.common !== gitDir) {
+    throw new ApprovalGitError('invalid_worktree')
+  }
+
+  return tree
+}
+
+async function requestedTree(cwd, session, path) {
+  const tree = session ? await registeredTree(session, path) : await workspaceTree(cwd, path)
+  const dirs = session ? [cwd, session.common, session.gitDir] : [cwd]
+  const marker = join(tree.root, '.git')
+  const paths = new Set([...dirs, tree.root, marker, tree.gitDir])
+  const identity = await Promise.all([...paths].map(async dir => {
+    const info = await lstat(dir, { bigint: true })
+
+    if (dir === marker && (tree.gitDir === marker ? !info.isDirectory() : !info.isFile())) {
+      throw new ApprovalGitError('invalid_worktree')
+    }
 
     return [dir, String(info.dev), String(info.ino), String(info.birthtimeNs)]
   }))
@@ -291,14 +338,6 @@ async function checkMergeHead(dir, source) {
 export async function approvalGit(cwd, { action, target, text, worktree }) {
   const session = await locate(cwd)
 
-  if (!session) {
-    if (action === 'delete' && target === 'paths' && !worktree) {
-      return { root: cwd, ...await fileTargets(cwd, text) }
-    }
-
-    throw new ApprovalGitError('checkout_missing')
-  }
-
   let tree = session
 
   if (worktree !== undefined) {
@@ -306,10 +345,16 @@ export async function approvalGit(cwd, { action, target, text, worktree }) {
       throw new ApprovalGitError('invalid_worktree')
     }
 
-    tree = await registeredTree(session, worktree).catch(error => {
+    tree = await requestedTree(cwd, session, worktree).catch(error => {
       checkAvailability(error)
       throw new ApprovalGitError('invalid_worktree')
     })
+  } else if (!session) {
+    if (action === 'delete' && target === 'paths') {
+      return { root: cwd, ...await fileTargets(cwd, text) }
+    }
+
+    throw new ApprovalGitError('checkout_missing')
   }
 
   const { root } = tree

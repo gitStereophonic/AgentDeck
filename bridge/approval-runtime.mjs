@@ -26,7 +26,8 @@ function tool(name, description, properties, required, readOnlyHint = false) {
 const idField = { id: { type: 'string', description: 'Exact pending request UUID' } }
 export const tools = role === 'claude' ? [
   tool('request', 'Request one human decision in Codex Desktop or on the paired ADV when enabled by the user. ' +
-    'For Git actions in another registered worktree, pass its exact root and run all checks there. ' +
+    'Pass worktree to select a registered checkout of the session repository, or an explicit standalone ' +
+    'child repository when the session folder is outside Git. Never guess a repository. Run all checks there. ' +
     'For commit, verify only the intended changes are staged and show git diff --cached --stat first. ' +
     'For a merge already in progress, resolve all conflicts and show git diff --cached --stat HEAD. ' +
     'The source ref must match the single MERGE_HEAD. Only finish that exact merge. ' +
@@ -38,8 +39,9 @@ export const tools = role === 'claude' ? [
     'Show the user the exact proposal first. For a channel test send exactly {"action":"test"}. ' +
     'Omit text, target and worktree entirely for test. Test never grants approval.', {
     action: { type: 'string', enum: ['test', 'commit', 'push', 'merge', 'post', 'delete', 'approve full'] },
-    worktree: { type: 'string', description: 'Optional canonical absolute worktree root in the same repository ' +
-      'for Git actions and deletion. Defaults to the session checkout' },
+    worktree: { type: 'string', description: 'Canonical absolute checkout root for Git actions and deletion. ' +
+      'Inside Git use only a registered worktree of that repository. Outside Git specify the exact root ' +
+      'of a descendant checkout with its own .git directory. No symlinks or intervening repositories' },
     target: { type: 'string', description: 'Push remote name, full merge source ref, exact post destination and operation, ' +
       'delete kind (paths, branch, remote-branch), or origin/<branch> for approve full' },
     text: { type: 'string', description: 'Exact commit or merge message, complete verbatim post, newline-separated ' +
