@@ -1,4 +1,5 @@
 #pragma once
+#include <algorithm>
 
 namespace SessionPicker {
 bool active;
@@ -6,7 +7,45 @@ bool hidden, confirmAll;
 const char* error = "";
 int agent, started;
 
-// Status updates can reorder the list while the user is reading it
+// Cardputer labels encode А..Я at 128..159 and а..я at 160..191
+uint8_t fold(uint8_t c) {
+  return (c >= 'A' && c <= 'Z') || (c >= 128 && c <= 159) ? c + 32 : c;
+}
+
+int compareLabel(const char* a, const char* b) {
+  while (*a && fold(*a) == fold(*b)) {
+    ++a;
+    ++b;
+  }
+
+  return fold(*a) - fold(*b);
+}
+
+// Keep the live rows in Bridge order for alerts, selection and replies
+struct Order {
+  uint8_t index[sizeof(Agent::rows) / sizeof(Row)];
+
+  explicit Order(const Agent& list) {
+    for (int i = 0; i < list.count; i++) {
+      index[i] = i;
+    }
+
+    std::sort(index, index + list.count, [&list](int a, int b) {
+      const Row& left = list.rows[a];
+      const Row& right = list.rows[b];
+      const int title = compareLabel(left.title, right.title);
+
+      if (title) {
+        return title < 0;
+      }
+
+      const int project = compareLabel(left.project, right.project);
+
+      return project ? project < 0 : memcmp(left.key, right.key, sizeof(left.key)) < 0;
+    });
+  }
+};
+
 struct Cursor {
   bool set;
   uint8_t key[8];
@@ -16,7 +55,7 @@ struct Cursor {
     set = true;
   }
 
-  int locate(const Agent& list) {
+  int locate(const Agent& list, const Order& order) {
     if (!linked || !list.count) {
       return -1;
     }
@@ -26,7 +65,7 @@ struct Cursor {
     }
 
     for (int i = 0; i < list.count; i++) {
-      if (!memcmp(list.rows[i].key, key, sizeof(key))) {
+      if (!memcmp(list.rows[order.index[i]].key, key, sizeof(key))) {
         return i;
       }
     }
@@ -54,7 +93,10 @@ void open() {
 
   for (int i = 0; i < 2; i++) {
     cursors[i].set = false;
-    cursors[i].locate(agents[i]);
+
+    if (linked && agents[i].count) {
+      cursors[i].focus(agents[i].rows[agents[i].index]);
+    }
   }
 }
 
@@ -116,22 +158,24 @@ void key(Keyboard_Class& keys, const Keyboard_Class::KeysState& state) {
     return;
   }
 
-  const int pos = cursors[agent].locate(list);
+  const Order order(list);
+  const int pos = cursors[agent].locate(list, order);
 
   if (agent == Alerts::Codex && c == 'x' && pos >= 0) {
-    error = CodexVisibility::change(list.rows[pos].key, hidden);
+    error = CodexVisibility::change(list.rows[order.index[pos]].key, hidden);
 
     if (!*error) {
       cursors[agent].set = false;
 
       if (list.count) {
-        cursors[agent].focus(list.rows[min(pos, list.count - 1)]);
+        const Order updated(list);
+        cursors[agent].focus(list.rows[updated.index[min(pos, list.count - 1)]]);
       }
 
       started = tick;
     }
   } else if (state.enter && pos >= 0 && !hidden) {
-    list.index = pos;
+    list.index = order.index[pos];
     list.changed = tick;
     selected = agent;
     active = false;
@@ -144,7 +188,7 @@ void key(Keyboard_Class& keys, const Keyboard_Class::KeysState& state) {
       next = min(pos + (state.space ? 3 : 1), list.count - 1);
     }
 
-    cursors[agent].focus(list.rows[next]);
+    cursors[agent].focus(list.rows[order.index[next]]);
     started = tick;
   }
 }
@@ -217,7 +261,8 @@ void drawRow(const Row& row, int y, bool focus, bool current) {
 
 void draw() {
   const Agent& list = currentList();
-  const int pos = cursors[agent].locate(list);
+  const Order order(list);
+  const int pos = cursors[agent].locate(list, order);
   const uint16_t muted = 0xb59c;
   box(0, 0, 240, 19, 0x2148);
 
@@ -258,7 +303,8 @@ void draw() {
   const int first = max(0, min(pos - 1, list.count - 3));
 
   for (int i = first; i < min(first + 3, list.count); i++) {
-    drawRow(list.rows[i], 20 + (i - first) * 32, i == pos, !hidden && i == list.index);
+    const int index = order.index[i];
+    drawRow(list.rows[index], 20 + (i - first) * 32, i == pos, !hidden && index == list.index);
   }
 
   const char* hint = hidden ? "X restore   R restore all   H back" : agent == Alerts::Codex ?

@@ -4,7 +4,7 @@
 
 namespace Offline {
 constexpr char preference[] = "offlineCache";
-enum Page { Closed, List, Reading, Confirm };
+enum Page { Closed, List, Reading, Confirm, ConfirmOne };
 Page page = Closed;
 bool enabled, scanned, failed, fetching, discard, wasLinked, retrying;
 int cursor, attempted, chosen = -1;
@@ -50,7 +50,7 @@ void compact() {
       const Header& other = catalog[j];
 
       if (other.matches(row.agent, row.key) && (other.saved > row.saved ||
-          (other.saved == row.saved && j > i))) {
+          (other.saved == row.saved && (bool(other.count) != bool(row.count) ? other.count > 0 : j > i)))) {
         row = {};
         break;
       }
@@ -110,10 +110,16 @@ void completed() {
     compact();
     scanned = true;
   } else if (pendingJob == Save) {
-    install();
+    if (!suppressed) {
+      install();
+    }
+
     retrying = false;
     Version& last = seen[attempted];
     last.interval = last.state == Alerts::Working ? 60000 : 600000;
+  } else if (pendingJob == Remove) {
+    catalog[target] = snapshot->header;
+    chosen = -1;
   } else if (pendingJob == Clear) {
     reset();
     enabled = !layout.putBool(preference, false);
@@ -214,7 +220,7 @@ void update(bool available) {
     return;
   }
 
-  if (page == Confirm) {
+  if (page == Confirm || page == ConfirmOne) {
     return;
   }
 

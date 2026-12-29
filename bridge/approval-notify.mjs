@@ -62,21 +62,6 @@ function threadInfo(threadId) {
   }
 }
 
-function busy(threadId) {
-  const root = process.env.CODEX_HOME || join(homedir(), '.codex')
-  const db = new DatabaseSync(join(root, 'thread_history_1.sqlite'), { readOnly: true })
-
-  try {
-    const turn = db.prepare(`
-      SELECT status FROM thread_turns WHERE thread_id = ? ORDER BY rollout_ordinal DESC LIMIT 1
-    `).get(threadId)
-
-    return !['completed', 'interrupted', 'failed'].includes(turn?.status)
-  } finally {
-    db.close()
-  }
-}
-
 async function originTarget(folder, request, available) {
   // The relay may still be waiting for the first transcript entry
   let threadId = null
@@ -96,14 +81,9 @@ async function originTarget(folder, request, available) {
     return null
   }
 
-  // Give Codex time to finish the send before falling back to the review chat
-  for (let attempt = 0; attempt < 6 && available() && busy(threadId); attempt++) {
-    await delay(1500)
-  }
-
   const thread = threadInfo(threadId)
 
-  if (!thread || !available() || busy(threadId) || !await trustedProject(thread.cwd)) {
+  if (!thread || !available() || !await trustedProject(thread.cwd)) {
     return null
   }
 
@@ -161,7 +141,7 @@ export async function notifyCodex(folder, available, request, setRoute) {
   }))
 
   if (direct) {
-    setRoute(true)
+    setRoute(true, target.threadId)
   }
 
   await delay(12_000)

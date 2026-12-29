@@ -6,6 +6,11 @@
 // Only the UI publishes receipts. The TLS worker reads one consistent word
 std::atomic<uint32_t> approvalReceipt{0};
 
+// Advertise one-time Bash reviews even when there is no alert to acknowledge
+uint32_t approvalStatus() {
+  return approvalReceipt.load() | 0x80000000u;
+}
+
 // TCP and TLS can split a single frame across reads
 namespace DeckWire {
 bool readExact(WiFiClient& client, uint8_t* out, size_t length, uint32_t timeout) {
@@ -175,7 +180,7 @@ Phase fetchStatus(WiFiClientSecure& client, mbedtls_gcm_context& ctx, Snapshot& 
   // Measure the status exchange separately from TLS setup and the initial greeting
   next.started = millis();
 
-  const uint32_t receipt = approvalReceipt.load();
+  const uint32_t receipt = approvalStatus();
   memcpy(poll + 1, &receipt, 4);
 
   if (wanted.load() != next.generation || !DeckWire::send(client, ctx, aad, frame, poll, sizeof(poll), 0)) {

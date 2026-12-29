@@ -124,7 +124,7 @@ async function serve(socket, queue, questions) {
   const { read, send, signal } = channel(socket)
   const peer = await step('verify_client', () => identify(socket))
 
-  if (!peer || !['claude', 'codex', 'cardputer', 'question-hook'].includes(peer.role)) {
+  if (!peer || !['claude', 'codex', 'cardputer', 'question-hook', 'bash-hook'].includes(peer.role)) {
     record('client_role', 'rejected')
 
     return
@@ -132,7 +132,11 @@ async function serve(socket, queue, questions) {
 
   const request = await step('read_request', read)
 
-  if (request.op === 'ask' && ['question-hook', 'codex'].includes(peer.role)) {
+  if (peer.role === 'bash-hook' && request.op === 'bash') {
+    const source = { sessionId: request.sessionId, cwd: request.cwd, pid: peer.pid }
+    const result = await step('bash_permission', () => queue.bash(source, request.input, signal), r => r.status)
+    send({ result })
+  } else if (request.op === 'ask' && ['question-hook', 'codex'].includes(peer.role)) {
     const source = {
       agent: peer.role === 'codex' ? 1 : 0, id: request.sessionId,
       cwd: request.cwd, pid: peer.pid
@@ -161,12 +165,12 @@ async function serve(socket, queue, questions) {
     }
   } else if (peer.role === 'codex' && request.op === 'list') {
     // Older forms cannot show deletion inventories or the full review scope
-    const items = queue.list(false, request.id).filter(item =>
+    const items = queue.list(false, request.id, request.threadId).filter(item =>
       request.actionsVersion === 2 || !['delete', 'approve full'].includes(item.action))
     record('list', items.length ? 'available' : 'empty')
     send({ result: items })
   } else if (peer.role === 'codex' && request.op === 'review') {
-    if (request.actionsVersion !== 2 && queue.list(true).some(item =>
+    if (request.actionsVersion !== 2 && queue.list(false, request.id).some(item =>
       item.id === request.id && ['delete', 'approve full'].includes(item.action))) {
       return send({ result: { status: 'client_update_required' } })
     }

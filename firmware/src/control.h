@@ -675,7 +675,7 @@ bool key(Keyboard_Class& keys, const Keyboard_Class::KeysState& state) {
         result("Only /context and /compact");
       } else if (recipient() == Alerts::Claude && target.inputMode == InputMode::ReadOnly) {
         result("Read only - not sent");
-      } else if (recipient() == Alerts::Claude && target.inputMode == InputMode::Relay) {
+      } else if (claudeSlash() && target.inputMode == InputMode::Relay) {
         result("unsupported");
       } else if (directInput() && (!body.length() || body.c_str()[0] == '!' ||
                  body.c_str()[0] == ' ' || body.c_str()[body.length() - 1] == ' ')) {
@@ -683,11 +683,11 @@ bool key(Keyboard_Class& keys, const Keyboard_Class::KeysState& state) {
       } else if (directInput() && !replyRow(Alerts::Claude, target.key, target.revision)) {
         result("Need idle Claude");
       } else {
-        page = Confirm;
+        page = directInput() && target.inputMode == InputMode::Relay ? RelayConfirm : Confirm;
         deadline = millis() + 30000;
       }
     } else if (single && (page == Confirm || page == RelayConfirm) && sameTarget()) {
-      const char action = actionKey();
+      const char action = page == RelayConfirm ? 0 : actionKey();
 
       if (directInput() && !inputReady()) {
         result("Review again - not sent");
@@ -810,7 +810,7 @@ void draw() {
     const char action = actionKey();
     uint16_t border = confirm ? TFT_RED : color;
     screen.drawRect(3, 42, 234, 73, border);
-    const char* prompt = page == RelayConfirm ? "RELAY ONLY - NO APPROVALS" : claudeSlash() ?
+    const char* prompt = page == RelayConfirm ? "RELAY MESSAGE - NO APPROVAL" : claudeSlash() ?
       "RUN IN DECK-CLAUDE?" : directInput() ? actionCheck(action) : "SEND TO THIS SESSION?";
     text(confirm ? prompt : page == Edit ? (russian ? "EDIT RU" : "EDIT EN") : "REVIEW",
          120, 46, border);
@@ -824,16 +824,18 @@ void draw() {
         sameSession() ? "Changed: R review again  Esc discard" : "Wait for session  Del edit  Esc discard";
     } else if (page == Edit) {
       hint = "TAB EN/RU  Enter next  Fn+Esc cancel";
+    } else if (page == RelayConfirm) {
+      hint = "Y send relay   Del edit   Esc cancel";
     } else if (confirm && action) {
       hint = String(char(toupper(action))) + " approve  Del edit  Esc cancel";
     } else if (confirm) {
       hint = claudeSlash() ? "Y run  Del edit  Esc cancel" : "Y send  Del edit  Esc cancel";
     } else if (showMode && target.inputMode == InputMode::ReadOnly) {
       hint = "Read only - Esc discard";
-    } else if (showMode && target.inputMode == InputMode::Relay && (action || claudeSlash())) {
+    } else if (showMode && target.inputMode == InputMode::Relay && claudeSlash()) {
       hint = "Needs DIRECT  Del edit  Esc cancel";
     } else if (showMode && target.inputMode == InputMode::Relay && next >= int(body.length())) {
-      hint = "Enter relay options  Del edit  Esc";
+      hint = "Enter relay  Del edit  Esc cancel";
     } else {
       hint = next < int(body.length()) ? "Enter more  Esc cancel" : "Enter confirm  Del edit  Esc cancel";
     }
@@ -864,7 +866,7 @@ void draw() {
     } else if (directInput() && notice == "invalid") {
       label = "Check text or update Mac";
     } else if (directInput() && notice == "delivered") {
-      label = "Delivered to Claude";
+      label = target.inputMode == InputMode::Relay ? "Relayed to Claude" : "Delivered to Claude";
     } else if (directInput() && notice == "unsupported" && !actionKey()) {
       label = "Relay only - no approvals";
     } else if ((directInput() || claudeSlash()) && notice == "unsupported") {
