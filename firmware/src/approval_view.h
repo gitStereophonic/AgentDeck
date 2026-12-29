@@ -17,6 +17,9 @@ uint16_t offsets[96];
 uint8_t action;
 char label[33];
 bool displayed;
+uint32_t listRevision, refreshAt;
+std::unique_ptr<uint8_t[]> previousList;
+bool refreshFailed;
 
 struct LastDecision {
   uint32_t started;
@@ -30,11 +33,26 @@ bool online() {
 }
 
 void finish(const char* message) {
+  previousList.reset();
   job.data.reset();
   memset(job.request, 0, sizeof(job.request));
   memset(label, 0, sizeof(label));
   notice = message;
   page = message ? Result : Closed;
+}
+
+void listFailure(const char* message) {
+  if (!previousList) {
+    finish(message);
+
+    return;
+  }
+
+  job.data = std::move(previousList);
+  job.size = 4 + count * 49;
+  refreshFailed = true;
+  refreshAt = millis() + 4000;
+  page = List;
 }
 
 void fetch(uint8_t op, const uint8_t* id = nullptr, const char* decision = nullptr) {
@@ -51,6 +69,11 @@ void fetch(uint8_t op, const uint8_t* id = nullptr, const char* decision = nullp
 
   if (op == Inbox::reviewsOp) {
     job.request[1] = Inbox::reviewsVersion;
+    listRevision = Alerts::approvals.revision;
+
+    if (page == List) {
+      previousList = std::move(job.data);
+    }
   } else if (id) {
     memcpy(job.request + 1, id, 16);
   }
@@ -69,7 +92,7 @@ void fetch(uint8_t op, const uint8_t* id = nullptr, const char* decision = nullp
   page = Loading;
 
   if (!job.launch()) {
-    finish("Cannot start transfer");
+    listFailure("Cannot start transfer");
   } else if (op == Inbox::answerOp) {
     last.started = started;
     last.action = action;
@@ -177,6 +200,14 @@ void update() {
     displayed = false;
   }
 
+  // Only the list follows the queue. Never replace a preview or replay a decision
+  if (page == List && online() && !job.busy.load() && Alerts::approvals.count <= 16 &&
+      (refreshFailed || listRevision != Alerts::approvals.revision) && int32_t(millis() - refreshAt) >= 0) {
+    open();
+
+    return;
+  }
+
   if (page != Loading || job.busy.load()) {
     return;
   }
@@ -198,31 +229,41 @@ void update() {
   }
 
   if (!data) {
-    finish("Reviews unavailable");
+    listFailure("Reviews unavailable");
 
     return;
   }
 
   if (op == Inbox::reviewsOp) {
-    count = data[3];
+    const int nextCount = data[3];
+    int selectedRow = 0;
 
-    if (count > 16 || job.size != 4 + count * 49) {
-      finish("Invalid review list");
+    if (nextCount > 16 || job.size != 4 + nextCount * 49) {
+      listFailure("Invalid review list");
 
       return;
     }
 
-    for (int i = 0; i < count; i++) {
+    for (int i = 0; i < nextCount; i++) {
       const int code = data[20 + 49 * i];
 
       if (code < 1 || code > fullAction) {
-        finish("Invalid action");
+        listFailure("Invalid action");
 
         return;
       }
+
+      if (previousList && count && !memcmp(previousList.get() + 4 + cursor * 49, data + 4 + i * 49, 16)) {
+        selectedRow = i;
+      }
     }
 
-    cursor = 0;
+    previousList.reset();
+    refreshFailed = false;
+    refreshAt = millis() + 750;
+    count = nextCount;
+    cursor = selectedRow;
+    displayed = false;
     page = List;
 
     return;
@@ -292,7 +333,7 @@ void key(Keyboard_Class& keys, const Keyboard_Class::KeysState& state) {
     } else if (page == List && count) {
       if (c == '.' || c == ';') {
         cursor = (cursor + count + (c == '.' ? 1 : -1)) % count;
-      } else if (state.enter) {
+      } else if (state.enter && displayed && !refreshFailed) {
         const auto* row = job.data.get() + 4 + 49 * cursor;
         action = row[16];
         memcpy(label, row + 17, 32);
@@ -407,12 +448,21 @@ void draw() {
     return;
   }
 
+  if (page == List && refreshFailed) {
+    text("List unavailable - retrying", 120, 67, TFT_YELLOW);
+    text("R refresh    Esc exit", 120, 122, muted);
+
+    return;
+  }
+
   if (page == Result || !count) {
     text(page == Result ? notice : "No pending requests", 120, 67, TFT_YELLOW);
     text(last.action ? "T last result   R refresh   Esc" : "R refresh    Esc exit", 120, 122, muted);
 
     return;
   }
+
+  displayed = true;
 
   for (int i = cursor / 5 * 5; i < count && i < cursor / 5 * 5 + 5; i++) {
     const auto* row = job.data.get() + 4 + i * 49;

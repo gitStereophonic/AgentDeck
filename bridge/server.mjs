@@ -206,15 +206,19 @@ async function codex(lookup = false) {
 
 const questions = questionQueue(async ({ agent, id, cwd, pid }) => {
   if (typeof id !== 'string' || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(id)) {
-    return null
+    throw diagnosticError('invalid_session')
   }
 
   if (agent === 1) {
     const matches = (await codex(true)).filter(row => row[address].id === id)
     const [row] = matches
 
-    if (matches.length !== 1 || row[address].cwd !== cwd || row.status !== 'inProgress' || !row[address].version) {
-      return null
+    if (matches.length !== 1 || row[address].cwd !== cwd) {
+      throw diagnosticError('session_mismatch')
+    }
+
+    if (row.status !== 'inProgress' || !row[address].version) {
+      throw diagnosticError('inactive_turn')
     }
 
     return { id, cwd, key: row.key, session: row.sessionName, turn: row[address].version }
@@ -225,13 +229,26 @@ const questions = questionQueue(async ({ agent, id, cwd, pid }) => {
 
   if (matches.length !== 1 || !Number.isSafeInteger(pid) || pid <= 1 || item.pid !== pid ||
       item.cwd !== cwd || !Number.isSafeInteger(item.startedAt) || !['interactive', 'background'].includes(item.kind)) {
-    return null
+    throw diagnosticError('session_mismatch')
   }
 
   const row = session(id, cwd, '', 0, null, item.name, null, { keySalt: claudeSalt })
 
   return { id, cwd, key: row.key, session: row.sessionName, pid, startedAt: item.startedAt }
 })
+
+// Only sessions included in the paired device's snapshot can carry a question
+function questionListed(lists, { agent }, owner) {
+  const row = lists[agent]?.slice(0, 20).find(item => item.key === owner.key)
+  const target = row?.[address]
+
+  if (!target || target.id !== owner.id || target.cwd !== owner.cwd) {
+    return false
+  }
+
+  return agent === 1 ? row.status === 'inProgress' && target.version === owner.turn :
+    target.processInfo?.pid === owner.pid && target.version[0] === owner.startedAt
+}
 
 // A slow CLI must not consume the entire Cardputer deadline or start duplicate reads
 function sessionReader(name, read) {
@@ -402,17 +419,26 @@ createServer(async (req, res) => {
     if (req.url === '/sessions' && req.headers['x-agentdeck'] === '1') {
       res.setHeader('Content-Type', 'application/json')
       const poll = req.headers['x-agentdeck-question-poll']
+      const ack = req.headers['x-agentdeck-alert']
+      const extended = typeof ack === 'string' && /^[0-9a-f]{8}$/.test(ack)
       const paired = typeof poll === 'string' && /^\d{13}$/.test(poll) && Math.abs(Date.now() - Number(poll)) < 5000 &&
-        await verifyDevice('/questions', poll, req.headers['x-agentdeck-proof'])
+        await verifyDevice('/questions', extended ? poll + ':' + ack : poll, req.headers['x-agentdeck-proof'])
       const lists = await sessions()
+      const fresh = paired && Math.abs(Date.now() - Number(poll)) < 5000
 
       if (approvalSummary) {
-        const { count, generation } = approvalSummary()
+        const receipt = extended ? Number.parseInt(ack, 16) : null
+        const { count, generation, alert } = approvalSummary(fresh ? receipt : undefined)
         res.setHeader('X-AgentDeck-Reviews', count + ',' + generation)
+
+        if (fresh && extended) {
+          res.setHeader('X-AgentDeck-Alert', String(alert))
+        }
       }
 
-      if (paired && Math.abs(Date.now() - Number(poll)) < 5000) {
-        res.setHeader('X-AgentDeck-Questions', questions.poll().join(','))
+      if (fresh) {
+        const keys = questions.poll((source, owner) => questionListed(lists, source, owner))
+        res.setHeader('X-AgentDeck-Questions', keys.join(','))
       }
 
       return res.end(JSON.stringify(lists))

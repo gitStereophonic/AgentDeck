@@ -3,7 +3,7 @@ import { parentPort, workerData } from 'node:worker_threads'
 import { callApprovals } from './approval-channel.mjs'
 import { trustedProject } from './approval-trust.mjs'
 import { validQuestions } from './questions.mjs'
-import { diagnostic, diagnosticError, step, traceApproval } from './approval-diagnostics.mjs'
+import { diagnostic, diagnosticError, record, step, traceApproval } from './approval-diagnostics.mjs'
 
 const { role } = workerData
 const calls = new Map()
@@ -188,17 +188,27 @@ async function call(name, args, signal, meta) {
   }
 
   if (name === 'ask') {
-    const fallback = { status: 'fallback', next: 'Use the native Mac question UI. No answer was given.' }
+    const fallback = reason => ({
+      status: 'fallback', reason, next: 'Use the native Mac question UI. No answer was given.'
+    })
 
     if (typeof meta?.threadId !== 'string') {
-      return fallback
+      record('question_fallback', 'missing_thread')
+
+      return fallback('missing_thread')
     }
 
-    const result = await callApprovals({
-      op: 'ask', sessionId: meta.threadId, cwd: process.cwd(), questions: args.questions
-    }, signal).catch(() => null)
+    try {
+      const result = await callApprovals({
+        op: 'ask', sessionId: meta.threadId, cwd: process.cwd(), questions: args.questions
+      }, signal)
 
-    return result?.status === 'answered' ? result : fallback
+      return result?.status === 'answered' ? result : fallback(result?.reason ?? 'bridge_fallback')
+    } catch (error) {
+      const { stage, reason } = diagnostic(error)
+
+      return fallback((stage ?? 'channel') + '_' + reason)
+    }
   }
 
   if (name === 'pending') {
@@ -295,6 +305,10 @@ async function handle({ id, method, params, result, error }) {
       !schema.required.every(key => Object.hasOwn(args, key)) ||
       !Object.keys(args).every(key => Object.hasOwn(schema.properties, key) &&
         (key === 'questions' ? validQuestions(args[key]) : typeof args[key] === 'string'))) {
+    if (method === 'tools/call' && params?.name === 'ask') {
+      record('question_rejected', 'invalid_call')
+    }
+
     return send({ id, error: { code: -32602, message: 'Invalid approval request' } })
   }
 

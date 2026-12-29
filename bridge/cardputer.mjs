@@ -63,12 +63,12 @@ function putContext(packet, offset, context) {
   }
 }
 
-function pack(lists, version, questions) {
+function pack(lists, version, questions, extra) {
   const count = lists.reduce((sum, list) => sum + Math.min(20, list?.length || 0), 0)
   const modes = ['ADQ7', 'ADQ8', 'ADQ9'].includes(version)
   const context = modes || version === 'ADQ6'
   const header = modes ? 29 : context ? 28 : version === 'ADQ4' || version === 'ADQ5' ? 22 : 14
-  const budget = version === 'ADQ9' ? 1398 : 1400
+  const budget = version === 'ADQ9' ? 1398 - extra : 1400
   const stride = Math.min(header + 81, Math.floor(budget / Math.max(1, count)))
   const projectSize = Math.min(17, Math.floor((stride - header) / 3))
   const packet = Buffer.alloc(6 + count * stride)
@@ -119,16 +119,25 @@ function localPeer(ip) {
     (ip.split('.')[i] & mask) === (address.split('.')[i] & mask))
 }
 
-async function sessions(version = 'ADQ4') {
+async function sessions(version = 'ADQ4', receipt) {
   const headers = { 'X-AgentDeck': '1' }
-  const choices = version === 'ADQA'
+  const extra = version === 'ADQB' ? 4 : 0
+  const choices = version === 'ADQA' || extra !== 0
 
   if (choices) {
     // ADQA reuses the ADQ9 layout, with the question bit above the input mode
     version = 'ADQ9'
     const time = String(Date.now())
     headers['X-AgentDeck-Question-Poll'] = time
-    headers['X-AgentDeck-Proof'] = deviceProof(key, '/questions', time)
+    let proof = time
+
+    if (extra) {
+      const ack = receipt.readUInt32LE().toString(16).padStart(8, '0')
+      headers['X-AgentDeck-Alert'] = ack
+      proof += ':' + ack
+    }
+
+    headers['X-AgentDeck-Proof'] = deviceProof(key, '/questions', proof)
   }
 
   const response = await fetch('http://127.0.0.1:8764/sessions', {
@@ -140,10 +149,10 @@ async function sessions(version = 'ADQ4') {
   }
 
   const questions = choices ? new Set(response.headers.get('X-AgentDeck-Questions')?.split(',')) : null
-  const payload = pack(await response.json(), version, questions)
+  const payload = pack(await response.json(), version, questions, extra)
 
   if (['ADQ5', 'ADQ6', 'ADQ7', 'ADQ8', 'ADQ9'].includes(version)) {
-    const trailer = Buffer.alloc(version === 'ADQ9' ? 12 : version === 'ADQ8' ? 10 : 4)
+    const trailer = Buffer.alloc(version === 'ADQ9' ? 12 + extra : version === 'ADQ8' ? 10 : 4)
     trailer.writeUInt32LE(offeredVersion())
 
     if (trailer.length >= 10) {
@@ -157,6 +166,10 @@ async function sessions(version = 'ADQ4') {
       const [count, generation] = (reviews || '255,0').split(',').map(Number)
       trailer[10] = count
       trailer[11] = generation
+
+      if (extra) {
+        trailer.writeUInt32LE(Number(response.headers.get('X-AgentDeck-Alert')), 12)
+      }
     }
 
     return Buffer.concat([payload, trailer])
@@ -168,7 +181,9 @@ async function sessions(version = 'ADQ4') {
 socket.on('message', async (request, peer) => {
   const version = request.toString('latin1', 0, 4)
 
-  if (request.length !== 32 || !['ADQ2', 'ADQ3', 'ADQ4', 'ADQ5', 'ADQ6', 'ADQ7', 'ADQ8', 'ADQ9', 'ADQA'].includes(version) ||
+  const extended = version === 'ADQB'
+
+  if (request.length !== (extended ? 36 : 32) || !/^ADQ[2-9AB]$/.test(version) ||
       performance.now() - last < 500 || !localPeer(peer.address)) {
     return
   }
@@ -180,10 +195,13 @@ socket.on('message', async (request, peer) => {
     return
   }
 
+  let receipt
+
   try {
     const auth = createDecipheriv(algorithm, key, nonce)
     auth.setAAD(request.subarray(0, 4))
-    auth.setAuthTag(request.subarray(16))
+    auth.setAuthTag(request.subarray(-16))
+    receipt = auth.update(request.subarray(16, -16))
     auth.final()
   } catch {
     return
@@ -199,7 +217,7 @@ socket.on('message', async (request, peer) => {
   const started = performance.now()
 
   try {
-    const payload = await sessions(version)
+    const payload = await sessions(version, receipt)
     const iv = randomBytes(12)
     const cipher = createCipheriv(algorithm, key, iv)
     cipher.setAAD(request)
