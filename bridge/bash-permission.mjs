@@ -46,8 +46,13 @@ function literalPrBody(command) {
     return false
   }
 
+  // Ignore only the noun in a documentation phrase, never the rest of its line
   const prose = body.replace(/^#{1,6} +(?:Passwords|Tokens) *$/gim, '')
-    .replace(/^[-*] +(?:Tokens|Passwords)(?= +(?:through|via) +\w)/gim, '')
+    .replace(/^[-*] +\*\*(?:Passwords|Tokens)\*\*:(?= +the +files? +[a-z])/gim, '')
+    .replace(/^[-*] +(?:Tokens|Passwords)(?= +(?:through|via) +(?:\w+|\x60[\w.-]+\x60)(?: +(?:and|or)\b|[.,]| *$))/gim, '')
+    .replace(/\b(?:its|their|no new) +(?:password|token)(?= +(?:and|or|from +(?:a|the) +file)\b)/gi, '')
+    .replace(/(?<!\S)(?:password|token)(?= +files?(?:[.,;)]| *$))/gim, '')
+    .replace(/\x60[A-Z][A-Z0-9_]*_(?:PASSWORD|TOKEN)_FILE\x60(?= +(?:gives|provides|supplies) +)/g, '')
     .replace(/\b[A-Z][A-Z0-9_]*_(?:PASSWORD|TOKEN)_FILE\b(?=\x60?(?:[.,;)]| *$))/gm, '')
 
   return !sensitiveWord.test(prose)

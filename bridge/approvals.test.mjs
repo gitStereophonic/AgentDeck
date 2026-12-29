@@ -318,6 +318,58 @@ test('only literal PR body documentation can mention credential labels', async t
   assert.equal(queue.summary().count, 0)
 })
 
+test('literal PR prose reaches the device unchanged and still needs a Bash decision', async t => {
+  const { queue, agents: [agent], signal } = setup(t)
+  queue.summary(0x50000000)
+  const lines = [
+    '- **Accounts**: each service uses its password and only its own data',
+    '- **Passwords**: the files have a new owner. The setting \x60APP_PASSWORD_FILE\x60 gives the worker its password from a file',
+    'There is no new password and no configuration change',
+    '- Update permissions on the two password files',
+    '- Tokens through \x60cli\x60 and support for new clients'
+  ]
+  const prefix = 'gh pr create --title "Demo" --body-file - '
+  const wrap = body => prefix + "<<'BODY'\n" + body + '\nBODY\necho done'
+
+  for (const line of lines) {
+    assert.equal(bashInput({ command: wrap(line) }), true)
+  }
+
+  const command = wrap(lines.join('\n\n'))
+  const call = request => queue.bash(agent, request.input, signal)
+  const job = bashPermission(permission(agent, { command }), call, signal)
+  await flush()
+  const [item] = queue.list(true)
+  assert.ok(item)
+  const { ticket, body } = await preview(queue, item.id)
+  assert.ok(body.split('\n').includes('command ' + JSON.stringify(command)))
+  assert.equal(await answer(queue, ticket, 'decline'), resultCodes.declined)
+  assert.equal((await job).hookSpecificOutput.decision.behavior, 'deny')
+  assert.equal(queue.summary().count, 0)
+})
+
+test('PR prose exceptions do not apply to values, other fields or shell commands', async t => {
+  const { queue, agents: [agent], signal } = setup(t)
+  queue.summary(0x50000000)
+  const prose = '- Update the password files'
+  const command = 'gh pr create --title "Demo" --body-file - <<\'EOF\'\n' + prose + '\nEOF'
+  const values = ['- **Passwords**: private-value', 'The password is private-value',
+    'password files: private-value', 'password files = private-value', 'password private-value',
+    '- Tokens through \x60cli\x60: private-value', '\x60APP_PASSWORD_FILE\x60 = private-value',
+    'The new password and token: private-value', 'Authorization: private-value', 'API_KEY=private-value']
+
+  for (const input of [{ command: command.replace('Demo', prose) }, { command, description: prose },
+    { command: command.replace("'EOF'", 'EOF') }, { command: command + '\necho ' + prose },
+    ...values.map(value => ({ command: command.replace('\nEOF', '\n' + value + '\nEOF') }))]) {
+    assert.equal(await bashPermission(permission(agent, input), assert.fail, signal), undefined)
+    assert.equal((await queue.bash(agent, input, signal)).status, 'fallback')
+  }
+
+  assert.equal(codexInput({ command, workdir: '/demo', description: 'Demo' }), false)
+  assert.doesNotMatch(JSON.stringify(console.error.mock.calls.map(call => call.arguments)), /private-value|password files/)
+  assert.equal(queue.summary().count, 0)
+})
+
 test('an unverified H assignment never leaves the hook or opens a Bridge preview', async t => {
   const { queue, agents: [agent], signal } = setup(t)
   queue.summary(0x50000000)
