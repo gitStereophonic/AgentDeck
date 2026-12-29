@@ -231,7 +231,7 @@ async function branchTip(read, ref) {
 // can spend the full budget too, but cannot authorize a full review here
 async function fullReview(read, branch, target, text) {
   const cycles = /^STATUS: BLOCKED\nThe full reviews of task '([^'\n]+)' have used their \d+ automatic cycles \(\d+ runs so far\)\.$/
-  const runs = /^STATUS: BLOCKED\n\d+ full reviews of task '([^'\n]+)' already ran in cycle \d+\.$/
+  const runs = /^STATUS: BLOCKED\n\d+ full reviews of task '([^'\n]+)' already ran in cycle \d+(?:: the review and its one automatic follow-up)?\.$/
   const name = branch.slice('refs/heads/'.length)
   const task = cycles.exec(text)?.[1] || runs.exec(text)?.[1]
   const defaultRef = await read('symbolic-ref', '--quiet', 'refs/remotes/origin/HEAD').catch(error => {
