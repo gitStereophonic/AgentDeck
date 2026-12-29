@@ -429,7 +429,9 @@ createServer(async (req, res) => {
       if (approvalSummary) {
         const receipt = extended ? Number.parseInt(ack, 16) : null
         const { count, generation, alert } = approvalSummary(fresh ? receipt : undefined)
-        res.setHeader('X-AgentDeck-Reviews', count + ',' + generation)
+        // An unauthenticated status check counts all requests for maintenance
+        // A rejected device poll must not expose the Desktop queue on ADV
+        res.setHeader('X-AgentDeck-Reviews', poll && !fresh ? '255,0' : count + ',' + generation)
 
         if (fresh && extended) {
           res.setHeader('X-AgentDeck-Alert', String(alert))

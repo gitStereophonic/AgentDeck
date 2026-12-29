@@ -73,6 +73,7 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
   const receipts = new Map()
   let generation = 0
   let token = 0
+  let deviceUntil = 0
   let bashUntil = 0
 
   // Store only the last preview ticket and its outcome, never a proposal or a grant
@@ -147,7 +148,7 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
 
     clearTimeout(entry.timer)
     clearTimeout(entry.connectionTimer)
-    entry.alert.close()
+    entry.alert?.close()
     entry.signal.removeEventListener('abort', entry.cancel)
 
     // A slow Git check can cross the deadline before the timer callback runs
@@ -185,14 +186,70 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
     return enqueue(source, { action: 'bash', input: structuredClone(input) }, signal, true)
   }
 
-  function watchConnection(entry) {
-    const remaining = bashUntil - performance.now()
+  function sendToMac(entry) {
+    entry.route = notify ? null : 'shared'
 
-    if (remaining <= 0) {
-      finish(entry, 'fallback')
-    } else {
-      entry.connectionTimer = setTimeout(() => watchConnection(entry), remaining)
+    if (!notify) {
+      return
     }
+
+    const available = () => pending.has(entry.id) && !entry.reviewing && !entry.deciding &&
+      Date.now() < entry.expires
+    // Origin matching uses the original Claude call time, even after a late handoff
+    const { id, source, proposal, created } = entry
+    const setRoute = direct => {
+      entry.route ??= direct ? 'direct' : 'shared'
+    }
+    step('notify', () => notify(available, { id, source, proposal, created }, setRoute)).catch(() => {
+      if (available()) {
+        record('route', entry.route === 'direct' ? 'check_origin' : 'check_shared')
+      }
+    }).finally(() => setRoute(false))
+  }
+
+  function handoff(entry, reason) {
+    if (entry.deviceOnly) {
+      finish(entry, 'fallback')
+
+      return
+    }
+
+    if (entry.ticket) {
+      remember(entry.ticket, 'stale')
+      delete entry.ticket
+    }
+
+    entry.alert.close()
+    entry.alert = null
+    clearTimeout(entry.connectionTimer)
+    generation = (generation + 1) & 255
+    record('route', reason)
+    sendToMac(entry)
+  }
+
+  function remainingConnection(entry) {
+    return (entry.deviceOnly ? bashUntil : deviceUntil) - performance.now()
+  }
+
+  function watchConnection(entry) {
+    if (!entry.alert || !pending.has(entry.id)) {
+      return
+    }
+
+    const remaining = remainingConnection(entry)
+
+    if (remaining > 0) {
+      entry.connectionTimer = setTimeout(() => watchConnection(entry), Math.ceil(remaining))
+
+      return
+    }
+
+    // Let a claimed answer finish its final check before considering a handoff
+    if (entry.deciding) {
+      return
+    }
+
+    handoff(entry, 'adv_lost')
   }
 
   async function enqueue(source, proposal, signal, deviceOnly) {
@@ -227,35 +284,27 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
     const ttl = deviceOnly ? Math.min(lifetime, 120_000) : lifetime
 
     return new Promise(resolve => {
+      const created = Date.now()
       const entry = {
         id: randomUUID(), ...initial, proposal, signal, resolve, round: Promise.withResolvers(),
-        expires: Date.now() + ttl, route: notify ? null : 'shared', alert: approvalAlert(), deviceOnly
+        created, expires: created + ttl, deviceOnly
       }
       entry.cancel = () => finish(entry, 'cancelled')
       entry.timer = setTimeout(() => finish(entry, 'expired'), ttl)
       signal.addEventListener('abort', entry.cancel, { once: true })
       pending.set(entry.id, entry)
       record('queue', 'pending')
-      generation = (generation + 1) & 255
-      token = alertToken(token)
 
-      if (deviceOnly) {
+      if (remainingConnection(entry) > 0) {
+        entry.alert = approvalAlert()
+        generation = (generation + 1) & 255
+        token = alertToken(token)
+        record('route', 'adv')
         watchConnection(entry)
-      } else if (notify) {
-        const available = () => pending.has(entry.id) && !entry.reviewing && !entry.deciding &&
-          Date.now() < entry.expires
-        // A failed or delayed notification must never decide or resubmit the request
-        const request = { id: entry.id, source: entry.source, proposal, created: Date.now() }
-        // Keep the shared inbox closed until a direct send succeeds or fails
-        const setRoute = direct => {
-          entry.route ??= direct ? 'direct' : 'shared'
-        }
-        step('notify', () => notify(available, request, setRoute)).catch(() => {
-          // A wake failure after a successful send must not change the destination
-          if (available()) {
-            record('route', entry.route === 'direct' ? 'check_origin' : 'check_shared')
-          }
-        }).finally(() => setRoute(false))
+      } else if (deviceOnly) {
+        finish(entry, 'fallback')
+      } else {
+        sendToMac(entry)
       }
     })
   }
@@ -263,7 +312,8 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
   function list(device = false, id) {
     return [...pending.values()].filter(entry =>
       !entry.deciding && entry.expires > Date.now() &&
-      (device || (!entry.deviceOnly && !entry.reviewing && (id === undefined ? entry.route === 'shared' : entry.id === id))))
+      (device ? entry.alert : !entry.alert && !entry.reviewing &&
+        (id === undefined ? entry.route === 'shared' : entry.id === id)))
       .map(entry => {
         const { expires, view } = entry
 
@@ -278,21 +328,34 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
   function summary(receipt) {
     // A final recheck still needs the Bridge even after the buttons disappear
     const active = [...pending.values()].filter(e => e.expires > Date.now())
-    const count = active.length
 
     if (receipt === undefined) {
-      return { count, generation }
+      return { count: active.length, generation }
     }
 
-    // The capability bit is covered by the device poll proof on both transports
+    // A late heartbeat cannot reclaim a request already released to Desktop
+    for (const entry of active) {
+      if (entry.alert && remainingConnection(entry) <= 0) {
+        watchConnection(entry)
+      }
+    }
+
+    deviceUntil = performance.now() + 10_000
+    bashUntil = receipt >>> 31 ? deviceUntil : 0
+
     if (receipt !== null) {
-      bashUntil = receipt >>> 31 ? performance.now() + 10000 : 0
       receipt &= 0x7fffffff
     }
 
+    let count = 0
     let retry = false
 
     for (const entry of active) {
+      if (!entry.alert || !pending.has(entry.id)) {
+        continue
+      }
+
+      count++
       retry = entry.alert.poll(token, receipt) || retry
     }
 
@@ -349,6 +412,11 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
       entry.needsPreview = true
       record('decision', 'preview_required')
 
+      if (entry.alert) {
+        clearTimeout(entry.connectionTimer)
+        watchConnection(entry)
+      }
+
       return reason
     }
 
@@ -362,14 +430,15 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
   async function preview(id, render) {
     const entry = pending.get(id)
 
-    if (!entry || entry.deciding) {
+    if (!entry?.alert || entry.deciding || remainingConnection(entry) <= 0) {
       return null
     }
 
     const round = entry.round
     const reason = await recheck(entry)
 
-    if (entry.deciding || entry.round !== round || pending.get(id) !== entry || recheckUnavailable(reason)) {
+    if (!entry.alert || entry.deciding || entry.round !== round || pending.get(id) !== entry ||
+        remainingConnection(entry) <= 0 || recheckUnavailable(reason)) {
       return null
     }
 
@@ -382,6 +451,8 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
     const body = render(structuredClone(entry.view))
 
     if (!body) {
+      handoff(entry, 'adv_preview_too_large')
+
       return null
     }
 
@@ -392,7 +463,8 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
   }
 
   function answer(ticket, word) {
-    const entry = ticket && [...pending.values()].find(item => item.ticket === ticket && !item.needsPreview)
+    const entry = ticket && [...pending.values()].find(item =>
+      item.alert && remainingConnection(item) > 0 && item.ticket === ticket && !item.needsPreview)
 
     return decide(entry, word)
   }
@@ -426,7 +498,7 @@ export function approvalQueue(listAgents, { lifetime = approvalLifetime, git = a
   async function review(id, ask, signal) {
     const entry = pending.get(id)
 
-    if (entry?.deviceOnly) {
+    if (entry?.alert) {
       return 'unavailable'
     }
 

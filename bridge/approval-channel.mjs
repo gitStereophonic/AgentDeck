@@ -170,7 +170,7 @@ async function serve(socket, queue, questions) {
     record('list', items.length ? 'available' : 'empty')
     send({ result: items })
   } else if (peer.role === 'codex' && request.op === 'review') {
-    if (request.actionsVersion !== 2 && queue.list(true).some(item =>
+    if (request.actionsVersion !== 2 && queue.list(false, request.id).some(item =>
       item.id === request.id && ['delete', 'approve full'].includes(item.action))) {
       return send({ result: { status: 'client_update_required' } })
     }
