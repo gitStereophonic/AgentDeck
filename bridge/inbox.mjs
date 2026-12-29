@@ -95,6 +95,12 @@ function codexHistory(row) {
   const { id, version } = row[address]
 
   try {
+    // A turn can finish between the session poll and the history read
+    db.exec('BEGIN')
+    const latest = db.prepare(`
+      SELECT turn_id, status FROM thread_turns WHERE thread_id = ?
+      ORDER BY rollout_ordinal DESC LIMIT 1
+    `).get(id)
     const recent = db.prepare(`
       SELECT i.item_id, i.item_type, i.item_json, i.created_at_ms, t.turn_id, t.completed_at
       FROM thread_items i JOIN thread_turns t ON t.thread_id = i.thread_id AND t.turn_id = i.turn_id
@@ -132,7 +138,10 @@ function codexHistory(row) {
       }
     }
 
-    return items
+    const current = latest && latest.turn_id === version && latest.status === row.status &&
+      (latest.status !== 'completed' || items[0]?.revision === row.revision)
+
+    return { items, current }
   } finally {
     db.close()
   }
@@ -267,7 +276,7 @@ async function claudeReply(row, history = false) {
   const path = version[1] && await claudeFile(root, id, cwd)
 
   if (!path) {
-    return history && version[1] === '' ? [] : null
+    return history && version[1] === '' ? { items: [], current: false } : null
   }
 
   const file = await open(path, 'r')
@@ -294,7 +303,7 @@ async function claudeReply(row, history = false) {
         }
       }
 
-      return items
+      return { items, current: endVersion === version[1] }
     }
 
     const reply = items[0] ?? null
@@ -314,15 +323,18 @@ export async function sessionHistory(lists, agent, key) {
   }
 
   const row = matches[0]
-  const items = agent === 0 ? await claudeReply(row, true) : codexHistory(row)
+  const history = agent === 0 ? await claudeReply(row, true) : codexHistory(row)
 
-  if (!items) {
+  if (!history) {
     return null
   }
 
+  const { items, current } = history
+  // Match the eight bytes sent in session polls without granting reply rights to cached messages
+  const cacheRevision = current ? row.revision.slice(0, 16) : null
   const writable = Boolean(row.canSend || row.canDirect) && (agent !== 0 || Boolean(items[0]?.revision))
 
-  return { items, writable }
+  return { items, writable, cacheRevision }
 }
 
 export async function inbox([claude, codex]) {

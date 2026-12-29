@@ -1,4 +1,4 @@
-import { createCipheriv, createHmac, randomBytes } from 'node:crypto'
+import { createCipheriv, createHash, createHmac, randomBytes } from 'node:crypto'
 import { glyphs, label } from './device-inbox.mjs'
 
 const slotBytes = 4096
@@ -16,7 +16,14 @@ function filtered(text) {
   return credential.test(text) || token.test(text) ? '[Sensitive text omitted]' : text
 }
 
-export function cacheSnapshot(pairingKey, agent, key, items) {
+export function cacheSnapshot(pairingKey, agent, key, items, cacheRevision) {
+  const extended = cacheRevision !== undefined
+
+  if (extended && cacheRevision !== null &&
+      (typeof cacheRevision !== 'string' || !/^[a-f0-9]{16}$/.test(cacheRevision))) {
+    return null
+  }
+
   const rows = items.slice(0, maxMessages)
 
   if (!rows.length || rows.some(row => row.agent !== agent || row.key !== key)) {
@@ -56,7 +63,7 @@ export function cacheSnapshot(pairingKey, agent, key, items) {
   }
 
   // The transport envelope is stripped before storage, leaving only nonce, tag and ciphertext
-  const packet = Buffer.alloc(3 + slotBytes)
+  const packet = Buffer.alloc(3 + slotBytes + (extended ? 25 : 0))
   packet[0] = 18
   packet.writeUInt16LE(packet.length, 1)
   const nonce = randomBytes(nonceBytes)
@@ -66,6 +73,19 @@ export function cacheSnapshot(pairingKey, agent, key, items) {
   cipher.update(plain).copy(packet, 3 + nonceBytes + tagBytes)
   cipher.final()
   cipher.getAuthTag().copy(packet, 3 + nonceBytes)
+
+  if (extended) {
+    // Only the authenticated transport carries these fields, never the encrypted card slot
+    const trailer = packet.subarray(3 + slotBytes)
+
+    if (cacheRevision !== null) {
+      trailer[0] = 1
+      trailer.write(cacheRevision, 1, 8, 'hex')
+    }
+
+    // Compare exactly what the reader can display, ignoring save time and renamed sessions
+    createHash('sha256').update(plain.subarray(headerBytes)).digest().copy(trailer, 9, 0, 16)
+  }
 
   return packet
 }
