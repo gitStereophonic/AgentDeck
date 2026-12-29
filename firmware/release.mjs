@@ -16,8 +16,8 @@ mkdirSync(releases, { recursive: true, mode: 0o700 })
 // The signed OTA counter must stay ahead of all previously installed builds
 const series = { major: 1, first: 12 }
 const previous = latest()
-// v1.10 shipped on the Mac only, Git monitor firmware starts at v1.11
-const version = Math.max(series.first + 11, previous + 1)
+// Only advertise Codex command reviews on v1.12 or newer
+const version = Math.max(series.first + 12, previous + 1)
 const label = 'v' + series.major + '.' + (version - series.first)
 const tag = 'AgentDeck-ADV/' + String(version).padStart(9, '0') + ' ' + label
 
