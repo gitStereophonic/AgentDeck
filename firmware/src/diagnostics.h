@@ -86,7 +86,7 @@ String age(uint32_t now) {
 }
 
 void line(int row, const char* name, const String& value, uint16_t color) {
-  const int y = 22 + row * 16;
+  const int y = 20 + row * 14;
   text(name, 9 + strlen(name) * 3, y, muted);
   text(value, 231 - value.length() * 3, y, color);
 }
@@ -128,6 +128,9 @@ void draw() {
   const bool measured = online && !badFrame;
   line(4, "Response", measured ? String(elapsed) + " ms" : "--", measured ? blue : muted);
   line(5, "Last reply", age(millis()), online ? TFT_WHITE : muted);
+  const uint32_t freeBytes = ESP.getFreeHeap();
+  const uint32_t largest = ESP.getMaxAllocHeap();
+  line(6, "Heap free / max", String(freeBytes / 1024) + " / " + String(largest / 1024) + " KiB", blue);
 
   const char* hint = !wifi ? "W Wi-Fi setup" : badFrame ? "Check Bridge version" :
                      !remote && localIssue ? localIssue : !online ? path.hint :

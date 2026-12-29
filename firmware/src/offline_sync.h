@@ -130,7 +130,10 @@ void completed() {
 void schedule() {
   const uint32_t now = millis();
 
-  if (!linked || int32_t(now - nextFetch) < 0 || ESP.getFreeHeap() < (Remote::active ? 74000 : 27000)) {
+  // Count the reusable stack only once in the cache memory budget
+  const uint32_t reserve = (Remote::active ? 74000 : 27000) - (Inbox::workerTask ? Inbox::workerStack : 0);
+
+  if (!linked || Inbox::waitingRead || int32_t(now - nextFetch) < 0 || ESP.getFreeHeap() < reserve) {
     return;
   }
 

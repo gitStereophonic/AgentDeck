@@ -19,7 +19,15 @@ struct Entry {
 
 static_assert(sizeof(Entry) == 155, "Inbox record size");
 
-// A short-lived worker keeps DNS, TLS and multi-frame reads off the keyboard loop
+// The UI owns scheduling, the worker owns one submitted transfer until it clears busy
+struct Transfer;
+constexpr uint32_t workerStack = 14336;
+TaskHandle_t workerTask;
+QueueHandle_t jobs;
+Transfer *running, *waitingRead;
+uint32_t waitStarted, nextTry;
+bool otherTransferBusy();
+
 struct Transfer {
   IPAddress ip;
   bool remote;
@@ -113,15 +121,50 @@ struct Transfer {
     return ok;
   }
 
-  static void worker(void* arg) {
-    auto& job = *static_cast<Transfer*>(arg);
+  static void worker(void*) {
+    Transfer* job;
 
-    if (!job.fetch()) {
-      job.data.reset();
+    for (;;) {
+      if (xQueueReceive(jobs, &job, portMAX_DELAY) != pdTRUE) {
+        continue;
+      }
+
+      if (!job->fetch()) {
+        job->data.reset();
+      }
+
+      job->busy.store(false);
+    }
+  }
+
+  bool dispatch() {
+    if ((running && running->busy.load()) || otherTransferBusy()) {
+      return false;
     }
 
-    job.busy.store(false);
-    vTaskDelete(nullptr);
+    if (!jobs) {
+      static StaticQueue_t queue;
+      static uint8_t slot[sizeof(Transfer*)];
+      jobs = xQueueCreateStatic(1, sizeof(Transfer*), slot, &queue);
+    }
+
+    if (!workerTask && xTaskCreate(worker, "deck-inbox", workerStack, nullptr, 1, &workerTask) != pdPASS) {
+      workerTask = nullptr;
+
+      return false;
+    }
+
+    ip = macIP;
+    remote = Remote::active;
+    running = this;
+
+    if (xQueueSend(jobs, &running, 0) != pdTRUE) {
+      running = nullptr;
+
+      return false;
+    }
+
+    return true;
   }
 
   bool start(uint8_t agent, const uint8_t* key, const uint8_t* id, bool cache = false) {
@@ -142,18 +185,56 @@ struct Transfer {
   }
 
   bool launch() {
-    data.reset();
-    ip = macIP;
-    remote = Remote::active;
-    busy.store(true);
-
-    if (xTaskCreate(worker, "deck-inbox", 14336, this, 1, nullptr) != pdPASS) {
-      busy.store(false);
-
+    if (busy.load() || waitingRead) {
       return false;
     }
 
-    return true;
+    if (running == this) {
+      running = nullptr;
+    }
+
+    data.reset();
+    size = 0;
+    busy.store(true);
+
+    if (dispatch()) {
+      return true;
+    }
+
+    // Retry admission only, never a network request or an answer
+    const uint8_t op = request[0];
+
+    if (op == reviewsOp || op == previewOp || op == questionOp || op == questionCheckOp ||
+        op == outcomeOp || op == listOp || op == bodyOp) {
+      waitingRead = this;
+      waitStarted = millis();
+      nextTry = waitStarted + 150;
+
+      return true;
+    }
+
+    busy.store(false);
+
+    return false;
   }
 } transfer;
+
+void serviceRead(bool cancelled) {
+  if (!waitingRead) {
+    return;
+  }
+
+  const uint32_t now = millis();
+
+  if (cancelled || !linked || !WiFi.isConnected() || now - waitStarted >= 6000) {
+    waitingRead->busy.store(false);
+    waitingRead = nullptr;
+  } else if (int32_t(now - nextTry) >= 0) {
+    nextTry = now + 150;
+
+    if (waitingRead->dispatch()) {
+      waitingRead = nullptr;
+    }
+  }
+}
 }

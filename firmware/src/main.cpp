@@ -345,6 +345,10 @@ void draw();
 #include "approval_view.h"
 #include "question_view.h"
 
+bool Inbox::otherTransferBusy() {
+  return GitMonitor::transfer.busy.load() || VoiceSync::transfer.busy.load();
+}
+
 void keyboard() {
   auto& keys = M5Cardputer.Keyboard;
 
@@ -947,12 +951,17 @@ void loop() {
   WifiMenu::update();
   pollMac();
 
+  // Esc can close history or the reconnecting form before its read starts
+  const bool cancelled = (Inbox::waitingRead == &Inbox::transfer && !Inbox::loading) ||
+                         (Inbox::waitingRead == &Questions::probe && !Questions::checking);
+  Inbox::serviceRead(cancelled);
   Inbox::update();
   GitMonitor::update();
   Reviews::update();
   Questions::update();
   const bool reviewing = Reviews::page != Reviews::Closed || Reviews::job.busy.load() ||
-                         Questions::page != Questions::Closed || Questions::job.busy.load();
+                         Questions::page != Questions::Closed || Questions::job.busy.load() ||
+                         Questions::probe.busy.load();
   const bool available = !reviewing && Control::page == Control::Closed && Inbox::page == Inbox::Closed &&
     WifiMenu::page == WifiMenu::Closed && Ota::page == Ota::Closed && !GitMonitor::active;
   Outbox::update(available && !Offline::fetching && !Inbox::transfer.busy.load() &&
