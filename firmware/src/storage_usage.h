@@ -4,6 +4,31 @@
 #include <stdio.h>
 
 namespace Storage {
+struct ScanInfo {
+  uint32_t mount, started, ended, sectors, read;
+  bool failed, done, cached;
+
+  bool running() const {
+    return mount && !done && !failed;
+  }
+
+  bool due(uint32_t current, bool visible, bool requested, uint32_t now) const {
+    if (!visible || !current) {
+      return false;
+    }
+
+    return current != mount || (!running() && (requested || (done && now - ended >= 60000u)));
+  }
+
+  unsigned percent() const {
+    return sectors ? unsigned(uint64_t(read) * 100 / sectors) : 0;
+  }
+
+  uint32_t elapsed(uint32_t now) const {
+    return (running() ? now : ended) - started;
+  }
+};
+
 inline void sizeLabel(char (&out)[20], uint64_t bytes) {
   const char* units[] = {"B", "KiB", "MiB", "GiB", "TiB"};
   uint64_t scale = 1;

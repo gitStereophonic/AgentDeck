@@ -44,7 +44,42 @@ void check(uint8_t type, uint32_t count) {
   assert(scan.freeBytes() == uint64_t(expected) * 32768);
 }
 
+void checkProgress() {
+  Storage::ScanInfo scan = {};
+  assert(!scan.running() && !scan.percent());
+  assert(!scan.due(0, true, true, 0));
+  assert(!scan.due(1, false, true, 0));
+  assert(scan.due(1, true, false, 0));
+  scan.mount = 1;
+  scan.started = UINT32_MAX - 50;
+  scan.sectors = 33554432;
+  scan.read = scan.sectors / 2;
+  assert(scan.running() && scan.percent() == 50 && scan.elapsed(49) == 100);
+  assert(!scan.due(1, true, true, 49));
+  assert(!scan.due(1, false, false, 50000));
+  assert(scan.due(2, true, false, 50));
+  scan.read = scan.sectors - 1;
+  assert(scan.percent() == 99);
+  scan.read++;
+  scan.done = true;
+  scan.ended = 99;
+  assert(!scan.running() && scan.percent() == 100 && scan.elapsed(60000) == 150);
+  assert(!scan.due(1, true, false, 60098));
+  assert(scan.due(1, true, false, 60099));
+  assert(!scan.due(1, false, false, 60099));
+  assert(scan.due(1, true, true, 100));
+  scan.ended = UINT32_MAX - 500;
+  assert(!scan.due(1, true, false, 59498));
+  assert(scan.due(1, true, false, 59499));
+  scan.failed = true;
+  scan.done = false;
+  assert(!scan.running() && !scan.due(1, true, false, 59500));
+  assert(scan.due(1, true, true, 59501));
+}
+
 int main() {
+  checkProgress();
+
   for (int type = 16; type <= 64; type *= 2) {
     for (unsigned n = 1; n < 12; ++n) {
       check(type, n);
