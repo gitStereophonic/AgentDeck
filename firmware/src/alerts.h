@@ -9,24 +9,37 @@ enum State : uint8_t { Working = 0, NeedsInput = 2, Done = 3, Idle = 4, Stopped 
 
 struct Status {
   uint8_t key[8], state;
+  bool question;
 };
 
 struct Watch {
   Status previous[20];
   int count;
   uint8_t pending;
+  uint32_t pendingQuestions;
+  bool unavailable, questionReady;
 
   void observe(AgentId id, const Agent& agent, bool continuous) {
+    continuous = continuous && !unavailable;
+    unavailable = agent.unavailable;
+
     if (!continuous || !agent.count) {
       pending = 0;
-      count = 0;
+    }
+
+    if (unavailable) {
+      questionReady = false;
+
+      return;
     }
 
     // Count new events even if a previous tone is waiting for the microphone
     bool notify = false;
+    uint32_t nextQuestions = 0;
 
     for (int i = 0; i < agent.count; i++) {
       const Row& row = agent.rows[i];
+      bool freshQuestion = row.question;
 
       for (int j = 0; j < count; j++) {
         const Status& last = previous[j];
@@ -35,13 +48,26 @@ struct Watch {
           continue;
         }
 
+        // Carry only unanswered alerts across reordering and reconnects
+        if (row.question && last.question) {
+          freshQuestion = false;
+
+          if (pendingQuestions & (1u << j)) {
+            nextQuestions |= 1u << i;
+          }
+        }
+
+        if (!continuous) {
+          break;
+        }
+
         // Idle on Codex also means that no turn data is available
         const bool finished = row.state == Done || (id == Claude && row.state == Idle);
 
         if (last.state != NeedsInput && row.state == NeedsInput) {
           NoticeLog::record(id, NoticeLog::Input, row);
 
-          if (id == Claude || row.question) {
+          if (id == Claude && !row.question) {
             enqueue(id, SoundFiles::Attention);
           }
 
@@ -59,7 +85,15 @@ struct Watch {
 
         break;
       }
+
+      if (freshQuestion) {
+        nextQuestions |= 1u << i;
+        notify = true;
+      }
     }
+
+    pendingQuestions = Settings::level(Settings::ApprovalVolume) ? nextQuestions : 0;
+    questionReady = pendingQuestions != 0;
 
     if (notify) {
       updates++;
@@ -70,6 +104,7 @@ struct Watch {
     for (int i = 0; i < count; i++) {
       memcpy(previous[i].key, agent.rows[i].key, sizeof(previous[i].key));
       previous[i].state = agent.rows[i].state;
+      previous[i].question = agent.rows[i].question;
     }
   }
 
@@ -215,10 +250,16 @@ void update(bool online, bool quiet) {
   static bool playing;
   static Settings::Field owner;
   auto& speaker = M5Cardputer.Speaker;
+  const bool alertsEnabled = Settings::level(Settings::ApprovalVolume) != 0;
 
   for (AgentId id : {Claude, Codex}) {
     if (!online || !Settings::volume(id)) {
       watches[id].pending = 0;
+    }
+
+    if (!alertsEnabled) {
+      watches[id].pendingQuestions = 0;
+      watches[id].questionReady = false;
     }
   }
 
@@ -240,15 +281,17 @@ void update(bool online, bool quiet) {
     audio.samples.reset();
   }
 
-  if (!Settings::level(Settings::ApprovalVolume)) {
+  if (!alertsEnabled) {
     approvals.pending = false;
   }
 
   const bool approval = online && approvals.pending;
-  const bool test = !approval && Settings::preview >= 0;
-  const bool approvalTone = approval || Settings::preview == Settings::approvalPreview;
+  const bool question = online && (watches[Claude].questionReady || watches[Codex].questionReady);
+  const bool urgent = approval || question;
+  const bool test = !urgent && Settings::preview >= 0;
+  const bool approvalTone = urgent || Settings::preview == Settings::approvalPreview;
 
-  if (quiet || (!approval && !test && !watches[Claude].pending && !watches[Codex].pending)) {
+  if (quiet || (!urgent && !test && !watches[Claude].pending && !watches[Codex].pending)) {
     prepare(nullptr, audio);
 
     return;
@@ -272,7 +315,7 @@ void update(bool online, bool quiet) {
   if (test || Settings::preview == Settings::approvalPreview) {
     Settings::preview = -1;
     SoundMenu::notice = off ? "Sound off" : *file && !audio.samples ? "WAV unavailable   Using default" : "";
-  } else if (!approval) {
+  } else if (!urgent) {
     watches[id].pending = 0;
   }
 
@@ -290,6 +333,17 @@ void update(bool online, bool quiet) {
     approvals.pending = false;
     approvals.retry = !sent;
     approvals.last = millis();
+  }
+
+  if (question) {
+    for (auto& watch : watches) {
+      if (watch.questionReady && sent) {
+        watch.pendingQuestions = 0;
+      }
+
+      // Retry a failed playback only after the next status confirms the question
+      watch.questionReady = false;
+    }
   }
 
   if (sent) {
