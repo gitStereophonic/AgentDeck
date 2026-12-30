@@ -12,13 +12,21 @@ uint32_t lastProof;
 Contents a, b;
 
 Status reload() {
+  journal.error = storageReady ? nullptr : "NVS unavailable";
+
   return storageReady ? loadJournal(journal, record, verifySignature) : Status::Damaged;
 }
 
 bool persist(Stage intent) {
   record.stage = intent;
 
-  return saveJournal(journal, record, verifySignature);
+  if (!saveJournal(journal, record, verifySignature)) {
+    journal.error = journal.reason("Journal verify failed");
+
+    return false;
+  }
+
+  return true;
 }
 
 bool clear() {
@@ -203,7 +211,11 @@ bool confirmable() {
 const char* prepare(const RestoreBuild* restore) {
   if (!scan() || reload() != Status::Idle || health.phase != BootHealth::Passed ||
       report.imageState != ESP_OTA_IMG_VALID) {
-    return "Recheck boot and journal";
+    return journal.reason("Recheck boot and journal");
+  }
+
+  if (!journal.ready(sizeof(Binding))) {
+    return journal.error;
   }
 
   auto& images = record.images;
@@ -261,7 +273,8 @@ struct Flash {
     return health.phase == BootHealth::Passed && report.dest == dest &&
            dest != report.running && report.running == esp_ota_get_running_partition() &&
            report.running == esp_ota_get_boot_partition() && stateOf(report.running) == State::Valid &&
-           esp_ota_begin(dest, dest->size, &handle) == ESP_OK;
+           journal.ready(!memcmp(record.format, "ADJ1", 4) && record.stage == Stage::WritingB ?
+                         sizeof(Binding) : stepBytes) && esp_ota_begin(dest, dest->size, &handle) == ESP_OK;
   }
 
   bool write(size_t offset, const uint8_t* data, size_t n) {
@@ -293,13 +306,24 @@ bool writeChunk(const uint8_t* bytes, size_t count) {
 const char* selectBoot(Action boot, bool retry = false) {
   const auto decision = decide(false, retry);
 
-  if (decision.action != boot || !(boot == Action::BootA ? a : b).erasedTail ||
-      (record.stage != decision.intent && !persist(decision.intent))) {
-    return "Boot selection blocked";
+  if (decision.action != boot) {
+    return "Boot state changed";
   }
 
-  if (esp_ota_set_boot_partition(report.dest) != ESP_OK || esp_ota_get_boot_partition() != report.dest) {
+  if (!(boot == Action::BootA ? a : b).erasedTail) {
+    return "Slot tail not erased";
+  }
+
+  if ((record.stage != decision.intent && !persist(decision.intent)) || !journal.ready(stepBytes)) {
+    return journal.error;
+  }
+
+  if (esp_ota_set_boot_partition(report.dest) != ESP_OK) {
     return "Boot selection failed";
+  }
+
+  if (esp_ota_get_boot_partition() != report.dest) {
+    return "Boot readback failed";
   }
 
   show(Reboot);
@@ -367,13 +391,13 @@ const char* download(const RestoreBuild* restore) {
     }
 
     if (!pos && !persist(Stage::WritingA)) {
-      return "Journal write failed";
+      return journal.error;
     }
 
     if (!writeChunk(block, count)) {
       writer.cancel();
 
-      return "Cannot write A";
+      return journal.reason("Cannot write A");
     }
 
     progress = writer.offset * 100 / candidate.size();
@@ -393,7 +417,7 @@ const char* download(const RestoreBuild* restore) {
 
 const char* copyToB() {
   if (record.stage != Stage::WritingB && !persist(Stage::WritingB)) {
-    return "Journal write failed";
+    return journal.error;
   }
 
   const Manifest& candidate = record.images.candidate;
@@ -409,7 +433,7 @@ const char* copyToB() {
     if (esp_partition_read(report.a, pos, block, n) != ESP_OK || !writeChunk(block, n)) {
       writer.cancel();
 
-      return "B write failed - keep A";
+      return journal.reason("B write failed - keep A");
     }
 
     progress = writer.offset * 100 / candidate.size();
@@ -427,7 +451,7 @@ const char* copyToB() {
 
 const char* resume(bool retry = false) {
   if (reload() != Status::Active || !scan() || health.phase != BootHealth::Passed) {
-    return "Check OTA journal";
+    return journal.reason("Check OTA journal");
   }
 
   auto decision = decide(true, retry);
@@ -454,7 +478,7 @@ const char* resume(bool retry = false) {
 
   if (decision.action == Action::RestoreUtility) {
     if (record.stage != decision.intent && !persist(decision.intent)) {
-      return "Journal write failed";
+      return journal.error;
     }
 
     writer.prepare(record.images.original);
@@ -464,7 +488,7 @@ const char* resume(bool retry = false) {
     if (cardCopy(writeChunk) != Copy::Verified || !writer.finish()) {
       writer.cancel();
 
-      return "Restore failed - B safe";
+      return journal.reason("Restore failed - B safe");
     }
 
     if (!scan()) {
@@ -483,7 +507,7 @@ const char* resume(bool retry = false) {
   const bool restored = record.images.originalA == Image::Utility;
 
   if (!clear()) {
-    return "Check OTA journal";
+    return journal.error;
   }
 
   return rolledBack ? "Rolled back to B" : restored ? "B valid - utility ready" : "B valid - reserve in A";
@@ -505,7 +529,7 @@ void service() {
   mode = Mode::Resume;
 
   if (status == Status::Damaged) {
-    message = "OTA journal damaged";
+    message = journal.reason("OTA journal damaged");
   } else {
     fromA = report.running == report.a;
     wanted = record.images.candidate.version();
@@ -538,7 +562,7 @@ bool reviewing() {
 
   if (status == Status::Damaged || health.phase != BootHealth::Passed) {
     awaitingHealth = status != Status::Damaged;
-    message = status == Status::Damaged ? "OTA journal damaged" : "Finish self-test first";
+    message = status == Status::Damaged ? journal.reason("OTA journal damaged") : "Finish self-test first";
   } else if (status == Status::Active) {
     mode = Mode::Resume;
     resumeDue = false;
@@ -598,7 +622,7 @@ const char* start(const RestoreBuild* restore) {
         report.imageState != ESP_OTA_IMG_UNDEFINED || !describe(running, otaVersion) ||
         !b.matches(running) || esp_ota_mark_app_valid_cancel_rollback() != ESP_OK ||
         stateOf(report.b) != State::Valid) {
-      return "Cannot validate B";
+      return journal.reason("Cannot validate B");
     }
 
     return "B validated - reopen OTA";
@@ -606,7 +630,7 @@ const char* start(const RestoreBuild* restore) {
 
   if (mode == Mode::Bootstrap) {
     if (!scan() || decide(false).action != Action::CopyToB || !persist(Stage::TestingA)) {
-      return "Cannot confirm A";
+      return journal.reason("Cannot confirm A");
     }
 
     return resume();
@@ -615,7 +639,8 @@ const char* start(const RestoreBuild* restore) {
   const char* result = download(restore);
   Control::link->stop();
 
-  if (record.stage == Stage::WritingA && reload() == Status::Active && record.stage == Stage::WritingA &&
+  if (!journal.error && record.stage == Stage::WritingA && reload() == Status::Active &&
+      record.stage == Stage::WritingA &&
       scan() && (!a.size || a.matches(record.images.original))) {
     return resume();
   }

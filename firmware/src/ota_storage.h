@@ -5,7 +5,7 @@
 #include <mbedtls/sha256.h>
 #include <nvs.h>
 #include <esp_image_format.h>
-#include "ota_journal.h"
+#include "ota_nvs.h"
 
 namespace Ota {
 namespace Cycle {
@@ -23,43 +23,7 @@ inline bool verifySignature(const uint8_t* bytes, size_t n) {
   return valid;
 }
 
-struct JournalBlobs {
-  Read get(const char* key, void* data, size_t& count) const {
-    nvs_handle_t handle;
-
-    if (nvs_open("agentdeck", NVS_READONLY, &handle) != ESP_OK) {
-      return Read::Error;
-    }
-
-    const auto error = nvs_get_blob(handle, key, data, &count);
-    nvs_close(handle);
-
-    if (error == ESP_ERR_NVS_NOT_FOUND) {
-      return Read::Missing;
-    }
-
-    return error == ESP_OK ? Read::Found : Read::Error;
-  }
-
-  bool put(const char* key, const void* data, size_t count) const {
-    // Leave space for the next copy and for normal settings writes
-    nvs_stats_t stats;
-    nvs_handle_t handle;
-    const size_t entries = (count + 31) / 32 + 4;
-
-    if (nvs_get_stats(nullptr, &stats) != ESP_OK ||
-        stats.free_entries < entries + 3 * ((stepBytes + 31) / 32 + 2) ||
-        nvs_open("agentdeck", NVS_READWRITE, &handle) != ESP_OK) {
-      return false;
-    }
-
-    const bool ok = nvs_set_blob(handle, key, data, count) == ESP_OK &&
-                    nvs_commit(handle) == ESP_OK;
-    nvs_close(handle);
-
-    return ok;
-  }
-
+struct JournalBlobs : JournalNvs {
   bool authenticate(const Record& data, uint8_t* hash) const {
     const auto* sha = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
 
