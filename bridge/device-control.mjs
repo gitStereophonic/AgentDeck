@@ -10,7 +10,7 @@ const origin = 'http://127.0.0.1:8764'
 const headers = { 'X-AgentDeck': '1' }
 const statusVersions = new Map([
   [6, 'ADQ4'], [7, 'ADQ5'], [11, 'ADQ6'], [15, 'ADQ7'], [17, 'ADQ8'], [19, 'ADQ9'], [26, 'ADQA'], [29, 'ADQB'],
-  [32, 'ADQC']
+  [32, 'ADQC'], [33, 'ADQD']
 ])
 const reviewOps = [20, 21, 22, 23, 24, 25, 27, 28, 31]
 const alphabet = Array.from({ length: 64 }, (_, i) => String.fromCharCode(1040 + i)).join('') + 'Ёё'
@@ -410,7 +410,8 @@ export function controlServer(key, allowed, handle = command, snapshot = null) {
         }
 
         const version = statusVersions.get(data[0])
-        const poll = snapshot && !audio.length && version && data.length === (['ADQB', 'ADQC'].includes(version) ? 5 : 1)
+        const extended = ['ADQB', 'ADQC', 'ADQD'].includes(version)
+        const poll = snapshot && !audio.length && version && data.length === (extended ? 5 : 1)
 
         if (poll && (buffer.length || performance.now() - lastPoll < 500)) {
           endReason = 'poll_order'

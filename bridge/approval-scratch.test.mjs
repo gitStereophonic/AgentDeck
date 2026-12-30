@@ -8,6 +8,8 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { test } from 'node:test'
 import { scratchRegistry } from './approval-scratch.mjs'
+import { approvalQueue } from './approvals.mjs'
+import { deviceApproval, fitsDevice } from './device-approvals.mjs'
 
 async function fixture(t) {
   const temp = await mkdtempDisposable(join(tmpdir(), 'agentdeck-registry-'))
@@ -241,6 +243,54 @@ test('recheck the session after scanning and never share an in-flight scan', asy
   await assert.rejects(scan(claude, path), { code: 'scratch_scanning' })
   await assert.rejects(first, { code: 'session_changed' })
   assert.equal(reads, 3)
+})
+
+test('live registry and device codec bind a decision to the original copy without removing it', async t => {
+  const { options, claude, codex } = await fixture(t)
+  const registry = scratchRegistry(options)
+  const queue = approvalQueue(assert.fail, { registry, fitsDevice, notify: assert.fail })
+  const controller = new AbortController()
+  t.after(() => controller.abort())
+  const listed = () => queue.summary(0x50000000, true, true)
+  const heartbeat = setInterval(listed, 1000)
+  t.after(() => clearInterval(heartbeat))
+  listed()
+
+  for (const actor of [claude, codex]) {
+    const { id: sessionId, ...owner } = actor
+    const call = input => queue.scratch({ ...owner, sessionId }, input, controller.signal)
+    const send = (...bytes) => deviceApproval(queue, Buffer.from(bytes))
+    const { path } = await call({ action: 'create' })
+    await writeFile(join(path, 'notes'), 'test')
+    const { digest } = await call({ action: 'inspect', path })
+    const result = call({ action: 'delete', target: 'scratch', path, digest })
+    const until = Date.now() + 10000
+
+    while (!queue.list(true).length && Date.now() < until) {
+      const done = await Promise.race([result, new Promise(resolve => setTimeout(resolve, 25))])
+      assert.equal(done, undefined)
+    }
+
+    const list = await send(20, 6)
+    assert.equal(list[20], 11)
+    const packet = await send(21, ...list.subarray(4, 20))
+    assert.equal(packet[3], 11)
+    const body = packet.subarray(21).toString('latin1').split('\n')
+    assert.ok(body.includes('path ' + JSON.stringify(path)))
+    assert.ok(body.includes('unverified "notes"'))
+    const submitted = await send(22, ...packet.subarray(4, 20), ...Buffer.from('scratch'))
+    assert.equal(submitted[3], 8)
+    const response = await result
+    assert.equal(response.status, 'verification_required')
+
+    if (actor === codex) {
+      await writeFile(join(path, 'notes'), 'edit')
+    }
+
+    const final = await call({ action: 'verify', path, digest, id: response.id })
+    assert.equal(final.status, actor === claude ? 'approved' : 'stale')
+    assert.deepEqual(await readdir(path), ['notes'])
+  }
 })
 
 if (process.env.AGENTDECK_LARGE_SCRATCH === '1') {

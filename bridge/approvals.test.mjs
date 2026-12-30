@@ -75,6 +75,7 @@ async function scratchSetup(t, agent = 0, extra = {}) {
   }
   const registry = {
     create: t.mock.fn(async () => path),
+    inspect: t.mock.fn(async () => ({ path, session: tree.session, turn: tree.turn, dev: tree.dev, ino: tree.ino })),
     scan: t.mock.fn(async () => structuredClone(tree)),
     revoke: t.mock.fn(() => true)
   }
@@ -104,6 +105,60 @@ async function scratchSetup(t, agent = 0, extra = {}) {
 
   return { queue, notify, signal, registry, call, begin, source, ask, tree }
 }
+
+test('only v6 lists scratch and long rescans expose a ticket without repeating the answer', async t => {
+  const { queue, call, ask, registry, tree } = await scratchSetup(t, 1)
+  const job = call(ask)
+  await flush()
+  assert.equal((await deviceApproval(queue, Buffer.from([20, 5])))[3], 0)
+  const list = await deviceApproval(queue, Buffer.from([20, 6]))
+  assert.equal(list[3], 1)
+  assert.equal(list[20], 11)
+  const [item] = queue.list(true)
+  const scans = registry.scan.mock.callCount()
+  const { ticket, body, action } = await preview(queue, item.id)
+  assert.equal(action, 11)
+  assert.equal(scans, registry.scan.mock.callCount())
+
+  for (const field of ['action "delete"', 'target "scratch"', 'agent "Codex"', 'cwd "/project"',
+    'path "' + tree.path + '"', 'files 3', 'links 1', 'bytes 128', 'dependencies 1', 'artifacts 0',
+    'changesCount 1', 'unverified "draft"', 'digest "' + ask.digest + '"']) {
+    assert.ok(body.split('\n').includes(field))
+  }
+
+  const wait = Promise.withResolvers()
+  registry.scan.mock.mockImplementationOnce(() => wait.promise)
+  assert.equal(await answer(queue, ticket, 'scratch'), 8)
+  assert.equal(await answer(queue, ticket, 'scratch'), resultCodes.expired)
+
+  for (let i = 0; i < 8; i++) {
+    t.mock.timers.tick(5000)
+    queue.summary(0x50000000, true, true)
+    assert.equal((await reports(queue, ticket))[5], 8)
+  }
+
+  assert.equal(registry.scan.mock.callCount(), scans + 1)
+  wait.resolve(tree)
+  assert.equal((await job).status, 'verification_required')
+  assert.equal((await reports(queue, ticket))[5], 1)
+  assert.equal((await reports(queue))[3], 0)
+  const history = await deviceApproval(queue, Buffer.from([31, 2]))
+  assert.deepEqual([...history.subarray(3, 6)], [1, 11, 1])
+  assert.equal((await call({ ...ask, action: 'verify', target: undefined, id: item.id })).status, 'invalid')
+  assert.equal((await call({ action: 'verify', path: ask.path, digest: ask.digest, id: item.id })).status, 'approved')
+})
+
+test('scratch previews require the same root and a full device payload', async t => {
+  const { queue, tree, call, ask } = await scratchSetup(t)
+  const job = call(ask)
+  await flush()
+  const [item] = queue.list(true)
+  tree.ino = '789'
+  assert.equal(await queue.preview(item.id, assert.fail), null)
+  assert.equal((await job).status, 'stale')
+  const changes = [{ kind: 'unverified', path: 'a'.repeat(12032) }]
+  assert.equal(fitsDevice({ ...item, input: { ...item.input, changes } }), false)
+})
 
 test('scratch requires a distinct ADV decision and one final verification in the original session', async t => {
   const { queue, notify, registry, call, begin, source, ask } = await scratchSetup(t)
@@ -954,7 +1009,7 @@ test('receipt of an answer during a Git outage never grants a new preview', asyn
 test('history is bounded, newest first and read-only even for unanswered alerts', async t => {
   const { queue, agents: [agent], submit } = setup(t, { lifetime: 100 })
   await assert.rejects(reports(queue, Buffer.alloc(8)))
-  await assert.rejects(deviceApproval(queue, Buffer.from([31, 2])))
+  await assert.rejects(deviceApproval(queue, Buffer.from([31, 3])))
 
   for (let i = 0; i < 33; ++i) {
     agent.name = 'Session ' + i

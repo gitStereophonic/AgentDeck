@@ -662,7 +662,7 @@ export function approvalQueue(listAgents, {
     }
 
     const round = entry.round
-    const reason = await recheck(entry)
+    const reason = entry.proposal.action === 'scratch' ? await scratch.preview(entry) : await recheck(entry)
 
     if (!entry.alert || entry.deciding || entry.round !== round || pending.get(id) !== entry ||
         remainingConnection(entry) <= 0) {
@@ -701,9 +701,17 @@ export function approvalQueue(listAgents, {
     return { ticket: entry.ticket, action: entry.proposal.action, expires: entry.expires, body }
   }
 
-  function answer(ticket, word) {
+  function answer(ticket, word, asyncCheck = false) {
     const entry = ticket && [...pending.values()].find(item =>
       item.alert && remainingConnection(item) > 0 && item.ticket === ticket && !item.needsPreview)
+
+    // The signed answer is claimed synchronously. Poll its ticket during the long rescan
+    if (asyncCheck && word === 'scratch' && entry?.proposal.action === word && !entry.deciding &&
+        Date.now() < entry.expires) {
+      decide(entry, word).catch(() => finish(entry, 'stale', 'scratch_incomplete'))
+
+      return 'checking'
+    }
 
     return decide(entry, word)
   }

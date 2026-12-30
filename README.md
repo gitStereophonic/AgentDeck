@@ -85,11 +85,22 @@ These features need explicit integration with each client. The full configuratio
 
 Check the session, working directory and proposed action before answering. A choice in **Fn+Q** never approves an action. For Claude MCP approvals, the bridge routes a request to one screen at a time. If the ADV disconnects before you answer, check the Mac for the same request. The original four-minute deadline still applies
 
-Update both Mac services before installing v1.21. For `approve focused`, read through the last page and return to **Brief** to allow one additional focused review of the displayed changes
+Update both Mac services before installing v1.22. For `approve focused`, read through the last page and return to **Brief** to allow one additional focused review of the displayed changes
 
 After **Y** or **N**, the ADV shows the key press, receipt by the bridge and the decision separately. **R** on the result screen checks the status without resending your answer. Verify execution in the original session
 
 **Fn+A → H** shows the last 32 completed device interactions held in bridge memory. Press **Enter** for timing and any known reason. **Mac route** means the bridge switched to the Mac. The history stops there and clears when the bridge restarts
+
+### Reviewing a temporary copy on ADV
+
+Claude Code and Codex Desktop can use the `scratch` MCP tool for a new, private working copy. Enable `scratch` in the client's tool list if restricted and reconnect MCP. In the offline [simulator](simulator/index.html), **Fn+A · Scratch** demonstrates the flow with sample data only
+
+1. Call `scratch` with `{"action":"create"}` before making the copy. Use the returned root directly. Existing directories cannot be registered. Bridge keeps the registration in memory for the original session and project
+2. Stop work in the copy. Call `scratch` with `action: "inspect"` and the exact `path`. Show the inventory, including dependencies, build outputs and any unique work, to the user. Check the source and backups independently. The comparison uses the project’s Git HEAD when available. Untracked entries in `node_modules` and `.next` are counted as groups and may contain unique files
+3. Use `action: "delete"`, `target: "scratch"`, `path` and the inspected `digest` in the same tool. On **Fn+A → Delete scratch**, read every page with **Enter**, then return to **Brief**. **Y** submits one decision, **N** refuses it, **Esc** exits without deciding. During **Checking**, press **R** to read the result without submitting again
+4. On `verification_required`, call `scratch` once with `action: "verify"` and the exact returned `id`, `path` and `digest`. Complete verification within 120 seconds in the same session and Codex turn. Only `approved` from this final check applies once to that root. Stop on any other result. The agent must still recheck the literal path, ownership, contents, mounts and active use immediately before acting. Follow local cleanup rules and permission prompts
+
+Bridge never deletes anything. A restart loses registrations and decisions. Scratch requests require a compatible ADV and never transfer to a Desktop form. Each scan allows up to 500,000 objects and 60 seconds. Incomplete scans, unsafe objects and oversized previews grant nothing. Links inside the tree are fingerprinted without following them. Ordinary `delete → paths` keeps its checkout restrictions
 
 ## Development and releases
 

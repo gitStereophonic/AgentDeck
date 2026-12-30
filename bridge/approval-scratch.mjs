@@ -287,5 +287,19 @@ export function scratchRequests(registry, enqueue) {
     }
   }
 
-  return { request, check, active: () => busy.size > 0 || grants.size > 0 }
+  // Show only the bound inventory. A full rescan still gates the decision and verify
+  async function preview({ source, view }) {
+    const { agent, sessionId, cwd, pid, turn } = source
+    const { path, dev, ino } = view.input
+
+    try {
+      const current = await registry.inspect({ agent, id: sessionId, cwd, pid, turn }, path)
+
+      return isDeepStrictEqual(current, { path, dev, ino, session: view.session, turn }) ? null : 'scope_changed'
+    } catch (error) {
+      return rejected(error)
+    }
+  }
+
+  return { request, check, preview, active: () => busy.size > 0 || grants.size > 0 }
 }

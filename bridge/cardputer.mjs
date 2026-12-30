@@ -121,8 +121,8 @@ function localPeer(ip) {
 
 async function sessions(version = 'ADQ4', receipt) {
   const headers = { 'X-AgentDeck': '1' }
-  const focused = version === 'ADQC'
-  const extra = focused || version === 'ADQB' ? 4 : 0
+  const capability = version === 'ADQD' ? 'v6:' : version === 'ADQC' ? 'v5:' : ''
+  const extra = capability || version === 'ADQB' ? 4 : 0
   const choices = version === 'ADQA' || extra !== 0
 
   if (choices) {
@@ -134,7 +134,7 @@ async function sessions(version = 'ADQ4', receipt) {
 
     if (extra) {
       // Bind the list capability to the signed poll without borrowing any alert bits
-      const ack = (focused ? 'v5:' : '') + receipt.readUInt32LE().toString(16).padStart(8, '0')
+      const ack = capability + receipt.readUInt32LE().toString(16).padStart(8, '0')
       headers['X-AgentDeck-Alert'] = ack
       proof += ':' + ack
     }
@@ -183,9 +183,9 @@ async function sessions(version = 'ADQ4', receipt) {
 socket.on('message', async (request, peer) => {
   const version = request.toString('latin1', 0, 4)
 
-  const extended = version === 'ADQB' || version === 'ADQC'
+  const extended = ['ADQB', 'ADQC', 'ADQD'].includes(version)
 
-  if (request.length !== (extended ? 36 : 32) || !/^ADQ[2-9ABC]$/.test(version) ||
+  if (request.length !== (extended ? 36 : 32) || !/^ADQ[2-9ABCD]$/.test(version) ||
       performance.now() - last < 500 || !localPeer(peer.address)) {
     return
   }
