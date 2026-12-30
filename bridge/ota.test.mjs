@@ -13,7 +13,7 @@ import { pathToFileURL } from 'node:url'
 import {
   archive, cleanArchive, markTested, preview, releaseNotes, releaseTag, savedDepth, saveDepth
 } from '../firmware/archive.mjs'
-import { cycleProfile, firstCycleBuild, header, signed } from '../firmware/ota-manifest.mjs'
+import { cycleProfile, firstCompactBuild, header, signed } from '../firmware/ota-manifest.mjs'
 import { archivePage, requestedFirmware, requestedManifest } from './device-control.mjs'
 import { digest, readPackage } from './ota.mjs'
 
@@ -453,7 +453,7 @@ test('the first cycle release supports legacy bootstrap and only compatible roll
   assert.equal((await archivePage(request(37, 41, 0), key, directory)).readUInt32LE(12), 0)
   assert.equal(preview({ current: 41, directory }).rollback, undefined)
 
-  const second = add(42, { cycle: true, tested: false })
+  const second = add(42, { cycle: true })
   assert.equal(fetch(request(8, 38, 41)), null)
   assert.deepEqual(fetch(request(8, 41, 42)).manifest, second.profile)
   assert.ok(!requestedFirmware(request(8, 41, 42), Buffer.alloc(32), directory))
@@ -461,16 +461,20 @@ test('the first cycle release supports legacy bootstrap and only compatible roll
   assert.ok(!fetch(request(8, 41, 42)))
   assert.equal(info(41), null)
   write('../key', key)
-  assert.equal(preview({ current: 42, directory }).rollback, 41)
-  const page = await archivePage(request(37, 42, 0), key, directory)
-  assert.equal(page.readUInt32LE(12), 1)
-  assert.equal(page.readUInt32LE(16), 41)
-  const restore = request(38, 42, 41, digest(first.image))
-  assert.deepEqual(fetch(restore).manifest, first.profile)
-  write('41.adv', first.legacy)
-  assert.equal(fetch(restore), null)
-  assert.equal(info(41), null)
+  assert.equal(preview({ current: 42, directory }).rollback, undefined)
+  assert.equal(fetch(request(38, 42, 41, digest(first.image))), null)
   assert.equal((await archivePage(request(37, 42, 0), key, directory)).readUInt32LE(12), 0)
+  add(43, { cycle: true, tested: false })
+  assert.equal(preview({ current: 43, directory }).rollback, 42)
+  const page = await archivePage(request(37, 43, 0), key, directory)
+  assert.equal(page.readUInt32LE(12), 1)
+  assert.equal(page.readUInt32LE(16), 42)
+  const restore = request(38, 43, 42, digest(second.image))
+  assert.deepEqual(fetch(restore).manifest, second.profile)
+  write('42.adv', second.legacy)
+  assert.equal(fetch(restore), null)
+  assert.equal(info(42), null)
+  assert.equal((await archivePage(request(37, 43, 0), key, directory)).readUInt32LE(12), 0)
 })
 
 test('a release cannot lose, change or borrow its signed profile', t => {
@@ -513,8 +517,8 @@ test('publish signs the cycle profile while keeping the bootstrap image intact',
     cwd: temp.path, encoding: 'utf8', stdio: 'pipe'
   })
   const { version, tag, publicKey } = JSON.parse(run('prepare'))
-  assert.equal(version, firstCycleBuild)
-  assert.equal(tag, 'AgentDeck-ADV/000000041 v1.29')
+  assert.equal(version, firstCompactBuild)
+  assert.equal(tag, 'AgentDeck-ADV/000000042 v1.30')
   const pair = Buffer.alloc(32, 42)
   const host = 'test.invalid'
   writeFileSync(path('firmware/.agentdeck/key'), pair)
@@ -533,14 +537,14 @@ test('publish signs the cycle profile while keeping the bootstrap image intact',
   assert.deepEqual(readPackage(version, directory).image, image)
   assert.equal(JSON.parse(run('prepare')).version, version + 1)
   assert.match(catalog('--set-keep', '2'), /Saved OTA history depth: 2/)
-  assert.match(catalog('--keep', '1', '--current', 'v1.29'), /History depth: 1/)
+  assert.match(catalog('--keep', '1', '--current', 'v1.30'), /History depth: 1/)
   assert.match(catalog(), /History depth: 2/)
   assert.throws(() => catalog('--keep', '1', '--keep', '2'))
-  assert.throws(() => catalog('--tested', '41', '--set-keep', '1'))
+  assert.throws(() => catalog('--tested', '42', '--set-keep', '1'))
   assert.throws(() => catalog('--clean'), /--current/)
-  assert.throws(() => catalog('--clean', '--tested', '41'))
-  assert.throws(() => catalog('--clean', '--yes', '--current', '41'))
-  assert.match(catalog('--clean', '--current', '41'), /Removed: 0 files/)
+  assert.throws(() => catalog('--clean', '--tested', '42'))
+  assert.throws(() => catalog('--clean', '--yes', '--current', '42'))
+  assert.match(catalog('--clean', '--current', '42'), /Removed: 0 files/)
   assert.equal(savedDepth(directory), 2)
   assert.equal(archive(1, directory)[0].tested, false)
 })

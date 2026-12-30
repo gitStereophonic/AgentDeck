@@ -14,6 +14,7 @@ struct RestoreBuild {
 struct RestoreCatalog {
   static constexpr uint32_t perPage = 8;
   static constexpr uint32_t firstSafeBuild = 26;
+  static constexpr uint32_t firstCompactBuild = 42;
   static constexpr uint32_t confirmMs = 30000;
   static constexpr size_t capacity = 16 + perPage * 50;
   RestoreBuild rows[perPage];
@@ -45,7 +46,7 @@ struct RestoreCatalog {
     }
 
     const uint32_t count = number(bytes + 12);
-    const uint32_t first = running < Cycle::firstBuild ? firstSafeBuild : Cycle::firstBuild;
+    const uint32_t first = running < Cycle::firstBuild ? firstSafeBuild : firstCompactBuild;
 
     if (count > running - first || (index && index >= count)) {
       return false;
@@ -118,7 +119,8 @@ inline bool acceptsImage(const uint8_t* header, uint32_t running, uint32_t wante
     return version > running;
   }
 
-  return version >= RestoreCatalog::firstSafeBuild && (running < Cycle::firstBuild || version >= Cycle::firstBuild) &&
+  return version >= RestoreCatalog::firstSafeBuild &&
+         (running < Cycle::firstBuild || version >= RestoreCatalog::firstCompactBuild) &&
          version < running && version == restore->version &&
          size == restore->size && !memcmp(header + 12, restore->hash, 32);
 }

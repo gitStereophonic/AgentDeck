@@ -1,6 +1,7 @@
 import { createHash, createPublicKey, sign, verify } from 'node:crypto'
 
 export const firstCycleBuild = 41
+export const firstCompactBuild = 42
 export const slotSize = 0x180000
 export const digest = bytes => createHash('sha256').update(bytes).digest()
 // Also embedded in the executable by firmware that actually supports this cycle

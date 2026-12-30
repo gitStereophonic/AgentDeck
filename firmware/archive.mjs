@@ -4,7 +4,7 @@ import { setImmediate as yieldTurn } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 import { compatibleImage, readPackage, releases, versions } from '../bridge/ota.mjs'
-import { firstCycleBuild } from './ota-manifest.mjs'
+import { firstCompactBuild, firstCycleBuild } from './ota-manifest.mjs'
 
 export const series = { major: 1, first: 12 }
 
@@ -95,7 +95,7 @@ export function matchesDevice(build, pair, directory = releases) {
 export function restorePackage(current, version, pair, directory = releases) {
   if (!Number.isSafeInteger(current) || current > 999999999 || !Number.isSafeInteger(version) ||
       version < series.first + 14 || version >= current ||
-      (current >= firstCycleBuild && version < firstCycleBuild)) {
+      (current >= firstCycleBuild && version < firstCompactBuild)) {
     return null
   }
 

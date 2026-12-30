@@ -23,39 +23,37 @@ inline bool verifySignature(const uint8_t* bytes, size_t n) {
   return valid;
 }
 
-struct Journal {
-  Read read(unsigned index, Record& data) const {
+struct JournalBlobs {
+  Read get(const char* key, void* data, size_t& count) const {
     nvs_handle_t handle;
 
     if (nvs_open("agentdeck", NVS_READONLY, &handle) != ESP_OK) {
       return Read::Error;
     }
 
-    size_t count = sizeof(data);
-    const auto error = nvs_get_blob(handle, index ? "otaCycle1" : "otaCycle0", &data, &count);
+    const auto error = nvs_get_blob(handle, key, data, &count);
     nvs_close(handle);
 
     if (error == ESP_ERR_NVS_NOT_FOUND) {
       return Read::Missing;
     }
 
-    return error == ESP_OK && count == sizeof(data) ? Read::Found : Read::Error;
+    return error == ESP_OK ? Read::Found : Read::Error;
   }
 
-  bool write(unsigned index, const Record& data) const {
+  bool put(const char* key, const void* data, size_t count) const {
     // Leave space for the next copy and for normal settings writes
     nvs_stats_t stats;
     nvs_handle_t handle;
-    constexpr size_t entries = (sizeof(Record) + 31) / 32 + 4;
-    const size_t copies = data.generation < 3 ? 5 - data.generation : 2;
+    const size_t entries = (count + 31) / 32 + 4;
 
     if (nvs_get_stats(nullptr, &stats) != ESP_OK ||
-        stats.free_entries < copies * entries ||
+        stats.free_entries < entries + 3 * ((stepBytes + 31) / 32 + 2) ||
         nvs_open("agentdeck", NVS_READWRITE, &handle) != ESP_OK) {
       return false;
     }
 
-    const bool ok = nvs_set_blob(handle, index ? "otaCycle1" : "otaCycle0", &data, sizeof(data)) == ESP_OK &&
+    const bool ok = nvs_set_blob(handle, key, data, count) == ESP_OK &&
                     nvs_commit(handle) == ESP_OK;
     nvs_close(handle);
 
@@ -79,6 +77,8 @@ struct Journal {
     return authenticate(data, hash) && !memcmp(hash, data.tag, sizeof(hash));
   }
 };
+
+using Journal = CompactJournal<JournalBlobs>;
 
 struct FileHash {
   mbedtls_sha256_context context;

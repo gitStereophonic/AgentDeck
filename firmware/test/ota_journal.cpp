@@ -52,6 +52,10 @@ struct Store {
   Read status[2] = {};
   bool failure = false, discard = false, partial = false;
 
+  bool bind(const Binding&, Binding&) {
+    return true;
+  }
+
   Read read(unsigned index, Record& out) {
     if (status[index] == Read::Found) {
       out = records[index];
@@ -249,7 +253,145 @@ void bootstrap(bool legacy) {
   }
 }
 
+// Exercise the same byte representation as NVS, including failed writes between keys
+struct MemoryBlobs : Store {
+  struct Blob {
+    uint8_t bytes[sizeof(Record)];
+    size_t size;
+  } files[3] = {};
+  unsigned calls = 0, failAt = 0, bindings = 0;
+
+  unsigned slot(const char* key) const {
+    if (!strcmp(key, "otaBinding")) {
+      return 2;
+    }
+
+    assert(!strcmp(key, "otaCycle0") || !strcmp(key, "otaCycle1"));
+
+    return key[8] - '0';
+  }
+
+  Read get(const char* key, void* out, size_t& size) const {
+    const Blob& file = files[slot(key)];
+
+    if (!file.size || file.size > size) {
+      return file.size ? Read::Error : Read::Missing;
+    }
+
+    size = file.size;
+    memcpy(out, file.bytes, size);
+
+    return Read::Found;
+  }
+
+  bool put(const char* key, const void* data, size_t size) {
+    const unsigned index = slot(key);
+
+    if (++calls == failAt) {
+      return false;
+    }
+
+    assert(size == (index == 2 ? sizeof(Binding) : stepBytes));
+    bindings += index == 2;
+    files[index].size = size;
+    memcpy(files[index].bytes, data, size);
+
+    return true;
+  }
+};
+
+using Compact = CompactJournal<MemoryBlobs>;
+
+void compactCycle() {
+  Compact store;
+  Record data = initial(), loaded;
+
+  for (unsigned fail : {1u, 2u}) {
+    Compact cut = store;
+    cut.failAt = fail;
+    assert(!saveJournal(cut, data, verified));
+    assert(loadJournal(cut, loaded, verified) == Status::Idle);
+  }
+
+  for (Stage stage : {Stage::WritingA, Stage::TestingA, Stage::WritingB, Stage::TestingB, Stage::Restoring}) {
+    data.stage = stage;
+    assert(saveJournal(store, data, verified));
+    assert(store.bindings == 1 && store.calls == data.generation + 1);
+    assert(loadJournal(store, loaded, verified) == Status::Active);
+    assert(!memcmp(&data, &loaded, sizeof(data)));
+  }
+
+  for (unsigned index : {0u, 1u, 2u}) {
+    Compact bad = store;
+    bad.files[index].size = 0;
+    assert(loadJournal(bad, loaded, verified) == Status::Damaged);
+    bad = store;
+    --bad.files[index].size;
+    assert(loadJournal(bad, loaded, verified) == Status::Damaged);
+
+    for (size_t i = 0; i < store.files[index].size; i++) {
+      bad = store;
+      bad.files[index].bytes[i] ^= 1;
+      assert(loadJournal(bad, loaded, verified) == Status::Damaged);
+    }
+  }
+
+  Record clear = {};
+  clear.generation = data.generation;
+  assert(saveJournal(store, clear, verified));
+  assert(store.bindings == 1 && loadJournal(store, loaded, verified) == Status::Idle);
+  Record fresh = initial();
+  fresh.images.previous = manifest(42);
+  fresh.images.candidate = manifest(43);
+  fresh.generation = clear.generation;
+
+  for (unsigned fail : {1u, 2u, 3u}) {
+    Compact cut = store;
+    cut.failAt = cut.calls + fail;
+    Record attempt = fresh;
+    assert(!saveJournal(cut, attempt, verified));
+    assert(loadJournal(cut, loaded, verified) == Status::Idle);
+    attempt.generation = loaded.generation;
+    assert(saveJournal(cut, attempt, verified));
+    assert(loadJournal(cut, loaded, verified) == Status::Active);
+    assert(loaded.images.candidate.version() == 43);
+  }
+
+  Compact before = store;
+  assert(saveJournal(store, fresh, verified));
+  assert(store.bindings == 2);
+  store.files[2] = before.files[2];
+  assert(loadJournal(store, loaded, verified) == Status::Damaged);
+}
+
+void legacyRecords() {
+  Compact store;
+  Record data = initial(), loaded;
+  memcpy(data.format, "ADJ1", 4);
+
+  for (unsigned i = 0; i < 2; ++i) {
+    data.generation = i + 1;
+    data.stage = i ? Stage::TestingA : Stage::WritingA;
+    assert(store.seal(data));
+    store.files[i].size = sizeof(data);
+    memcpy(store.files[i].bytes, &data, sizeof(data));
+  }
+
+  assert(loadJournal(store, loaded, verified) == Status::Active);
+  assert(!memcmp(&data, &loaded, sizeof(data)));
+  data.stage = Stage::WritingB;
+  assert(saveJournal(store, data, verified));
+  assert(store.bindings == 1 && store.files[0].size == stepBytes && store.files[1].size == sizeof(Record));
+  assert(loadJournal(store, loaded, verified) == Status::Active);
+  data.stage = Stage::TestingB;
+  assert(saveJournal(store, data, verified));
+  assert(store.bindings == 1 && store.files[1].size == stepBytes);
+  assert(loadJournal(store, loaded, verified) == Status::Active);
+}
+
 int main() {
+  compactCycle();
+  legacyRecords();
   cycle();
   faults();
   constraints();

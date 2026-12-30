@@ -2,7 +2,7 @@ import { createPublicKey, generateKeyPairSync } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { compatibleImage, digest, folder, latest, releases } from '../bridge/ota.mjs'
 import { labelFor, releaseNotes, releaseTag, series } from './archive.mjs'
-import { cycleProfile, firstCycleBuild, header, signed } from './ota-manifest.mjs'
+import { cycleProfile, firstCompactBuild, header, signed } from './ota-manifest.mjs'
 
 const privateFile = new URL('ota-signing.pem', folder)
 const publicFile = new URL('ota-public.pem', folder)
@@ -17,7 +17,7 @@ if (!['prepare', 'publish'].includes(action) || process.argv.length > (action ==
 mkdirSync(releases, { recursive: true, mode: 0o700 })
 // The signed OTA counter must stay ahead of all previously installed builds
 const previous = latest()
-const version = Math.max(firstCycleBuild, previous + 1)
+const version = Math.max(firstCompactBuild, previous + 1)
 const label = labelFor(version)
 const tag = releaseTag(version)
 

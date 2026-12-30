@@ -54,7 +54,7 @@ struct Record {
   uint8_t tag[32];
 
   bool valid(Verify verify) const {
-    if (!generation || memcmp(format, "ADJ1", 4)) {
+    if (!generation || (memcmp(format, "ADJ1", 4) && memcmp(format, "ADJ2", 4))) {
       return false;
     }
 
@@ -74,11 +74,17 @@ struct Record {
   }
 
   bool follows(const Record& older) const {
-    if (generation <= older.generation || generation - older.generation != 1) {
+    if (generation <= older.generation || generation - older.generation != 1 ||
+        (!memcmp(older.format, "ADJ2", 4) && memcmp(format, "ADJ2", 4))) {
       return false;
     }
 
     if (older.stage == Stage::Start) {
+      // Retire the last reference to the completed cycle before replacing its binding
+      if (stage == Stage::Start) {
+        return older.generation && !memcmp(format, "ADJ2", 4);
+      }
+
       // On first migration the legacy installer has already placed the candidate in A
       return stage == Stage::WritingA ||
              (stage == Stage::TestingA && images.originalA == Image::Reserve &&
@@ -103,6 +109,64 @@ struct Record {
 };
 
 static_assert(sizeof(Record) == 720, "Stable OTA journal encoding");
+
+// ADJ2 stores the immutable images once. Each alternating checkpoint authenticates
+// the same full Record as in memory, including the shared binding and stage
+constexpr size_t prefixBytes = offsetof(Record, images);
+constexpr size_t stepBytes = prefixBytes + sizeof(Record::tag);
+static_assert(stepBytes == 41 && sizeof(Binding) == 679, "Stable checkpoint encoding");
+
+template<class Blobs>
+struct CompactJournal : Blobs {
+  static const char* key(unsigned index) {
+    return index ? "otaCycle1" : "otaCycle0";
+  }
+
+  Read read(unsigned index, Record& data) {
+    size_t bytes = sizeof(data);
+    const Read found = this->get(key(index), &data, bytes);
+
+    if (found != Read::Found) {
+      return found;
+    }
+
+    if (bytes == sizeof(data)) {
+      return !memcmp(data.format, "ADJ1", 4) ? Read::Found : Read::Error;
+    }
+
+    if (bytes != stepBytes || memcmp(data.format, "ADJ2", 4)) {
+      return Read::Error;
+    }
+
+    memcpy(data.tag, reinterpret_cast<const uint8_t*>(&data) + prefixBytes, sizeof(data.tag));
+    data.images = {};
+
+    if (data.stage == Stage::Start) {
+      return Read::Found;
+    }
+
+    bytes = sizeof(data.images);
+
+    return this->get("otaBinding", &data.images, bytes) == Read::Found &&
+           bytes == sizeof(data.images) ? Read::Found : Read::Error;
+  }
+
+  bool bind(const Binding& images, Binding& buffer) {
+    size_t bytes = sizeof(buffer);
+
+    return this->put("otaBinding", &images, bytes) &&
+           this->get("otaBinding", &buffer, bytes) == Read::Found && bytes == sizeof(buffer) &&
+           !memcmp(&images, &buffer, bytes);
+  }
+
+  bool write(unsigned index, const Record& data) {
+    uint8_t step[stepBytes];
+    memcpy(step, &data, prefixBytes);
+    memcpy(step + prefixBytes, data.tag, sizeof(data.tag));
+
+    return this->put(key(index), step, sizeof(step));
+  }
+};
 
 // Never continue from an older intent when one of the two records is corrupt or missing
 template<class Store>
@@ -142,7 +206,27 @@ Status loadJournal(Store& store, Record& active, Verify verify) {
   return active.stage == Stage::Start ? Status::Idle : Status::Active;
 }
 
-// Persist an intent, or a signed idle record on completion, before the caller changes flash
+// Only install a binding while neither readable checkpoint depends on the old one
+template<class Store>
+bool appendRecord(Store& store, Record& current, Record& next, Verify verify) {
+  next.generation = current.generation + 1;
+  memcpy(next.format, "ADJ2", 4);
+
+  if (!next.valid(verify) || !next.follows(current) || !store.seal(next)) {
+    return false;
+  }
+
+  const bool needsBinding = current.stage == Stage::Start || !memcmp(current.format, "ADJ1", 4);
+
+  if (next.stage != Stage::Start && needsBinding && !store.bind(next.images, current.images)) {
+    return false;
+  }
+
+  return store.write((next.generation - 1) & 1, next) &&
+         loadJournal(store, current, verify) != Status::Damaged && !memcmp(&current, &next, sizeof(next));
+}
+
+// A power loss between retirement, binding and the first step leaves an idle journal
 template<class Store>
 bool saveJournal(Store& store, Record& proposed, Verify verify) {
   Record current;
@@ -153,21 +237,29 @@ bool saveJournal(Store& store, Record& proposed, Verify verify) {
   }
 
   Record next = proposed;
-  ++next.generation;
-  memcpy(next.format, "ADJ1", 4);
 
-  if (!next.valid(verify) || !next.follows(current) || !store.seal(next) ||
-      !store.write((next.generation - 1) & 1, next)) {
+  if (current.generation && current.stage == Stage::Start) {
+    next.generation += 2;
+    memcpy(next.format, "ADJ2", 4);
+
+    if (!next.valid(verify) || (next.stage != Stage::WritingA && next.stage != Stage::TestingA)) {
+      return false;
+    }
+
+    next = {};
+
+    if (!appendRecord(store, current, next, verify)) {
+      return false;
+    }
+
+    next = proposed;
+  }
+
+  if (!appendRecord(store, current, next, verify)) {
     return false;
   }
 
-  const auto status = loadJournal(store, current, verify);
-
-  if (status == Status::Damaged || memcmp(&current, &next, sizeof(next))) {
-    return false;
-  }
-
-  proposed = current;
+  proposed = next;
 
   return true;
 }
