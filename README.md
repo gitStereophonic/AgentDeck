@@ -192,6 +192,12 @@ node firmware/slot-check/check.mjs
 4. Compare the fingerprint on **B valid - utility ready** with the original. **U → D → Right** repeats the check against flash, the signed description and the card. The prefix disappears when the check expires. Use **R** to refresh. Versions before v1.33 omit the fingerprint
 5. Launch the installed utility again from M5Launcher and compare the screen with step 3. Return to B and recheck its boot state. Stop on any mismatch. The short prefix is a visual aid only. The firmware checks the complete digest
 
+### Recover microSD after switching apps (v1.34)
+
+If SdFat times out on CMD0, the SD worker tries a separate reset before its next mount. It clocks the deselected card, waits for the card to release the bus and sends CMD0 at 400 kHz. If the card stays silent or rejects the command, the worker releases the bus and tries once at 100 kHz. A busy card waits for the next scheduled retry. Normal initialization at 200 kHz, card identity, filesystem and journal checks still apply
+
+To compare power sources, start with a readable card and no transfers or OTA in progress. Repeat the same switch from AgentDeck B to the installed SlotCheck app and back through M5Launcher on battery, with a USB charger and with a Mac. Keep the chosen source connected throughout each run. Open **J** and press **D** if the log appears. Record **Tries**, **Recoveries** and the last error before pressing **R** or restarting. **Ready** on the first try and **Recovered** after retries are distinct results. Check **Fn+M** and revalidate B as needed before the next update
+
 ### Restore an older build
 
 On v1.26 or later, wait for **Valid** and **Self-test passed** in **U → D**, exit and reopen **U**, then press **R**. Only older builds with signed metadata and a local `tested` mark for the exact image are eligible. On cycle-capable firmware, start from B and choose another compatible build from v1.30 onward that understands the compact journal. Earlier clients can restore builds from v1.14 onward
