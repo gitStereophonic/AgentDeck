@@ -4,8 +4,9 @@ import { test as nodeTest } from 'node:test'
 import { setImmediate as flush } from 'node:timers/promises'
 import { supportsReview, waitForClaudeApproval } from './approval-channel.mjs'
 import { matchesTurn } from './approval-origin.mjs'
-import { approvalQueue, bashDetails, codexInput, pendingProposal } from './approvals.mjs'
+import { approvalQueue, bashDetails, codexInput, pendingProposal, toolDetails } from './approvals.mjs'
 import { bashInput, bashPermission } from './bash-permission.mjs'
+import { toolPermission } from './tool-permission.mjs'
 import { deviceApproval, fitsDevice } from './device-approvals.mjs'
 
 // Bound real time even when a regression leaves a virtual timer or request pending
@@ -545,7 +546,7 @@ test('long Claude commands reach ADV in full or stay on Mac without granting per
   assert.doesNotMatch(logs, /sample line/)
 })
 
-function bashPart(queue, ticket, index) {
+function previewPart(queue, ticket, index) {
   const request = Buffer.alloc(19)
   request[0] = 35
   ticket.copy(request, 1)
@@ -576,7 +577,7 @@ test('paged Bash preserves the full escaped command with one ticket and a fixed 
   for (let i = 0; i < count; i++) {
     t.mock.timers.tick(1000)
     beat()
-    const frame = await bashPart(queue, ticket, i)
+    const frame = await previewPart(queue, ticket, i)
     assert.equal(frame[3], 0x88)
     assert.ok(frame.length <= 21 + 12032)
     assert.equal(frame.length, frame.readUInt16LE(1))
@@ -594,15 +595,15 @@ test('paged Bash preserves the full escaped command with one ticket and a fixed 
   assert.equal(highlights.join(''), line)
   assert.equal(JSON.parse(line.slice(8)), command)
   assert.equal(JSON.parse(lines.find(row => row.startsWith('description ')).slice(12)), description)
-  assert.equal((await bashPart(queue, ticket, count))[3], 0)
-  assert.equal((await bashPart(queue, Buffer.alloc(16), 0))[3], 0)
+  assert.equal((await previewPart(queue, ticket, count))[3], 0)
+  assert.equal((await previewPart(queue, Buffer.alloc(16), 0))[3], 0)
   const reopened = await preview(queue, id)
   assert.notDeepEqual(reopened.ticket, ticket)
-  assert.equal((await bashPart(queue, ticket, 1))[3], 0)
+  assert.equal((await previewPart(queue, ticket, 1))[3], 0)
   assert.equal(await answer(queue, ticket, 'bash'), resultCodes.expired)
   assert.equal(await answer(queue, reopened.ticket, 'bash'), resultCodes.approved)
   assert.equal((await job).status, 'approved')
-  assert.equal((await bashPart(queue, reopened.ticket, 0))[3], 0)
+  assert.equal((await previewPart(queue, reopened.ticket, 0))[3], 0)
   assert.equal(notify.mock.callCount(), 0)
 })
 
@@ -613,7 +614,7 @@ test('only oversized Bash previews use paging and a firmware downgrade revokes t
   await flush()
   const basic = await preview(queue, queue.list(true)[0].id)
   assert.equal(basic.action, 8)
-  assert.equal((await bashPart(queue, basic.ticket, 0))[3], 0)
+  assert.equal((await previewPart(queue, basic.ticket, 0))[3], 0)
   assert.equal(await answer(queue, basic.ticket, 'decline'), resultCodes.declined)
   assert.equal((await short).status, 'declined')
   const long = queue.bash(agent, { command: 'a'.repeat(12032) }, signal)
@@ -622,8 +623,227 @@ test('only oversized Bash previews use paging and a firmware downgrade revokes t
   assert.equal(big.action, 0x88)
   queue.summary(0x50000000, true, true)
   assert.equal((await long).status, 'fallback')
-  assert.equal((await bashPart(queue, big.ticket, 1))[3], 0)
+  assert.equal((await previewPart(queue, big.ticket, 1))[3], 0)
   assert.equal(await answer(queue, big.ticket, 'bash'), resultCodes.expired)
+})
+
+test('a native tool requires a fresh human decision and cannot replace Bash, questions or explicit approvals', async t => {
+  const { queue, agents: [agent], submit, signal } = setup(t)
+  const event = { ...permission(agent, { file_path: 'example' }), tool_name: 'Read',
+    permission_suggestions: [{ type: 'setMode' }] }
+
+  for (const change of [{ tool_name: 'Bash' }, { tool_name: 'AskUserQuestion' }, { tool_name: 'ExitPlanMode' },
+    { tool_name: 'Write\nother' }, { hook_event_name: 'PreToolUse' }, { tool_input: [] }, { agent_id: '' },
+    { tool_input: null }, { mcp_server: 'invalid' }]) {
+    assert.equal(await toolPermission({ ...event, ...change }, assert.fail, signal), undefined)
+  }
+
+  const id = randomUUID()
+
+  for (const result of [{ status: 'approved', action: 'tool' }, { id, status: 'approved', action: 'bash' },
+    { id, status: 'approved', action: 'post' },
+    ...['expired', 'cancelled', 'fallback', 'stale', 'approved_on_adv'].map(status => ({ id, status, action: 'tool' }))]) {
+    assert.equal(await toolPermission(event, async () => result, signal), undefined)
+  }
+
+  const proposal = { action: 'tool', toolName: 'Read', input: event.tool_input }
+  assert.equal((await submit(agent, proposal)).status, 'invalid')
+  assert.equal((await queue.tool(agent, { ...proposal, toolName: 'Bash' }, signal)).status, 'invalid_input')
+  const cancel = new AbortController()
+  const result = await toolPermission(event, async () => {
+    cancel.abort()
+
+    return { id, status: 'approved', action: 'tool' }
+  }, cancel.signal)
+  assert.equal(result, undefined)
+  assert.equal(queue.summary().count, 0)
+})
+
+test('a post decision grants nothing to a subsequent native MCP permission', async t => {
+  const { queue, agents: [agent], signal, submit } = setup(t, { git: async () => ({}) })
+  queue.summary(0x50000000, true, true, true, true)
+  const post = submit(agent, { action: 'post', target: 'Example', text: 'Draft' })
+  await flush()
+  const [first] = queue.list(true)
+  const original = await preview(queue, first.id)
+  assert.equal(await answer(queue, original.ticket, 'post'), resultCodes.approved)
+  assert.equal((await post).status, 'approved')
+  const event = { ...permission(agent, { body: 'Draft' }), tool_name: 'mcp__example__post' }
+  const job = toolPermission(event, request => queue.tool(agent, request, signal), signal)
+  await flush()
+  const [second] = queue.list(true)
+  assert.notEqual(first.id, second.id)
+  const next = await preview(queue, second.id)
+  assert.equal(await answer(queue, original.ticket, 'tool'), resultCodes.expired)
+  assert.equal(await answer(queue, next.ticket, 'decline'), resultCodes.declined)
+  assert.equal((await job).hookSpecificOutput.decision.behavior, 'deny')
+})
+
+test('only an approved ExitPlanMode echoes the reviewed plan and its original options', async t => {
+  const { queue, agents: [agent], signal } = setup(t)
+  const plan = { plan: 'Review\nStep 1', planFilePath: '/demo/plan', allowedPrompts: [{ tool: 'Bash', prompt: 'test' }] }
+  const call = request => queue.tool(agent, request, signal)
+  queue.summary(0x50000000, true, true, true, true)
+
+  for (const word of ['decline', 'tool']) {
+    const event = { ...permission(agent, structuredClone(plan)), tool_name: 'ExitPlanMode',
+      permission_suggestions: [{ type: 'setMode' }] }
+    const job = toolPermission(event, call, signal)
+    event.tool_input.plan = 'changed'
+    await flush()
+    const [{ id }] = queue.list(true)
+    const { body, ticket, action } = await preview(queue, id)
+    assert.equal(action, 12)
+    assert.deepEqual(JSON.parse(body.split('\ninput ')[1]), plan)
+    assert.equal(await answer(queue, ticket, word), word === 'tool' ? resultCodes.approved : resultCodes.declined)
+    const { hookSpecificOutput: output } = await job
+    assert.equal(output.hookEventName, 'PermissionRequest')
+
+    if (word === 'tool') {
+      assert.deepEqual(output.decision, { behavior: 'allow', updatedInput: plan })
+    } else {
+      assert.equal(output.decision.behavior, 'deny')
+      assert.equal(output.decision.updatedInput, undefined)
+    }
+  }
+})
+
+test('v8 delivers a complete paged native tool snapshot privately with a single ticket', async t => {
+  const { queue, agents: [agent], signal, notify } = setup(t, { git: assert.fail })
+  queue.summary(0x50000000, true, true, true, true)
+  const input = { command: 'tool "other"\ncommand "other"', content: 'private-value 🐟\n'.repeat(1800),
+    options: { action: 'commit', title: '\u202e', values: [null, false, 0] } }
+  const event = { ...permission(agent, input), tool_name: 'mcp__example__write',
+    agent_id: 'child', mcp_server: { name: 'example', source: 'user' } }
+  const job = toolPermission(event, request => {
+    assert.equal(request.op, 'tool')
+    assert.equal(request.sessionId, agent.sessionId)
+    assert.equal(request.cwd, agent.cwd)
+
+    return queue.tool(agent, request, signal)
+  }, signal)
+  await flush()
+  assert.equal((await deviceApproval(queue, Buffer.from([20, 7])))[3], 0)
+  const list = await deviceApproval(queue, Buffer.from([20, 8]))
+  assert.equal(list[3], 1)
+  assert.equal(list[20], 12)
+  const [{ id }] = queue.list(true)
+  assert.deepEqual(queue.list(false, id, randomUUID()), [])
+  const { action, ticket, body } = await preview(queue, id)
+  assert.equal(action, 0x8c)
+  const count = Buffer.from(body, 'latin1').readUInt16LE(2)
+  assert.ok(count > 2)
+  let all = ''
+  let highlight = ''
+
+  for (let index = 0; index < count; index++) {
+    const frame = await previewPart(queue, ticket, index)
+    assert.equal(frame[3], 0x8c)
+    assert.deepEqual(frame.subarray(4, 20), ticket)
+    assert.equal(frame.readUInt16LE(21), index)
+    const chunk = frame.subarray(29).toString('latin1')
+    all += chunk
+    highlight += chunk.slice(frame.readUInt16LE(25), frame.readUInt16LE(27))
+  }
+
+  assert.equal(highlight, 'tool "mcp__example__write"')
+  assert.match(all, /\nagentId "child"\n/)
+  assert.deepEqual(JSON.parse(all.split('\nmcpServer ')[1].split('\n')[0]), event.mcp_server)
+  assert.deepEqual(JSON.parse(all.split('\ninput ')[1]), input)
+  assert.equal(await answer(queue, ticket, 'tool'), resultCodes.approved)
+  assert.deepEqual((await job).hookSpecificOutput.decision, { behavior: 'allow' })
+  assert.equal(await answer(queue, ticket, 'tool'), resultCodes.expired)
+  assert.equal((await previewPart(queue, ticket, 0))[3], 0)
+  assert.equal((await deviceApproval(queue, Buffer.from([31, 2])))[3], 0)
+  assert.equal((await deviceApproval(queue, Buffer.from([31, 3])))[4], 12)
+  assert.equal(notify.mock.callCount(), 0)
+  assert.doesNotMatch(JSON.stringify([queue.reports(), console.error.mock.calls]), /private-value|example__write/)
+})
+
+test('native tools require a compatible ADV or a verified origin and reject a replaced session', async t => {
+  const { queue, agents: [agent], signal } = setup(t)
+  const request = { toolName: 'Edit', input: { file_path: 'private-value', old_string: 'a', new_string: 'b' } }
+  queue.summary(0x50000000, true, true, true)
+  assert.equal((await queue.tool(agent, request, signal)).status, 'fallback')
+  assert.deepEqual(queue.list(false), [])
+  queue.summary(0x50000000, true, true, true, true)
+  const job = queue.tool(agent, request, signal)
+  await flush()
+  const [{ id }] = queue.list(true)
+  const { ticket } = await preview(queue, id)
+  agent.startedAt++
+  assert.equal(await answer(queue, ticket, 'tool'), resultCodes.stale)
+  assert.equal((await job).reason, 'session_changed')
+})
+
+test('only the original thread can review a native tool after a downgrade, without exposing arguments', async t => {
+  const thread = randomUUID()
+  const notify = t.mock.fn((available, request, setRoute) => setRoute(true, thread))
+  const verifyOrigin = t.mock.fn(async (request, id) => id === thread)
+  const { queue, agents: [agent], signal } = setup(t, { notify, verifyOrigin })
+  const request = { toolName: 'mcp__example__update', input: { body: 'private-value\n\u202e' },
+    mcpServer: { name: 'private-source', source: 'user' } }
+  assert.equal(supportsReview({ threadId: thread, bashReview: 2 }, 'tool'), false)
+  assert.equal(supportsReview({ toolReview: 1 }, 'tool'), false)
+  assert.equal(supportsReview({ threadId: thread, toolReview: 1 }, 'tool'), true)
+  queue.summary(0x50000000, true, true, true, true)
+  const job = queue.tool(agent, request, signal)
+  await flush()
+  const [{ id }] = queue.list(true)
+  const { ticket } = await preview(queue, id)
+  assert.deepEqual(queue.list(false, id, thread), [])
+  queue.summary(0x50000000, true, true, true)
+  await flush()
+  assert.equal(await answer(queue, ticket, 'tool'), resultCodes.expired)
+  assert.equal(notify.mock.callCount(), 1)
+  assert.deepEqual(queue.list(false), [])
+  assert.deepEqual(queue.list(false, id, randomUUID()), [])
+  assert.equal(await queue.review(id, assert.fail, signal, randomUUID()), 'unavailable')
+  const [view] = queue.list(false, id, thread)
+  const scope = pendingProposal(view)
+  assert.equal(scope.toolName, request.toolName)
+  assert.equal(scope.privatePreview, true)
+  assert.doesNotMatch(JSON.stringify([scope, queue.list(false, undefined, thread)]), /private-value|private-source/)
+  const status = await queue.review(id, async form => {
+    const lines = toolDetails(form)
+    assert.match(lines[1], /private-source/)
+    assert.deepEqual(JSON.parse(lines.at(-1)), request.input)
+    assert.doesNotMatch(lines.at(-1), /[\n\u202e]/)
+
+    return { action: 'accept', content: { confirmation: 'tool' } }
+  }, signal, thread)
+  assert.equal(status, 'approved')
+  assert.equal(verifyOrigin.mock.callCount(), 2)
+  assert.equal((await job).status, 'approved')
+  assert.doesNotMatch(JSON.stringify(console.error.mock.calls), /private-value|private-source/)
+})
+
+test('a native tool must match the actual call and the same peer turn through the final decision', async t => {
+  const thread = randomUUID()
+  const messageId = randomUUID()
+  const proposal = { toolName: 'Write', input: { file_path: '/demo/report', content: 'private-value' } }
+  const call = { type: 'tool_use', name: proposal.toolName, input: structuredClone(proposal.input) }
+  const peer = { type: 'user', uuid: messageId, origin: { kind: 'peer' } }
+  const last = { type: 'assistant', parentUuid: messageId, uuid: randomUUID(), message: { content: [call] } }
+  const matches = request => matchesTurn([peer, last].map(row =>
+    JSON.stringify({ ...row, sessionId: request.source.sessionId, timestamp: new Date(request.created).toISOString() })
+  ).join('\n'), messageId, request)
+  const { queue, agents: [agent], signal } = setup(t, {
+    notify: (available, request, setRoute) => setRoute(matches(request), thread),
+    verifyOrigin: matches
+  })
+  assert.equal((await queue.tool(agent, { ...proposal, toolName: 'Read' }, signal)).status, 'fallback')
+  assert.equal((await queue.tool(agent, { ...proposal, agentId: 'other' }, signal)).status, 'fallback')
+  const job = queue.tool(agent, proposal, signal)
+  await flush()
+  const [{ id }] = queue.list(false, undefined, thread)
+  const status = await queue.review(id, async () => {
+    call.input.content = 'changed'
+
+    return { action: 'accept', content: { confirmation: 'tool' } }
+  }, signal, thread)
+  assert.equal(status, 'stale')
+  assert.equal((await job).reason, 'session_changed')
 })
 
 test('literal PR prose reaches the device unchanged and still needs a Bash decision', async t => {
@@ -1223,7 +1443,7 @@ test('receipt of an answer during a Git outage never grants a new preview', asyn
 test('history is bounded, newest first and read-only even for unanswered alerts', async t => {
   const { queue, agents: [agent], submit } = setup(t, { lifetime: 100 })
   await assert.rejects(reports(queue, Buffer.alloc(8)))
-  await assert.rejects(deviceApproval(queue, Buffer.from([31, 3])))
+  await assert.rejects(deviceApproval(queue, Buffer.from([31, 4])))
 
   for (let i = 0; i < 33; ++i) {
     agent.name = 'Session ' + i

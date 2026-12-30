@@ -7,7 +7,9 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { approvalLifetime, approvalQueue } from './approvals.mjs'
-import { notifyCodex, verifyBashOrigin } from './approval-notify.mjs'
+import { notifyCodex, verifyPermissionOrigin } from './approval-notify.mjs'
+import { isClaudePermission } from './tool-permission.mjs'
+import { localPrompts } from './local-prompts.mjs'
 import { deviceApproval, fitsDevice } from './device-approvals.mjs'
 import { verifyDevice } from './paired.mjs'
 import { bashNotice, diagnosticError, record, step, traceApproval } from './approval-diagnostics.mjs'
@@ -133,8 +135,10 @@ export async function waitForClaudeApproval(socket, queue, source, proposal, sig
 }
 
 export function supportsReview(request, action) {
-  if (action === 'bash') {
-    return request.bashReview === 2 && typeof request.threadId === 'string' && Boolean(request.threadId)
+  if (isClaudePermission(action)) {
+    const supported = action === 'bash' ? request.bashReview === 2 : request.toolReview === 1
+
+    return supported && typeof request.threadId === 'string' && Boolean(request.threadId)
   }
 
   if (action === 'approve focused') {
@@ -144,11 +148,11 @@ export function supportsReview(request, action) {
   return request.actionsVersion === 2 || !['delete', 'approve full'].includes(action)
 }
 
-async function serve(socket, queue, questions) {
+async function serve(socket, queue, questions, prompts) {
   const { read, send, signal } = channel(socket)
   const peer = await step('verify_client', () => identify(socket))
 
-  if (!peer || !['claude', 'codex', 'cardputer', 'question-hook', 'bash-hook'].includes(peer.role)) {
+  if (!peer || !['claude', 'codex', 'cardputer', 'question-hook', 'bash-hook', 'notice-hook'].includes(peer.role)) {
     record('client_role', 'rejected')
 
     return
@@ -156,7 +160,10 @@ async function serve(socket, queue, questions) {
 
   const request = await step('read_request', read)
 
-  if (peer.role === 'bash-hook' && request.op === 'bash_rejected') {
+  if (peer.role === 'notice-hook' && request.op === 'local_prompt') {
+    const status = await step('local_prompt', () => prompts.receive(request, peer.pid), value => value)
+    send({ result: { status } })
+  } else if (peer.role === 'bash-hook' && request.op === 'bash_rejected') {
     const notice = bashNotice(request.reason)
     record('bash_hook', notice?.reason ?? 'invalid_notice')
     send({ result: { status: 'recorded' } })
@@ -165,6 +172,10 @@ async function serve(socket, queue, questions) {
     const source = { sessionId: request.sessionId, cwd: request.cwd, pid: peer.pid }
     const result = await step('bash_permission', () => queue.bash(source, request.input, signal, request.agentId),
       r => r.status)
+    send({ result })
+  } else if (peer.role === 'bash-hook' && request.op === 'tool') {
+    const source = { sessionId: request.sessionId, cwd: request.cwd, pid: peer.pid }
+    const result = await step('tool_permission', () => queue.tool(source, request, signal), r => r.status)
     send({ result })
   } else if (request.op === 'scratch' && ['claude', 'codex'].includes(peer.role)) {
     const source = { agent: peer.role === 'codex' ? 1 : 0, sessionId: request.sessionId, cwd: request.cwd,
@@ -181,18 +192,20 @@ async function serve(socket, queue, questions) {
     const source = { sessionId: request.sessionId, cwd: request.cwd, turn: request.turn }
     const result = await step('codex_permission', () => queue.codex(source, request.input, signal), r => r.status)
     send({ result })
-  } else if (request.op === 'ask' && ['question-hook', 'codex'].includes(peer.role)) {
+  } else if ((request.op === 'ask' && ['question-hook', 'codex'].includes(peer.role)) ||
+      (request.op === 'ask_agent' && peer.role === 'question-hook' && request.agentId !== undefined)) {
     const source = {
       agent: peer.role === 'codex' ? 1 : 0, id: request.sessionId,
-      cwd: request.cwd, pid: peer.pid
+      cwd: request.cwd, pid: peer.pid, agentId: request.op === 'ask_agent' ? request.agentId : undefined
     }
+
     send({ result: await step('question', () => questions.ask(source, request.questions, signal), r => r.status) })
   } else if (peer.role === 'cardputer' && request.op === 'device' &&
       typeof request.body === 'string' && /^[a-f0-9]{2,48}$/.test(request.body) &&
       await verifyDevice('/approval', request.body, request.proof)) {
     const data = Buffer.from(request.body, 'hex')
     const op = ['list', 'preview', 'decision', 'question', 'choices', 'handoff', null, 'outcome',
-      'question_check', null, null, 'history', null, null, null, 'bash_page'][data[0] - 20]
+      'question_check', null, null, 'history', null, null, null, 'preview_page'][data[0] - 20]
     const question = [23, 24, 25, 28].includes(data[0])
     const reply = await step('device_' + (op ?? 'other'), () =>
       question ? questions.device(data) : deviceApproval(queue, data))
@@ -245,19 +258,20 @@ async function serve(socket, queue, questions) {
 export async function startApprovals(listAgents, questions, identifySession) {
   const queue = approvalQueue(listAgents, {
     fitsDevice, identifySession,
-    verifyOrigin: (request, threadId) => verifyBashOrigin(folder, request, threadId),
+    verifyOrigin: (request, threadId) => verifyPermissionOrigin(folder, request, threadId),
     notify: (available, request, setRoute) => notifyCodex(folder, available, request, setRoute)
   })
+  const prompts = localPrompts(identifySession, owner => queue.hasSession(owner.id) || questions.has(owner.key))
   const path = join(await directory(true), process.pid + '.sock')
   const server = createServer(socket => {
-    traceApproval('bridge', () => serve(socket, queue, questions))
+    traceApproval('bridge', () => serve(socket, queue, questions, prompts))
       .catch(() => socket.destroy()).finally(() => socket.end())
   })
   server.maxConnections = 36
   server.listen(path)
   await once(server, 'listening')
 
-  return { server, summary: queue.summary }
+  return { server, summary: queue.summary, prompts }
 }
 
 // A PID can be reassigned while a socket from an earlier Bridge is still on disk

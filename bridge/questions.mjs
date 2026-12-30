@@ -5,21 +5,30 @@ import { diagnostic, step } from './approval-diagnostics.mjs'
 const lifetime = 180_000
 const connectWait = 20_000
 const silence = 10_000
+const maxBody = 12032
 
 function printable(text, limit) {
   return typeof text === 'string' && text.length <= limit && text.trim() !== '' &&
     !/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u.test(text.replaceAll('\n', ''))
 }
 
+function validAgentId(id) {
+  return typeof id === 'string' && /^[\w.-]{1,128}$/.test(id)
+}
+
 // Reject incomplete prompts instead of silently dropping options or previews
-export function validQuestions(items) {
+export function validQuestions(items, claude = false) {
   if (!Array.isArray(items) || !items.length || items.length > 4 ||
       new Set(items.map(q => q?.question)).size !== items.length) {
     return false
   }
 
+  const optionKeys = claude ? ['label', 'description', 'preview'] : ['label', 'description']
+  // The Claude hook quotes unsupported glyphs and checks the entire encoded form before delivery
+  const text = claude ? value => typeof value === 'string' && value.length <= maxBody && value.trim() !== '' : printable
+
   return items.every(q => {
-    if (!printable(q?.question, 1024) || (q.header !== undefined && !printable(q.header, 80)) ||
+    if (!text(q?.question, 1024) || (q.header !== undefined && !text(q.header, 80)) ||
         (q.multiSelect !== undefined && typeof q.multiSelect !== 'boolean') ||
         Object.keys(q).some(k => !['header', 'question', 'options', 'multiSelect'].includes(k)) ||
         !Array.isArray(q.options) || q.options.length < 2 || q.options.length > 8 ||
@@ -27,10 +36,105 @@ export function validQuestions(items) {
       return false
     }
 
-    return q.options.every(o => printable(o?.label, 256) && !o.label.includes('\n') &&
-      (o.description === undefined || o.description === '' || printable(o.description, 768)) &&
-      Object.keys(o).every(k => ['label', 'description'].includes(k)))
+    return q.options.every(o => text(o?.label, 256) && (claude || !o.label.includes('\n')) &&
+      (o.description === undefined || o.description === '' || text(o.description, 768)) &&
+      (o.preview == null || (claude && typeof o.preview === 'string' && o.preview.length <= maxBody)) &&
+      Object.keys(o).every(k => optionKeys.includes(k)))
   })
+}
+
+// Claude joins selected labels with commas. Check all nonempty subsets in display order
+// before showing a choice that might be indistinguishable from another selection
+function ambiguous(q) {
+  if (!q.multiSelect || !q.options.some(o => o.label.includes(','))) {
+    return false
+  }
+
+  const keys = new Set()
+
+  for (let mask = 1; mask < 1 << q.options.length; mask++) {
+    const key = q.options.filter((_, index) => mask & (1 << index)).map(o => o.label)
+      .join(', ').split(',').map(part => part.trim()).join(',')
+
+    if (keys.has(key)) {
+      return true
+    }
+
+    keys.add(key)
+  }
+
+  return false
+}
+
+export async function claudeQuestion(event, call, signal, skip) {
+  if (event?.hook_event_name !== 'PreToolUse' || event.tool_name !== 'AskUserQuestion') {
+    return skip('unexpected_event')
+  }
+
+  const form = structuredClone(event.tool_input)
+  const agentId = event.agent_id
+
+  if (form && (Object.hasOwn(form, 'answers') || Object.hasOwn(form, 'annotations'))) {
+    return skip('existing_answers')
+  }
+
+  if (!validQuestions(form?.questions, true) || (agentId !== undefined && !validAgentId(agentId))) {
+    return skip('invalid_form')
+  }
+
+  if (form.questions.some(ambiguous)) {
+    return skip('ambiguous_options')
+  }
+
+  if (signal.aborted) {
+    return skip('cancelled')
+  }
+
+  const result = await call({
+    op: agentId ? 'ask_agent' : 'ask', sessionId: event.session_id, cwd: event.cwd, agentId,
+    questions: form.questions
+  }, signal)
+
+  if (signal.aborted || result?.status !== 'answered') {
+    return skip('bridge_fallback')
+  }
+
+  if (!Array.isArray(result.answers) || result.answers.length !== form.questions.length) {
+    return skip('invalid_reply')
+  }
+
+  const answers = []
+  const annotations = []
+
+  for (const [index, q] of form.questions.entries()) {
+    const reply = result.answers[index]
+    const selected = reply?.selected
+
+    if (reply?.question !== q.question || !Array.isArray(selected) || !selected.length ||
+        selected.length > (q.multiSelect ? q.options.length : 1)) {
+      return skip('invalid_reply')
+    }
+
+    const options = q.options.filter(o => selected.includes(o.label))
+
+    if (!isDeepStrictEqual(options.map(o => o.label), selected)) {
+      return skip('invalid_reply')
+    }
+
+    answers.push([q.question, selected.join(', ')])
+
+    if (options.length === 1 && options[0].preview) {
+      annotations.push([q.question, { preview: options[0].preview }])
+    }
+  }
+
+  const updatedInput = { ...form, answers: Object.fromEntries(answers) }
+
+  if (annotations.length) {
+    updatedInput.annotations = Object.fromEntries(annotations)
+  }
+
+  return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'allow', updatedInput } }
 }
 
 // Each field is NUL terminated. Escape unavailable glyphs without making a
@@ -44,15 +148,20 @@ function encode(value) {
   )) + '\0', 'latin1')
 }
 
-function render({ session, cwd, id }, questions) {
-  const fields = [encode(session), encode(cwd), encode(id)]
+function render({ session, cwd, id }, questions, agentId) {
+  const fields = [encode(agentId ? '[sub] ' + session : session), encode(cwd),
+    encode(agentId ? id + '\nSubagent ' + agentId : id)]
 
   for (const q of questions) {
+    const header = (agentId ? 'Subagent ' + agentId + '\n' : '') + (q.header || '')
     fields.push(Buffer.from([q.options.length, Number(Boolean(q.multiSelect))]),
-      encode(q.header || ''), encode(q.question))
+      encode(header), encode(q.question))
 
     for (const o of q.options) {
-      fields.push(encode(o.label), encode(o.description || ''))
+      // The ADV already pages the focused description as inert text
+      const description = o.description || ''
+      const preview = o.preview ? (description ? '\n' : '') + '[Preview]\n' + o.preview : ''
+      fields.push(encode(o.label), encode(description + preview))
     }
   }
 
@@ -165,10 +274,13 @@ export function questionQueue(identify, { now = () => performance.now(), timeout
   async function enqueue(source, questions, signal) {
     const start = now()
 
-    if (!validQuestions(questions)) {
+    if (!validQuestions(questions, source.agent === 0) ||
+        (source.agentId !== undefined && (source.agent !== 0 || !validAgentId(source.agentId)))) {
       return { status: 'fallback', reason: 'invalid_form' }
     }
 
+    questions = structuredClone(questions)
+    source = { ...source }
     let owner
 
     try {
@@ -194,9 +306,9 @@ export function questionQueue(identify, { now = () => performance.now(), timeout
       return { status: 'fallback', reason: 'queue_full' }
     }
 
-    const body = render(owner, questions)
+    const body = render(owner, questions, source.agentId)
 
-    if (body.length > 12032) {
+    if (body.length > maxBody) {
       return { status: 'fallback', reason: 'form_too_large' }
     }
 
@@ -283,5 +395,5 @@ export function questionQueue(identify, { now = () => performance.now(), timeout
     throw new Error('Invalid question frame')
   }
 
-  return { ask, poll, device }
+  return { ask, poll, device, has: key => pending.has(key) }
 }

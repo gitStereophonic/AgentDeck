@@ -6,7 +6,7 @@
 // Only the UI publishes receipts. The TLS worker reads one consistent word
 std::atomic<uint32_t> approvalReceipt{0};
 
-// ADQE keeps the ADQB sound receipt and adds paged Bash previews
+// ADQF keeps the ADQB sound receipt and adds Claude tool previews
 uint32_t approvalStatus() {
   constexpr uint32_t states[] = {5, 6, 7, 13, 14};
   const uint32_t receipt = approvalReceipt.load();
@@ -162,7 +162,7 @@ bool connect(WiFiClientSecure& client) {
 
 Phase fetchStatus(WiFiClientSecure& client, mbedtls_gcm_context& ctx, Snapshot& next, bool connected) {
   uint8_t aad[32], frame[1444];
-  uint8_t poll[5] = {34}; // ADQE includes the last approval alert receipt
+  uint8_t poll[5] = {36}; // ADQF includes the last approval alert receipt
 
   if (!connected) {
     phase.store(Phase::Connecting);

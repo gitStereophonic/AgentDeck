@@ -1,8 +1,9 @@
 import { recheckUnavailable } from './approvals.mjs'
+import { isClaudePermission } from './tool-permission.mjs'
 
 // This codec is used only by the verified Cardputer peer on the private socket
 const actions = ['', 'commit', 'push', 'merge', 'post', 'test', 'delete', 'approve full', 'bash', 'codex',
-  'approve focused', 'scratch']
+  'approve focused', 'scratch', 'tool']
 const outcomes = ['unknown', 'approved', 'declined', 'test-only', 'expired', 'stale', 'cancelled', 'waiting', 'checking']
 const reportStates = [...outcomes, 'handoff', 'fallback']
 const reportReasons = [
@@ -60,6 +61,9 @@ function render(view, paged = false) {
     const options = Object.keys(extra).length ? extra : undefined
     fields = Object.entries({ action, session, sessionId, cwd, blocked: view.blocked,
       command, agentId: view.agentId, description, timeout, run_in_background, options })
+  } else if (action === 'tool') {
+    fields = Object.entries({ action, tool: view.toolName, session, sessionId, cwd,
+      agentId: view.agentId, mcpServer: view.mcpServer, input: view.input })
   } else if (action === 'scratch') {
     const { agent, path, files, directories, links, bytes, dependencies, artifacts, changes, ...identity } = view.input
     fields = Object.entries({ action: 'delete', target, agent, session, path, cwd, changesCount: changes.length })
@@ -85,11 +89,11 @@ function render(view, paged = false) {
     c === 'Ё' ? 192 : c === 'ё' ? 193 : c.charCodeAt(0) - 1040 + 128
   )), 'latin1')
 
-  return body.length <= 12032 || (paged && action === 'bash') ? body : null
+  return body.length <= 12032 || (paged && isClaudePermission(action)) ? body : null
 }
 
 // Each part fits the existing ADV receive buffer. Offsets describe the intersection
-// of the highlighted command with this part, including chunks starting mid-line
+// of the highlighted command or tool with this part, including chunks starting mid-line
 const partSize = 9120
 
 function previewFrame(op, preview, index = 0) {
@@ -109,10 +113,10 @@ function previewFrame(op, preview, index = 0) {
   const count = Math.ceil(body.length / partSize)
   const start = index * partSize
   const chunk = body.subarray(start, start + partSize)
-  const command = body.indexOf('\ncommand "') + 1
-  const newline = body.indexOf(10, command)
+  const highlight = body.indexOf(preview.action === 'tool' ? '\ntool "' : '\ncommand "') + 1
+  const newline = body.indexOf(10, highlight)
 
-  if (!command || count < 2 || count > 65535 || !chunk.length) {
+  if (!highlight || count < 2 || count > 65535 || !chunk.length) {
     return frame(op, 0)
   }
 
@@ -120,23 +124,23 @@ function previewFrame(op, preview, index = 0) {
   const meta = Buffer.alloc(8)
   meta.writeUInt16LE(index)
   meta.writeUInt16LE(count, 2)
-  meta.writeUInt16LE(relative(command), 4)
+  meta.writeUInt16LE(relative(highlight), 4)
   meta.writeUInt16LE(relative(newline < 0 ? body.length : newline), 6)
 
-  return frame(op, 0x88, Buffer.concat([...header, meta, chunk]))
+  return frame(op, 0x80 | actions.indexOf(preview.action), Buffer.concat([...header, meta, chunk]))
 }
 
 export async function deviceApproval(queue, data) {
   const op = data[0]
 
   // A legacy ADV rejects the entire list if it sees an unfamiliar action
-  const version = data.length === 1 ? 1 : data.length === 2 && [2, 3, 4, 5, 6, 7].includes(data[1]) ? data[1] : 0
+  const version = data.length === 1 ? 1 : data.length === 2 && [2, 3, 4, 5, 6, 7, 8].includes(data[1]) ? data[1] : 0
 
   if (op === 20 && version) {
     const visible = queue.list(true).filter(item => {
       const code = actions.indexOf(item.action)
 
-      return code > 0 && code <= [0, 5, 7, 8, 9, 10, 11, 11][version]
+      return code > 0 && code <= [0, 5, 7, 8, 9, 10, 11, 11, 12][version]
     })
     const items = visible.map(({ id, session, action }) => {
       const item = Buffer.alloc(49)
@@ -155,7 +159,7 @@ export async function deviceApproval(queue, data) {
   }
 
   if (op === 35 && data.length === 19) {
-    return previewFrame(op, queue.bashPage(uuid(data.subarray(1, 17))), data.readUInt16LE(17))
+    return previewFrame(op, queue.previewPage(uuid(data.subarray(1, 17))), data.readUInt16LE(17))
   }
 
   if (op === 22 && data.length === 24) {
@@ -177,9 +181,10 @@ export async function deviceApproval(queue, data) {
     return frame(op, Math.max(0, outcomes.indexOf(status)))
   }
 
-  if (op === 31 && ((data.length === 2 && [1, 2].includes(data[1])) || data.length === 17)) {
+  if (op === 31 && ((data.length === 2 && [1, 2, 3].includes(data[1])) || data.length === 17)) {
     const rows = queue.reports(data.length === 17 ? uuid(data.subarray(1)) : undefined)
-      .filter(row => data.length === 17 || data[1] === 2 || row.action !== 'scratch')
+      .filter(row => data.length === 17 || (data[1] >= 3 || row.action !== 'tool') &&
+        (data[1] >= 2 || row.action !== 'scratch'))
 
     return frame(op, rows.length, Buffer.concat(rows.map(encodeReport)))
   }

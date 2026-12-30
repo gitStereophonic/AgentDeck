@@ -80,6 +80,9 @@ def identify(pid):
   if args == f'{node} {folder}/bash-hook.mjs':
     return {'role': 'bash-hook', 'pid': launcher}
 
+  if args == f'{node} {folder}/notice-hook.mjs':
+    return {'role': 'notice-hook', 'pid': launcher}
+
   if args == f'{node} bridge/server.mjs':
     cwd = query('/usr/sbin/lsof', '-a', '-p', str(pid), '-d', 'cwd', '-Fn')
 

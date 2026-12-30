@@ -69,6 +69,20 @@ struct Row {
   char project[18];
   char title[65];
   bool question;
+  uint8_t macPrompt;
+
+  const char* statusLabel(const char* fallback) const {
+    if (question) {
+      return "Question";
+    }
+
+    switch (macPrompt) {
+      case 1: return "Mac prompt";
+      case 2: return "Mac form";
+      case 3: return "Mac browser";
+      default: return fallback;
+    }
+  }
 } __attribute__((packed));
 
 constexpr int rowHeader = offsetof(Row, project);
@@ -79,6 +93,18 @@ struct Agent {
   int count, index;
   bool unavailable;
   int changed;
+
+  int macCount() const {
+    int prompts = 0;
+
+    for (int i = 0; i < count; i++) {
+      if (rows[i].macPrompt) {
+        prompts++;
+      }
+    }
+
+    return prompts;
+  }
 
   void load(const uint8_t*& next, int n, int stride, int projectSize) {
     uint8_t key[8];
@@ -96,8 +122,10 @@ struct Agent {
     for (int i = 0; i < count; i++) {
       Row& row = rows[i];
       memcpy(&row, next, rowHeader + projectSize);
-      row.question = (uint8_t(row.inputMode) & 128) != 0;
-      row.inputMode = InputMode(uint8_t(row.inputMode) & 127);
+      const uint8_t flags = uint8_t(row.inputMode);
+      row.question = (flags & 128) != 0;
+      row.macPrompt = !row.question && row.state == 2 ? (flags >> 5) & 3 : 0;
+      row.inputMode = InputMode(flags & 31);
 
       if (row.question) {
         row.state = row.pose = 2;
@@ -179,7 +207,7 @@ bool loadSessions(const uint8_t* data, int length) {
 namespace LocalPoll {
 constexpr uint32_t interval = 1250, retry = 1800, maxAge = 4600;
 struct Probe {
-  uint8_t bytes[36] = {'A','D','Q','E'};
+  uint8_t bytes[36] = {'A','D','Q','F'};
   uint32_t sent;
 };
 
@@ -880,7 +908,7 @@ void draw() {
 
       character(i,x,pose);
       const char* label = !linked ? "Offline" : a.unavailable ? "Unavailable" :
-        valid && row.question ? "Question" : valid ? poses[pose] : "No session";
+        valid ? row.statusLabel(poses[pose]) : "No session";
       text(label,detail ? 120 : x,valid && !detail ? 102 : 93,
            pose == 2 || pose == 5 ? TFT_YELLOW : pose == 6 ? 0xfbae : TFT_WHITE);
 
@@ -932,8 +960,21 @@ void draw() {
 
     const int questions = linked ? Questions::count() : 0;
     const int approvals = linked && Alerts::approvals.count <= 16 ? Alerts::approvals.count : 0;
+    const int mac = linked ? agents[Alerts::Claude].macCount() : 0;
 
-    if (questions) {
+    if (mac) {
+      String hint = String("L Check Mac ") + mac;
+
+      if (questions) {
+        hint += String("   Fn+Q ") + questions;
+      }
+
+      if (approvals) {
+        hint += String("   Fn+A ") + approvals;
+      }
+
+      text(hint, 120, 120, TFT_YELLOW);
+    } else if (questions) {
       String hint = String("Fn+Q Questions ") + questions;
 
       if (approvals) {

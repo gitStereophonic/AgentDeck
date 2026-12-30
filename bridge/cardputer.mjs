@@ -6,6 +6,7 @@ import { networkInterfaces } from 'node:os'
 import { controlServer } from './device-control.mjs'
 import { deviceProof } from './paired.mjs'
 import { offeredVersion } from './ota.mjs'
+import { promptFlags } from './local-prompts.mjs'
 
 const key = await readFile(new URL('../firmware/.agentdeck/key', import.meta.url))
 const address = process.argv[2]
@@ -63,7 +64,7 @@ function putContext(packet, offset, context) {
   }
 }
 
-function pack(lists, version, questions, extra) {
+function pack(lists, version, questions, extra, capability) {
   const count = lists.reduce((sum, list) => sum + Math.min(20, list?.length || 0), 0)
   const modes = ['ADQ7', 'ADQ8', 'ADQ9'].includes(version)
   const context = modes || version === 'ADQ6'
@@ -101,8 +102,8 @@ function pack(lists, version, questions, extra) {
         packet[offset + 28] = inputModes.get(row.inputMode) ?? 0
       }
 
-      if (questions?.has(row.key)) {
-        packet[offset + 28] |= 128
+      if (questions) {
+        packet[offset + 28] |= promptFlags(row, questions.has(row.key), index === 0 ? capability : '')
       }
 
       putLabel(packet, offset + header, projectSize, row.project)
@@ -121,7 +122,7 @@ function localPeer(ip) {
 
 async function sessions(version = 'ADQ4', receipt) {
   const headers = { 'X-AgentDeck': '1' }
-  const capability = version === 'ADQE' ? 'v7:' : version === 'ADQD' ? 'v6:' : version === 'ADQC' ? 'v5:' : ''
+  const capability = { ADQC: 'v5:', ADQD: 'v6:', ADQE: 'v7:', ADQF: 'v8:' }[version] ?? ''
   const extra = capability || version === 'ADQB' ? 4 : 0
   const choices = version === 'ADQA' || extra !== 0
 
@@ -151,7 +152,7 @@ async function sessions(version = 'ADQ4', receipt) {
   }
 
   const questions = choices ? new Set(response.headers.get('X-AgentDeck-Questions')?.split(',')) : null
-  const payload = pack(await response.json(), version, questions, extra)
+  const payload = pack(await response.json(), version, questions, extra, capability)
 
   if (['ADQ5', 'ADQ6', 'ADQ7', 'ADQ8', 'ADQ9'].includes(version)) {
     const trailer = Buffer.alloc(version === 'ADQ9' ? 12 + extra : version === 'ADQ8' ? 10 : 4)
@@ -183,9 +184,9 @@ async function sessions(version = 'ADQ4', receipt) {
 socket.on('message', async (request, peer) => {
   const version = request.toString('latin1', 0, 4)
 
-  const extended = ['ADQB', 'ADQC', 'ADQD', 'ADQE'].includes(version)
+  const extended = ['ADQB', 'ADQC', 'ADQD', 'ADQE', 'ADQF'].includes(version)
 
-  if (request.length !== (extended ? 36 : 32) || !/^ADQ[2-9ABCDE]$/.test(version) ||
+  if (request.length !== (extended ? 36 : 32) || !/^ADQ[2-9ABCDEF]$/.test(version) ||
       performance.now() - last < 500 || !localPeer(peer.address)) {
     return
   }

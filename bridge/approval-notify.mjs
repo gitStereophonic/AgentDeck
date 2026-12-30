@@ -7,6 +7,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { promisify } from 'node:util'
 import { setTimeout as delay } from 'node:timers/promises'
 import { approvalOrigin } from './approval-origin.mjs'
+import { isClaudePermission } from './tool-permission.mjs'
 import { projectTrust } from './approval-trust.mjs'
 import { record, step } from './approval-diagnostics.mjs'
 
@@ -120,7 +121,7 @@ async function originTarget(folder, request, available) {
   return { threadId, cwd: thread.cwd }
 }
 
-export async function verifyBashOrigin(folder, request, threadId) {
+export async function verifyPermissionOrigin(folder, request, threadId) {
   const config = await destination(folder)
   const thread = threadInfo(threadId)
 
@@ -148,13 +149,13 @@ export async function notifyCodex(folder, available, request, setRoute) {
     return
   }
 
-  const bash = request?.proposal?.action === 'bash'
-  const direct = settings.routeToOrigin && origin && (bash || origin.threadId !== settings.threadId) &&
+  const permission = isClaudePermission(request?.proposal?.action)
+  const direct = settings.routeToOrigin && origin && (permission || origin.threadId !== settings.threadId) &&
     threadInfo(origin.threadId)?.cwd === origin.cwd
 
-  // A Bash permission is private to the initiating turn, even with a shared inbox configured
-  if (bash && !direct) {
-    record('bash_route', 'no_origin')
+  // Native permissions are private to the initiating turn, even with a shared inbox configured
+  if (permission && !direct) {
+    record(request.proposal.action + '_route', 'no_origin')
 
     return
   }
@@ -201,9 +202,11 @@ export async function notifyCodex(folder, available, request, setRoute) {
   }
 
   // An ambiguous queue result may already have posted. Never send a second message
+  const instruction = permission
+    ? ' и покажи только сессию, каталог и инструмент перед review. Полные аргументы только в форме'
+    : ' и покажи предложение перед review'
   const notice = direct
-    ? 'AgentDeck · Проверь запрос Claude через agentdeck_approvals.pending по ID ' + request.id +
-      ' и покажи предложение перед review'
+    ? 'AgentDeck · Проверь запрос Claude через agentdeck_approvals.pending по ID ' + request.id + instruction
     : message
   // The shared chat may list requests before the CLI exits. The origin has the ID
   if (!direct) {

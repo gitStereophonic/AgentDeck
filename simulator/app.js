@@ -19,6 +19,10 @@ const mode = $('#mode')
 const caption = $('.caption span:last-child')
 
 function displayState(agent) {
+  if (!live && agent.macPrompt) {
+    return agent.macPrompt
+  }
+
   return live ? activityLabels[agent.activity] || agent.label : states[agent.state]
 }
 
@@ -1258,6 +1262,8 @@ function report() {
   const blocked = asleep || !!panel || diagnostics || !!reviewDemo
   $('#scratchButton').hidden = localBridge || !!wifi || !!preview
   $('#bashButton').hidden = $('#scratchButton').hidden
+  $('#toolButton').hidden = $('#scratchButton').hidden
+  $('#macButton').hidden = $('#scratchButton').hidden
   $('#scratchControls').hidden = asleep || !reviewDemo
 
   for (const key of ['ArrowUp', 'ArrowDown', 'Backspace']) {
@@ -1315,7 +1321,7 @@ function report() {
       const { read, page, result } = reviewDemo
       caption.textContent = 'FN+A · ДЕМО'
       $('output').textContent = reviewDemo.chunks
-        ? 'Демо без запуска команд. ← → страницы, ↑ ↓ части, Del возвращает к сводке'
+        ? 'Демо без вызова инструментов. ← → страницы, ↑ ↓ части, Del возвращает к сводке'
         : 'Учебный пример. Решение не отправляется, файлы не удаляются'
       $('#scratchControls [data-key="y"]').disabled = !!result || !!page || !read
       $('#scratchControls [data-key="n"]').disabled = !!result || !!page
@@ -1394,7 +1400,7 @@ function report() {
 
   $('output').dataset.status = agent.status || ''
   $('output').dataset.activity = agent.activity || ''
-  $('output').textContent = !live && agent.state === 2
+  $('output').textContent = !live && agent.state === 2 && !agent.macPrompt
     ? agent.name + ' · Запустить тесты?  Y — да, N — нет'
     : [agent.name, agent.sessionName, agent.project, agent.activity && agent.label !== displayState(agent) && agent.label,
       displayState(agent), !live && contextInfo(agent.context)].filter(Boolean).join(' · ')
@@ -1403,6 +1409,7 @@ function report() {
 
 function change(state) {
   const agent = agents[selected]
+  agent.macPrompt = null
 
   if (!live && agent.state !== state && (state === 2 || state === 3)) {
     alertAgent(selected)
@@ -1937,30 +1944,44 @@ function drawWifi() {
 }
 
 // Offline example only, with no identifiers or tickets from the live queue
-function bashDemo() {
-  const files = Array.from({ length: 660 }, (_, i) => 'src/module-' + String(i + 1).padStart(4, '0') + '/app.js')
-  const command = 'git diff --stat -- ' + files.join(' ')
-  const body = 'action "bash"\nsession "Example"\ncwd "/demo"\ncommand ' + JSON.stringify(command)
+function invocationDemo(tool) {
+  const header = ['session "Example"', 'cwd "/demo"']
+  let summary, body
+
+  if (tool) {
+    const name = 'tool "Write"'
+    const input = { file_path: '/demo/report.md', content: 'Example report\n' +
+      Array.from({ length: 600 }, (_, i) => 'Sample item ' + (i + 1)).join('\n') }
+    const args = 'input ' + JSON.stringify(input)
+    summary = [name, ...header, ...(args.slice(0, 187) + '...').match(/.{1,38}/g)]
+    body = ['action "tool"', name, ...header, args].join('\n')
+  } else {
+    const files = Array.from({ length: 660 }, (_, i) => 'src/module-' + String(i + 1).padStart(4, '0') + '/app.js')
+    const command = 'git diff --stat -- ' + files.join(' ')
+    summary = [...header, ...('command "' + command.slice(0, 215) + '...').match(/.{1,38}/g)]
+    body = ['action "bash"', ...header, 'command ' + JSON.stringify(command)].join('\n')
+  }
+
   const chunks = body.match(/[\s\S]{1,9120}/g).map(chunk => {
     const lines = chunk.split('\n').flatMap(line => line.match(/.{1,38}/g) || [''])
 
     return Array.from({ length: Math.ceil(lines.length / 8) }, (_, i) => lines.slice(i * 8, i * 8 + 8))
   })
 
-  return { page: 0, index: 0, read: true, result: '', chunks, command }
+  return { page: 0, index: 0, read: true, result: '', chunks, tool, summary }
 }
 
-function drawBashDemo() {
-  const { index, page, chunks, result, command } = reviewDemo
-  const title = 'DEMO / Bash  ' + (index + 1) + '/' + chunks.length
-  const summary = ['session "Example"', 'cwd "/demo"', ...('command "' + command.slice(0, 215) + '...').match(/.{1,38}/g)]
-  const lines = result ? [result, 'No command executed'] : page ? chunks[index][page - 1] : summary
+function drawInvocationDemo() {
+  const { index, page, chunks, result, tool, summary } = reviewDemo
+  const title = (tool ? 'DEMO / Tool  ' : 'DEMO / Bash  ') + (index + 1) + '/' + chunks.length
+  const lines = result ? [result, tool ? 'No file written' : 'No command executed'] :
+    page ? chunks[index][page - 1] : summary
   box(0, 0, 240, 135, '#0b243d')
   box(0, 0, 240, 20, page ? '#185c96' : '#9a2538')
   text(title, 7, 14, '#fff', 10, 'left')
   text(result ? 'Result' : page ? page + '/' + chunks[index].length : 'Brief', 230, 14, '#fff', 10, 'right')
   lines.forEach((line, i) => {
-    const highlight = !result && (index || page > 1 || i >= (page ? 3 : 2))
+    const highlight = !result && (tool ? line.startsWith('tool "') : index || page > 1 || i >= (page ? 3 : 2))
     text(line, 5, 31 + i * 11, highlight ? '#ffdf85' : '#fff', 10, 'left')
   })
   box(0, 117, 240, 18, '#214466')
@@ -1968,7 +1989,7 @@ function drawBashDemo() {
   text(result ? 'Esc  Exit demo' : hint, 120, 130, '#fff')
 }
 
-function bashDemoKey(key) {
+function invocationDemoKey(key) {
   const d = reviewDemo
   const last = d.chunks[d.index].length
 
@@ -2004,7 +2025,7 @@ function bashDemoKey(key) {
 
 function drawReviewDemo() {
   if (reviewDemo.chunks) {
-    return drawBashDemo()
+    return drawInvocationDemo()
   }
 
   const { page, read, result } = reviewDemo
@@ -2036,9 +2057,9 @@ function reviewKey(key) {
   if (key === 'Escape') {
     reviewDemo = null
   } else if (!reviewDemo) {
-    reviewDemo = key === 'bash' ? bashDemo() : { page: 0, read: false, result: '' }
+    reviewDemo = key === 'scratch' ? { page: 0, read: false, result: '' } : invocationDemo(key === 'tool')
   } else if (reviewDemo.chunks && !reviewDemo.result) {
-    bashDemoKey(key)
+    invocationDemoKey(key)
   } else if (!reviewDemo.result) {
     if (key === 'Enter' || (key === '/' && reviewDemo.page === 1)) {
       reviewDemo.page = (reviewDemo.page + 1) % 3
@@ -2058,7 +2079,7 @@ function press(key) {
     return
   }
 
-  if (reviewDemo || (!localBridge && (key === 'scratch' || key === 'bash') && !diagnostics && !panel &&
+  if (reviewDemo || (!localBridge && ['scratch', 'bash', 'tool'].includes(key) && !diagnostics && !panel &&
       !wifi && !inbox && !sessionMenu && !preview)) {
     reviewKey(key)
 
@@ -2105,7 +2126,20 @@ function press(key) {
 
   const agent = agents[selected]
   const command = profiles[agent.name][key]
-  const testReply = !preview && !live && agent.state === 2 && ['y', 'n'].includes(key)
+
+  if (!localBridge && key === 'mac' && !preview) {
+    const labels = ['Mac prompt', 'Mac form', 'Mac browser']
+    const row = agents[0]
+    selected = 0
+    gitOpen = false
+    row.macPrompt = labels[(labels.indexOf(row.macPrompt) + 1) % labels.length]
+    row.state = 2
+    report()
+
+    return
+  }
+
+  const testReply = !preview && !live && agent.state === 2 && !agent.macPrompt && ['y', 'n'].includes(key)
 
   if (key === 'e' || key === 'v') {
     openComposer()
@@ -2756,7 +2790,9 @@ function draw() {
 
   box(0, 117, 240, 18, '#222b46')
   const hint = detail ? 'F Git   Esc назад   L сессии   H связь' : 'L чаты  F Git  I вход  K меню  H связь'
-  text(!live && agent.state === 2 ? 'Тесты?   Y да    N нет' : hint, 120, 130, '#d3dbfb', 10)
+  const mac = !live && demoChats[0].filter(row => row.macPrompt).length
+  const test = !live && agent.state === 2 && !agent.macPrompt
+  text(mac ? 'L Check Mac ' + mac : test ? 'Тесты?   Y да    N нет' : hint, 120, 130, mac ? '#ffe574' : '#d3dbfb', 10)
 }
 
 mode.hidden = !live
