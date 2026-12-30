@@ -192,6 +192,12 @@ node firmware/slot-check/check.mjs
 4. Compare the fingerprint on **B valid - utility ready** with the original. **U → D → Right** repeats the check against flash, the signed description and the card. The prefix disappears when the check expires. Use **R** to refresh. Versions before v1.33 omit the fingerprint
 5. Launch the installed utility again from M5Launcher and compare the screen with step 3. Return to B and recheck its boot state. Stop on any mismatch. The short prefix is a visual aid only. The firmware checks the complete digest
 
+For a second build, use a distinct name such as `SlotCheck2.bin` when saving, signing and copying the utility. Keep the original file and its signed description. Install only after checking the target as in step 2
+
+SlotCheck sets the four ADV microSD pins to inputs with internal pulls before starting the display. It checks that CS is high before changing the other pins. The line below the fingerprint shows a single sample after image verification. Expected idle levels are **CS1 CLK0 MOSI1 MISO1**. A yellow line or **SD pin setup failed** calls for inspection. **SLOT A OK** only checks the image in A. SlotCheck does not mount the card or send SD commands
+
+To test the handoff, open SD in M5Launcher, launch SlotCheck and record the pin levels. Keep power connected and use RST to reenter M5Launcher. Check that SD opens again before launching AgentDeck B. Repeat with the same power source and B in place of SlotCheck, waiting for transfers and any OTA cycle to finish before RST
+
 ### Recover microSD after switching apps (v1.34)
 
 If SdFat times out on CMD0, the SD worker tries a separate reset before its next mount. It clocks the deselected card, waits for the card to release the bus and sends CMD0 at 400 kHz. If the card stays silent or rejects the command, the worker releases the bus and tries once at 100 kHz. A busy card waits for the next scheduled retry. Normal initialization at 200 kHz, card identity, filesystem and journal checks still apply
