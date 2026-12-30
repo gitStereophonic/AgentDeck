@@ -3,7 +3,7 @@ import { realpath, stat } from 'node:fs/promises'
 import { isDeepStrictEqual } from 'node:util'
 import { acceptsWorktree, approvalGit, approvalGitFailure, validFocus } from './git.mjs'
 import { alertToken, approvalAlert } from './approval-alerts.mjs'
-import { bashInput, inspectBash } from './bash-permission.mjs'
+import { bashInput, codexShellText, inspectBash } from './bash-permission.mjs'
 import { projectTrust } from './approval-trust.mjs'
 import { scratchRegistry, scratchRequests } from './approval-scratch.mjs'
 import { diagnostic, diagnosticError, record, step } from './approval-diagnostics.mjs'
@@ -89,8 +89,27 @@ export function codexInput(input) {
 
   return !Object.keys(extra).length && printable(workdir, 512) && workdir.startsWith('/') &&
     printable(description, 512) && printable(command, 4000, true) &&
-    bashInput({ command, description }, { allowJsonHeader: false }) &&
-    bashInput({ command: workdir }, { allowJsonHeader: false })
+    codexShellText(command, description) && codexShellText(workdir)
+}
+
+// Keep the full snapshot in the local MCP process for the form comparison only
+export function pendingProposal(view) {
+  if (view.action !== 'bash') {
+    return view
+  }
+
+  const { id, expires, session, sessionId, cwd, action, blocked } = view
+
+  return { id, expires, session, sessionId, cwd, action, blocked, privatePreview: true,
+    next: 'One Claude Bash invocation. Show this scope only. Full arguments appear in the human review form.' }
+}
+
+export function bashDetails(view) {
+  const input = JSON.stringify(view.input).replace(/[^\x20-\x7eА-Яа-яЁё]/g, c =>
+    '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'))
+
+  return ['Однократный запуск Bash в Claude Code', 'Точные параметры в формате JSON', input,
+    view.blocked ? 'Запуск заблокирован · ' + view.blocked : 'Это отдельное решение о запуске команды']
 }
 
 async function directoryIdentity(path) {
@@ -105,7 +124,7 @@ async function directoryIdentity(path) {
 
 export function approvalQueue(listAgents, {
   lifetime = approvalLifetime, git = approvalGit, notify, fitsDevice = () => true,
-  identifySession, trust = projectTrust, directory = directoryIdentity,
+  identifySession, verifyOrigin, trust = projectTrust, directory = directoryIdentity,
   registry = scratchRegistry({ identifySession, trust })
 } = {}) {
   const scratch = scratchRequests(registry, enqueue)
@@ -117,6 +136,7 @@ export function approvalQueue(listAgents, {
   let token = 0
   let deviceUntil = 0
   let bashUntil = 0
+  let pagedUntil = 0
   let codexUntil = 0
   let focusedUntil = 0
   let scratchUntil = 0
@@ -157,6 +177,7 @@ export function approvalQueue(listAgents, {
       delete entry.ticket
     }
 
+    delete entry.previewBody
     entry.alert.close()
     entry.alert = null
   }
@@ -220,6 +241,7 @@ export function approvalQueue(listAgents, {
     }
 
     let checkout = null
+    let blocked
 
     if (proposal.action === 'bash') {
       const { reason, registration } = await inspectBash(proposal.input, cwd)
@@ -227,7 +249,7 @@ export function approvalQueue(listAgents, {
       if (reason) {
         record('bash_route', reason)
 
-        return { error: rechecking ? 'scope_changed' : 'fallback' }
+        blocked = reason
       }
 
       if (registration) {
@@ -248,10 +270,14 @@ export function approvalQueue(listAgents, {
 
     const view = { ...proposal, session: name || 'Claude', sessionId, cwd, checkout }
 
+    if (blocked) {
+      view.blocked = blocked
+    }
+
     const serialized = JSON.stringify(view)
     const largeDiff = ['merge', 'approve full', 'approve focused'].includes(proposal.action)
 
-    // Bash is device-only and must fit the complete encoded preview in fitsDevice
+    // ADV checks the entire encoded preview
     if (!printable(view.session, 256) || (!largeDiff && proposal.action !== 'bash' && serialized.length > 8000)) {
       return { error: 'invalid_preview' }
     }
@@ -309,14 +335,22 @@ export function approvalQueue(listAgents, {
   }
 
   // Only the authenticated PermissionRequest hook can enter this path
-  function bash(source, input, signal) {
-    if (performance.now() >= bashUntil) {
-      record('bash_route', 'adv_unavailable')
-
-      return { status: 'fallback' }
+  function bash(source, input, signal, agentId) {
+    if (!bashInput(input) || (agentId !== undefined && (typeof agentId !== 'string' || !agentId))) {
+      return { status: 'invalid_input' }
     }
 
-    return enqueue(source, { action: 'bash', input: structuredClone(input) }, signal, true)
+    if (performance.now() >= bashUntil) {
+      record('bash_route', 'adv_unavailable')
+    }
+
+    const proposal = { action: 'bash', input: structuredClone(input) }
+
+    if (agentId !== undefined) {
+      proposal.agentId = agentId
+    }
+
+    return enqueue(source, proposal, signal, false)
   }
 
   // A Codex decision belongs only to the original live tool call
@@ -333,9 +367,16 @@ export function approvalQueue(listAgents, {
   }
 
   function sendToMac(entry) {
-    entry.route = notify ? null : 'shared'
+    const bash = entry.proposal.action === 'bash'
+    entry.route = null
 
     if (!notify) {
+      if (bash) {
+        finish(entry, 'fallback')
+      } else {
+        entry.route = 'shared'
+      }
+
       return
     }
 
@@ -344,7 +385,13 @@ export function approvalQueue(listAgents, {
     // Origin matching uses the original Claude call time, even after a late handoff
     const { id, source, proposal, created, expires } = entry
     const setRoute = (direct, threadId, provisional = false) => {
-      if (entry.route === null) {
+      if (entry.route === null && pending.has(id)) {
+        if (bash && (!direct || !threadId || !verifyOrigin)) {
+          finish(entry, 'fallback')
+
+          return
+        }
+
         entry.originThread = direct ? threadId : undefined
 
         if (!provisional) {
@@ -355,7 +402,7 @@ export function approvalQueue(listAgents, {
 
     step('notify', () => notify(available, { id, source, proposal, created, expires }, setRoute)).catch(() => {
       if (available()) {
-        record('route', entry.route === 'direct' ? 'check_origin' : 'check_shared')
+        record('route', bash || entry.route === 'direct' ? 'check_origin' : 'check_shared')
       }
     }).finally(() => setRoute(false))
   }
@@ -383,6 +430,10 @@ export function approvalQueue(listAgents, {
   }
 
   function remainingConnection(entry) {
+    if (entry.paged) {
+      return pagedUntil - performance.now()
+    }
+
     if (entry.proposal.action === 'scratch') {
       return scratchUntil - performance.now()
     }
@@ -395,7 +446,7 @@ export function approvalQueue(listAgents, {
       return codexUntil - performance.now()
     }
 
-    return (entry.deviceOnly ? bashUntil : deviceUntil) - performance.now()
+    return (entry.proposal.action === 'bash' ? bashUntil : deviceUntil) - performance.now()
   }
 
   function watchConnection(entry) {
@@ -454,7 +505,7 @@ export function approvalQueue(listAgents, {
       return { status: 'queue_full' }
     }
 
-    const ttl = deviceOnly && proposal.action !== 'scratch' ? Math.min(lifetime, 120_000) : lifetime
+    const ttl = ['bash', 'codex'].includes(proposal.action) ? Math.min(lifetime, 120_000) : lifetime
 
     return new Promise(resolve => {
       const created = Date.now()
@@ -470,7 +521,10 @@ export function approvalQueue(listAgents, {
 
       const connected = remainingConnection(entry) > 0
 
-      if (connected && fitsDevice(entry.view)) {
+      const fits = connected && fitsDevice(entry.view)
+      entry.paged = connected && !fits && proposal.action === 'bash' && performance.now() < pagedUntil
+
+      if (fits || entry.paged) {
         entry.alert = approvalAlert()
         generation = (generation + 1) & 255
         token = alertToken(token)
@@ -489,13 +543,17 @@ export function approvalQueue(listAgents, {
     })
   }
 
+  function canReview(entry, threadId) {
+    return entry.proposal.action !== 'bash' || (Boolean(threadId) && entry.originThread === threadId)
+  }
+
   function list(device = false, id, threadId) {
     const visible = entry => entry.route === 'shared' ||
       (typeof threadId === 'string' && entry.originThread === threadId)
 
     return [...pending.values()].filter(entry =>
       !entry.deciding && entry.expires > Date.now() &&
-      (device ? entry.alert : !entry.alert && !entry.reviewing &&
+      (device ? entry.alert : !entry.alert && !entry.reviewing && canReview(entry, threadId) &&
         (id === undefined ? visible(entry) : entry.id === id)))
       .map(entry => {
         const { expires, view } = entry
@@ -533,7 +591,7 @@ export function approvalQueue(listAgents, {
     }
   }
 
-  function summary(receipt, supportsFocused = false, supportsScratch = false) {
+  function summary(receipt, supportsFocused = false, supportsScratch = false, supportsPages = false) {
     // A final recheck still needs the Bridge even after the buttons disappear
     const active = [...pending.values()].filter(e => e.expires > Date.now())
 
@@ -554,6 +612,7 @@ export function approvalQueue(listAgents, {
     focusedUntil = supportsFocused ? deviceUntil : 0
     scratchUntil = supportsScratch && state >= 0 ? deviceUntil : 0
     bashUntil = state >= 0 || receipt >>> 31 ? deviceUntil : 0
+    pagedUntil = supportsPages && state >= 0 ? deviceUntil : 0
 
     if (state >= 0) {
       receipt = (receipt & 0x0fffffff) | (state << 28)
@@ -582,6 +641,16 @@ export function approvalQueue(listAgents, {
   }
 
   async function recheck(entry) {
+    if (entry.proposal.action === 'bash' && !entry.alert) {
+      const { source, proposal, created, originThread } = entry
+      const current = await step('bash_origin', () => verifyOrigin({ source, proposal, created }, originThread))
+        .catch(() => false)
+
+      if (!current) {
+        return 'session_changed'
+      }
+    }
+
     const now = await step('recheck', () => snapshot(entry.source, entry.proposal, true, entry.signal),
       item => item.error ?? 'ok')
       .catch(() => ({ error: 'sessions_unavailable' }))
@@ -590,7 +659,8 @@ export function approvalQueue(listAgents, {
       return 'expired'
     }
 
-    if (entry.deviceOnly && (entry.signal.aborted || remainingConnection(entry) <= 0)) {
+    if ((entry.deviceOnly || (entry.alert && entry.proposal.action === 'bash')) &&
+        (entry.signal.aborted || remainingConnection(entry) <= 0)) {
       return 'device_unavailable'
     }
 
@@ -626,6 +696,10 @@ export function approvalQueue(listAgents, {
 
     if (word !== entry.proposal.action) {
       return finish(entry, word === 'decline' ? 'declined' : 'cancelled')
+    }
+
+    if (entry.view.blocked) {
+      return finish(entry, 'stale', 'scope_changed')
     }
 
     const reason = await recheck(entry)
@@ -681,7 +755,7 @@ export function approvalQueue(listAgents, {
       return null
     }
 
-    const body = render(structuredClone(entry.view))
+    const body = render(structuredClone(entry.view), entry.paged)
 
     if (!body) {
       handoff(entry, 'adv_preview_too_large')
@@ -698,7 +772,23 @@ export function approvalQueue(listAgents, {
     entry.retryReason = undefined
     entry.needsPreview = false
 
-    return { ticket: entry.ticket, action: entry.proposal.action, expires: entry.expires, body }
+    if (entry.paged) {
+      entry.previewBody = body
+    }
+
+    return { ticket: entry.ticket, action: entry.proposal.action, expires: entry.expires, body, paged: entry.paged }
+  }
+
+  // Read only the existing preview. Paging cannot issue a ticket or extend its lifetime
+  function bashPage(ticket) {
+    const entry = [...pending.values()].find(item => item.ticket === ticket)
+
+    if (!entry?.paged || !entry.alert || entry.deciding || entry.needsPreview || entry.signal.aborted ||
+        !entry.previewBody || remainingConnection(entry) <= 0 || Date.now() >= entry.expires) {
+      return null
+    }
+
+    return { ticket, expires: entry.expires, body: entry.previewBody, paged: true }
   }
 
   function answer(ticket, word, asyncCheck = false) {
@@ -756,10 +846,10 @@ export function approvalQueue(listAgents, {
     }
   }
 
-  async function review(id, ask, signal) {
+  async function review(id, ask, signal, threadId) {
     const entry = pending.get(id)
 
-    if (entry?.alert) {
+    if (entry && (entry.alert || !canReview(entry, threadId))) {
       return 'unavailable'
     }
 
@@ -769,6 +859,10 @@ export function approvalQueue(listAgents, {
 
     if (!entry || entry.deciding || signal.aborted) {
       return 'unavailable'
+    }
+
+    if (entry.proposal.action === 'bash') {
+      opened(id, threadId)
     }
 
     entry.reviewing = true
@@ -833,6 +927,6 @@ export function approvalQueue(listAgents, {
     }
   }
 
-  return { request, scratch: scratch.request, bash, codex, list, noticeState, opened, review, summary,
+  return { request, scratch: scratch.request, bash, bashPage, codex, list, noticeState, opened, review, summary,
     preview, answer, outcome, reports }
 }
