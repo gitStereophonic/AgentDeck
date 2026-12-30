@@ -6,6 +6,7 @@ import { networkInterfaces } from 'node:os'
 import { controlServer } from './device-control.mjs'
 import { deviceProof } from './paired.mjs'
 import { offeredVersion } from './ota.mjs'
+import { promptFlags } from './local-prompts.mjs'
 
 const key = await readFile(new URL('../firmware/.agentdeck/key', import.meta.url))
 const address = process.argv[2]
@@ -63,7 +64,7 @@ function putContext(packet, offset, context) {
   }
 }
 
-function pack(lists, version, questions, extra) {
+function pack(lists, version, questions, extra, capability) {
   const count = lists.reduce((sum, list) => sum + Math.min(20, list?.length || 0), 0)
   const modes = ['ADQ7', 'ADQ8', 'ADQ9'].includes(version)
   const context = modes || version === 'ADQ6'
@@ -101,8 +102,8 @@ function pack(lists, version, questions, extra) {
         packet[offset + 28] = inputModes.get(row.inputMode) ?? 0
       }
 
-      if (questions?.has(row.key)) {
-        packet[offset + 28] |= 128
+      if (questions) {
+        packet[offset + 28] |= promptFlags(row, questions.has(row.key), index === 0 ? capability : '')
       }
 
       putLabel(packet, offset + header, projectSize, row.project)
@@ -151,7 +152,7 @@ async function sessions(version = 'ADQ4', receipt) {
   }
 
   const questions = choices ? new Set(response.headers.get('X-AgentDeck-Questions')?.split(',')) : null
-  const payload = pack(await response.json(), version, questions, extra)
+  const payload = pack(await response.json(), version, questions, extra, capability)
 
   if (['ADQ5', 'ADQ6', 'ADQ7', 'ADQ8', 'ADQ9'].includes(version)) {
     const trailer = Buffer.alloc(version === 'ADQ9' ? 12 + extra : version === 'ADQ8' ? 10 : 4)

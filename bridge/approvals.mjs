@@ -513,6 +513,10 @@ export function approvalQueue(listAgents, {
     handoff(entry, 'adv_lost')
   }
 
+  function hasSession(id) {
+    return [...pending.values()].some(item => item.source.sessionId === id)
+  }
+
   async function enqueue(source, proposal, signal, deviceOnly) {
     if (typeof source?.sessionId !== 'string' ||
         !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(source.sessionId)) {
@@ -540,7 +544,7 @@ export function approvalQueue(listAgents, {
       return { status: 'fallback' }
     }
 
-    if ([...pending.values()].some(item => item.source.sessionId === source.sessionId)) {
+    if (hasSession(source.sessionId)) {
       return { status: 'already_pending' }
     }
 
@@ -973,5 +977,5 @@ export function approvalQueue(listAgents, {
   }
 
   return { request, scratch: scratch.request, bash, tool, previewPage, codex, list, noticeState, opened, review, summary,
-    preview, answer, outcome, reports }
+    preview, answer, outcome, reports, hasSession }
 }

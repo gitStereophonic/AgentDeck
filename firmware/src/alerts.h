@@ -8,6 +8,7 @@ enum State : uint8_t { Working = 0, NeedsInput = 2, Done = 3, Idle = 4, Stopped 
 struct Status {
   uint8_t key[8], state;
   bool question;
+  uint8_t macPrompt;
 };
 
 struct Watch {
@@ -38,6 +39,7 @@ struct Watch {
     for (int i = 0; i < agent.count; i++) {
       const Row& row = agent.rows[i];
       bool freshQuestion = row.question;
+      bool freshPrompt = row.macPrompt != 0;
 
       for (int j = 0; j < count; j++) {
         const Status& last = previous[j];
@@ -45,6 +47,9 @@ struct Watch {
         if (memcmp(last.key, row.key, sizeof(last.key))) {
           continue;
         }
+
+        // A delayed Mac hint can wake the display without a second waiting tone
+        freshPrompt = freshPrompt && last.macPrompt != row.macPrompt;
 
         // Carry only unanswered alerts across reordering and reconnects
         if (row.question && last.question) {
@@ -88,6 +93,10 @@ struct Watch {
         nextQuestions |= 1u << i;
         notify = true;
       }
+
+      if (freshPrompt) {
+        notify = true;
+      }
     }
 
     pendingQuestions = Settings::level(Settings::ApprovalVolume) &&
@@ -104,6 +113,7 @@ struct Watch {
       memcpy(previous[i].key, agent.rows[i].key, sizeof(previous[i].key));
       previous[i].state = agent.rows[i].state;
       previous[i].question = agent.rows[i].question;
+      previous[i].macPrompt = agent.rows[i].macPrompt;
     }
   }
 

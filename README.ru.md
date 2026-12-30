@@ -356,7 +356,7 @@ Bridge сверяет проект, активный ход чата и рабо
 
 #### Разовые разрешения инструментов Claude Code
 
-Для v1.24 обнови Bridge и Cardputer, установи прошивку и переподключи MCP в Codex. В существующей записи AgentDeck из [настроек Bash](#разовые-разрешения-bash) замени только `"matcher": "Bash"` на `"matcher": "*"`. Оставь тот же `bash-hook.mjs` и одну запись AgentDeck в `PermissionRequest`. Сохрани остальные хуки и правила `PreToolUse`. Для проверки открой новую сессию Claude Code
+Для v1.24 обнови Bridge и Cardputer и установи прошивку. [Загрузчик MCP](#автоматическое-обновление-mcp) подхватит изменения из коммита между вызовами. При `reload needs reconnect` переподключи сервер в Codex. В существующей записи AgentDeck из [настроек Bash](#разовые-разрешения-bash) замени только `"matcher": "Bash"` на `"matcher": "*"`. Оставь тот же `bash-hook.mjs` и одну запись AgentDeck в `PermissionRequest`. Сохрани остальные хуки и правила `PreToolUse`. Для проверки открой новую сессию Claude Code
 
 Когда Claude Code запрашивает разрешение через [PermissionRequest](https://code.claude.com/docs/en/hooks#permissionrequest-decision-control), открой **Fn+A → Claude tool**. Например, так можно разрешить один вызов `Read`, `Edit`, `Write`, `WebFetch` или инструмента MCP. Для Bash остаётся отдельная строка **bash**. Явное подтверждение `post` и разрешение на вызов инструмента принимаются отдельно. Постоянные разрешения не добавляются
 
@@ -368,6 +368,33 @@ Bridge сверяет проект, активный ход чата и рабо
 Для `ExitPlanMode` требуется сам текст плана в событии. Если его нет, проверь план в Claude Code. Вопросы `AskUserQuestion` идут отдельно через **Fn+Q**. Системные окна и сетевые разрешения песочницы без события `PermissionRequest` остаются в Claude Code
 
 В автономном симуляторе **Fn+A Claude tool · демо** показывает большой пример `Write` без записи файла и обращения к Bridge
+
+#### Уведомления для ответа на Mac
+
+В v1.24 подсказка **L Check Mac** показывает, скольким сессиям нужен ответ на Mac. Нажми **L**, выбери Claude и найди метку рядом с сессией
+
+- **Mac prompt** — проверь окно разрешения в Claude Code, включая сетевой доступ песочницы
+- **Mac form** — заполни форму MCP в Claude Code
+- **Mac browser** — открой запрос из Claude Code в браузере на Mac
+
+Добавь этот элемент в массив `hooks.Notification` в настройках Claude Code. Подставь абсолютные пути и сохрани остальные хуки
+
+```json
+{
+  "matcher": "^(permission_prompt|elicitation_dialog|elicitation_url_dialog|elicitation_complete|elicitation_response)$",
+  "hooks": [
+    {
+      "type": "command",
+      "command": "exec '/absolute/path/to/node' '/absolute/path/to/AgentDeck/bridge/notice-hook.mjs'",
+      "timeout": 6
+    }
+  ]
+}
+```
+
+[Claude Code](https://code.claude.com/docs/en/hooks#notification) обычно отправляет такое уведомление после шести секунд без ввода в терминале. Хук передаёт только тип события, идентификатор сессии и каталог. Он не отправляет текст, ссылки и ответы и не принимает решений. Если Claude Code не отправил событие, отдельной метки не будет
+
+Bridge показывает последнюю метку до 30 секунд, пока видит ту же сессию в состоянии ожидания среди первых 20 сессий Claude. Метка снимается при завершении формы MCP, смене процесса или выходе из ожидания. Если для сессии уже открыт вопрос или запрос подтверждения в AgentDeck, подсказка не дублирует его. В автономном симуляторе кнопка **L Mac · демо** переключает три метки
 
 #### Подтверждения действий MCP
 

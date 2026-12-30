@@ -395,5 +395,5 @@ export function questionQueue(identify, { now = () => performance.now(), timeout
     throw new Error('Invalid question frame')
   }
 
-  return { ask, poll, device }
+  return { ask, poll, device, has: key => pending.has(key) }
 }

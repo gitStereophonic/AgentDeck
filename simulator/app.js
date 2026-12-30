@@ -19,6 +19,10 @@ const mode = $('#mode')
 const caption = $('.caption span:last-child')
 
 function displayState(agent) {
+  if (!live && agent.macPrompt) {
+    return agent.macPrompt
+  }
+
   return live ? activityLabels[agent.activity] || agent.label : states[agent.state]
 }
 
@@ -1259,6 +1263,7 @@ function report() {
   $('#scratchButton').hidden = localBridge || !!wifi || !!preview
   $('#bashButton').hidden = $('#scratchButton').hidden
   $('#toolButton').hidden = $('#scratchButton').hidden
+  $('#macButton').hidden = $('#scratchButton').hidden
   $('#scratchControls').hidden = asleep || !reviewDemo
 
   for (const key of ['ArrowUp', 'ArrowDown', 'Backspace']) {
@@ -1395,7 +1400,7 @@ function report() {
 
   $('output').dataset.status = agent.status || ''
   $('output').dataset.activity = agent.activity || ''
-  $('output').textContent = !live && agent.state === 2
+  $('output').textContent = !live && agent.state === 2 && !agent.macPrompt
     ? agent.name + ' · Запустить тесты?  Y — да, N — нет'
     : [agent.name, agent.sessionName, agent.project, agent.activity && agent.label !== displayState(agent) && agent.label,
       displayState(agent), !live && contextInfo(agent.context)].filter(Boolean).join(' · ')
@@ -1404,6 +1409,7 @@ function report() {
 
 function change(state) {
   const agent = agents[selected]
+  agent.macPrompt = null
 
   if (!live && agent.state !== state && (state === 2 || state === 3)) {
     alertAgent(selected)
@@ -2120,7 +2126,20 @@ function press(key) {
 
   const agent = agents[selected]
   const command = profiles[agent.name][key]
-  const testReply = !preview && !live && agent.state === 2 && ['y', 'n'].includes(key)
+
+  if (!localBridge && key === 'mac' && !preview) {
+    const labels = ['Mac prompt', 'Mac form', 'Mac browser']
+    const row = agents[0]
+    selected = 0
+    gitOpen = false
+    row.macPrompt = labels[(labels.indexOf(row.macPrompt) + 1) % labels.length]
+    row.state = 2
+    report()
+
+    return
+  }
+
+  const testReply = !preview && !live && agent.state === 2 && !agent.macPrompt && ['y', 'n'].includes(key)
 
   if (key === 'e' || key === 'v') {
     openComposer()
@@ -2771,7 +2790,9 @@ function draw() {
 
   box(0, 117, 240, 18, '#222b46')
   const hint = detail ? 'F Git   Esc назад   L сессии   H связь' : 'L чаты  F Git  I вход  K меню  H связь'
-  text(!live && agent.state === 2 ? 'Тесты?   Y да    N нет' : hint, 120, 130, '#d3dbfb', 10)
+  const mac = !live && demoChats[0].filter(row => row.macPrompt).length
+  const test = !live && agent.state === 2 && !agent.macPrompt
+  text(mac ? 'L Check Mac ' + mac : test ? 'Тесты?   Y да    N нет' : hint, 120, 130, mac ? '#ffe574' : '#d3dbfb', 10)
 }
 
 mode.hidden = !live

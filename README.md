@@ -87,9 +87,11 @@ Check the session, working directory and proposed action before answering. A cho
 
 Claude Code sends native Bash, file, web and MCP tool prompts through the `PermissionRequest` hook. Each prompt has a two-minute deadline. They go to **Fn+A** first. Without a compatible ADV, only the verified originating Codex chat can review the request. Otherwise Claude Code handles it locally. The human review form and device can display sensitive arguments in full. Keep secrets out of tool inputs. For native permissions, show only the session, directory and tool in chat before opening the form. Explicit Git and publication requests still require a full preview
 
-Update both Mac services, install v1.24 and reconnect the Codex MCP server. To opt in, change the existing AgentDeck `PermissionRequest` matcher from `Bash` to `*` and keep your `PreToolUse` hooks. The same hook handles Bash and other tools. Large previews load one part at a time. Try **Fn+A Claude tool · демо** or **Fn+A Bash · демо** in the offline simulator. Press **Enter** to read, **← / →** for pages, **↑ / ↓** for parts and **Del** to return to the summary
+Update both Mac services and install v1.24. The [MCP loader](README.ru.md#автоматическое-обновление-mcp) picks up committed changes between calls. Reconnect the server in Codex if it reports `reload needs reconnect`. To opt in, change the existing AgentDeck `PermissionRequest` matcher from `Bash` to `*` and keep your `PreToolUse` hooks. The same hook handles Bash and other tools. Large previews load one part at a time. Try **Fn+A Claude tool · демо** or **Fn+A Bash · демо** in the offline simulator. Press **Enter** to read, **← / →** for pages, **↑ / ↓** for parts and **Del** to return to the summary
 
 In **Fn+Q**, focus a Claude option to read its preview as plain text. **[sub]** identifies a subagent question. Check the subagent ID on **CHECK** before sending. Ambiguous multiple selections and oversized forms stay in Claude Code
+
+The optional [Notification hook](README.ru.md#уведомления-для-ответа-на-mac) shows **L Check Mac** for prompts that need attention on the Mac. Press **L** to find the Claude session marked **Mac prompt**, **Mac form** or **Mac browser**. Respond in Claude Code or the browser. The hook sends no prompt text, links or answers. Try **L Mac · демо** in the offline simulator
 
 For `approve focused`, read through the last page and return to **Brief** to allow one additional focused review of the displayed changes
 

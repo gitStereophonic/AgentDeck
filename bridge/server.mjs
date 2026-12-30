@@ -24,7 +24,7 @@ const host = '127.0.0.1'
 const port = 8764
 const origin = `http://${host}:${port}`
 const salt = randomBytes(32)
-let approvalSummary
+let approvals
 // Paired devices remember rows across restarts, while revisions remain process-local
 const [codexSalt, claudeSalt] = await readFile(new URL('../firmware/.agentdeck/key', import.meta.url))
   .then(key => ['codex-visibility', 'claude-cache'].map(domain =>
@@ -428,9 +428,9 @@ createServer(async (req, res) => {
       const lists = await sessions()
       const fresh = paired && Math.abs(Date.now() - Number(poll)) < 5000
 
-      if (approvalSummary) {
+      if (approvals) {
         const receipt = extended ? Number.parseInt(ack.slice(-8), 16) : null
-        const { count, generation, alert } = approvalSummary(fresh ? receipt : undefined,
+        const { count, generation, alert } = approvals.summary(fresh ? receipt : undefined,
           fresh && extended && ack.startsWith('v'), fresh && extended && /^v[678]:/.test(ack),
           fresh && extended && /^v[78]:/.test(ack), fresh && extended && ack.startsWith('v8:'))
         // An unauthenticated status check counts all requests for maintenance
@@ -445,6 +445,12 @@ createServer(async (req, res) => {
       if (fresh) {
         const keys = questions.poll((source, owner) => questionListed(lists, source, owner))
         res.setHeader('X-AgentDeck-Questions', keys.join(','))
+
+        if (approvals && extended && ack.startsWith('v8:')) {
+          const rows = approvals.prompts.snapshot(lists[0], owner => questionListed(lists, { agent: 0 }, owner))
+
+          return res.end(JSON.stringify([rows, lists[1]]))
+        }
       }
 
       return res.end(JSON.stringify(lists))
@@ -501,8 +507,8 @@ createServer(async (req, res) => {
     res.writeHead(500).end()
   }
 }).listen(port, host, () => {
-  startApprovals(listAgents, questions, identifySession).then(({ summary }) => {
-    approvalSummary = summary
+  startApprovals(listAgents, questions, identifySession).then(service => {
+    approvals = service
   }).catch(() => console.error('Local approval channel unavailable'))
   startWhisper()
   console.log('AgentDeck · ' + origin)
