@@ -217,6 +217,7 @@ void drawStorage(State status, const Recovery& info) {
                             "Cannot read or write log", "Card link lost", "Different card detected"};
   const bool ready = status == Ready;
   const bool waiting = status == NoCard || status == FileError;
+  const bool probed = info.trace.fast.result != ResetResult::Skipped;
   const uint32_t now = millis();
   const unsigned seconds = (info.remaining(now) + 999) / 1000;
   char line[48];
@@ -243,10 +244,8 @@ void drawStorage(State status, const Recovery& info) {
     snprintf(line, sizeof(line), "Auto retry in %u s", seconds);
     text(line, 120, 91, colors[1]);
 
-    if (info.silentTimeout(SD_CARD_ERROR_CMD0)) {
-      text("Waiting for CMD0 reply", 120, 103, muted);
-    } else if (info.streak >= 3) {
-      text("If stuck: power off and unplug USB", 120, 103, muted);
+    if (!probed && info.needsReset(SD_CARD_ERROR_CMD0)) {
+      text("Waiting to check SPI", 120, 103, muted);
     }
   } else if (waiting) {
     text(info.problem == Changed ? "Restore card or reboot to switch" : "Check card before retry",
@@ -254,7 +253,13 @@ void drawStorage(State status, const Recovery& info) {
   } else if (ready && info.failures) {
     snprintf(line, sizeof(line), "%s  Errors %u  Last %u MHz",
       info.lastRequested ? "Requested" : "Auto", unsigned(info.failures), unsigned(info.failedMHz));
-    text(line, 120, 96, muted);
+    text(line, 120, probed ? 91 : 96, muted);
+  }
+
+  if (probed) {
+    snprintf(line, sizeof(line), "400:%s 100:%s GPIO:%s",
+             info.trace.fast.label(), info.trace.slow.label(), info.trace.gpio.label());
+    text(line, 120, 103, ready ? muted : TFT_YELLOW);
   }
 
   text(waiting ? "R retry now    Esc back" : ready ? "M storage   Esc back" : "Esc back", 120, 121, muted);

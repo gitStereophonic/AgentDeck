@@ -176,8 +176,18 @@ void attachCard() {
   delay(100);
 }
 
-struct GpioBus {
+struct CardLines {
   void select(bool active) { digitalWrite(cardSelect, active ? LOW : HIGH); }
+  uint32_t now() { return millis(); }
+  void relax() { delay(1); }
+
+  uint8_t levels() {
+    return (digitalRead(cardSelect) << 3) | (digitalRead(cardClock) << 2) |
+      (digitalRead(cardOut) << 1) | digitalRead(cardIn);
+  }
+};
+
+struct GpioBus : CardLines {
   void clock(bool high) { digitalWrite(cardClock, high); }
   void mosi(bool high) { digitalWrite(cardOut, high); }
   bool miso() { return digitalRead(cardIn); }
@@ -185,35 +195,45 @@ struct GpioBus {
   uint8_t transfer(uint8_t byte) { return clockByte(*this, byte); }
 };
 
-struct ResetBus {
+struct ResetBus : CardLines {
   void begin(uint32_t hz) { SPI.beginTransaction(SPISettings(hz, MSBFIRST, SPI_MODE0)); }
-  void select(bool active) { digitalWrite(cardSelect, active ? LOW : HIGH); }
   uint8_t transfer(uint8_t byte) { return SPI.transfer(byte); }
   void end() { SPI.endTransaction(); }
   void pause() { delay(100); }
 
-  ResetResult gpioReset() {
+  void gpioReset(Probe& probe, bool extended) {
     SPI.end();
     parkCard();
     delay(20);
     GpioBus pins;
-    auto result = ResetResult::Busy;
+    probe.before = pins.levels();
 
-    if (digitalRead(cardSelect) && digitalRead(cardOut) && !digitalRead(cardClock) && pins.miso()) {
+    if (probe.before == parkedLines) {
       pins.mosi(true);
       pins.clock(false);
       pinMode(cardOut, OUTPUT);
       pinMode(cardClock, OUTPUT);
-      result = resetFrame(pins);
+      resetFrame(pins, probe, extended);
+    } else {
+      probe.result = ResetResult::Held;
     }
 
     parkCard();
     attachCard();
-    Serial.printf("DECK sd=gpio result=%u\n", unsigned(result));
-
-    return result;
+    Serial.printf("DECK sd=gpio result=%u\n", unsigned(probe.result));
   }
 };
+
+void logProbe(const char* bus, const Probe& probe) {
+  if (probe.result == ResetResult::Skipped) {
+    return;
+  }
+
+  Serial.printf("DECK sd=probe try=%u bus=%s result=%s bytes=%u pins=%X/%X/%X sent=%u response=%02X\n",
+                unsigned(recovery.attempts), bus, probe.label(), unsigned(probe.bytes),
+                unsigned(probe.before), unsigned(probe.selected), unsigned(probe.released),
+                unsigned(probe.sent), unsigned(probe.response));
+}
 
 bool mountCard() {
   linkFailed = false;
@@ -226,13 +246,16 @@ bool mountCard() {
 
   if (recovery.needsReset(SD_CARD_ERROR_CMD0)) {
     ResetBus bus;
-    const auto result = resetCard(bus, recovery.silentTimeout(SD_CARD_ERROR_CMD0));
+    const auto result = resetCard(bus, recovery.data, recovery.trace);
+    logProbe("400", recovery.trace.fast);
+    logProbe("100", recovery.trace.slow);
+    logProbe("gpio", recovery.trace.gpio);
     Serial.printf("DECK sd=reset try=%u result=%u\n", unsigned(recovery.attempts), unsigned(result));
 
-    if (result == ResetResult::Busy) {
+    if (blocked(result) || (recovery.data == 0 && result != ResetResult::Idle)) {
       SPI.end();
-      // No SdFat command ran on this attempt, keep the last real timeout detail
-      recovery.fail(Init, SD_CARD_ERROR_CMD0, recovery.data, millis());
+      // Keep the timestamp and detail of the last real SdFat failure
+      recovery.defer(millis());
 
       return false;
     }

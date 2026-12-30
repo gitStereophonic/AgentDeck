@@ -10,8 +10,23 @@ struct Bus {
   unsigned busy = 0, wait = 0, fill = 515, gpioAttempts = 0;
   uint8_t first = 1, second = 1;
   uint8_t gpioReply = 0xff;
-  bool active = false, selected = false;
+  bool active = false, selected = false, held = false, allLow = false;
+  uint32_t time = 0, tick = 1, releaseAfter = 0;
+  ResetTrace trace;
   std::vector<uint8_t> bytes;
+
+  uint32_t now() { return time; }
+  void relax() { time += tick; }
+
+  uint8_t levels() {
+    const bool high = !held && (!releaseAfter || time >= releaseAfter);
+
+    return (selected ? 2 : 10) | high;
+  }
+
+  ResetResult reset(uint8_t detail) {
+    return resetCard(*this, detail, trace);
+  }
 
   void begin(uint32_t hz) {
     assert(!active && !selected && attempts == pauses && attempts < 2);
@@ -49,7 +64,7 @@ struct Bus {
     if (pos < fill) {
       assert(byte == 0xff);
 
-      return pos < busy && pos != 2 ? 0 : 0xff;
+      return allLow || (pos < busy && pos != 2) ? 0 : 0xff;
     }
 
     constexpr uint8_t reset[] = {0x40, 0, 0, 0, 0, 0x95};
@@ -73,16 +88,14 @@ struct Bus {
     ++pauses;
   }
 
-  ResetResult gpioReset() {
+  void gpioReset(Probe& probe, bool extended) {
     assert(!active && !selected && attempts == 2 && !gpioAttempts);
     ++gpioAttempts;
     active = true;
     bytes.clear();
     clocks = 0;
-    const auto result = resetFrame(*this);
+    resetFrame(*this, probe, extended);
     end();
-
-    return result;
   }
 };
 
@@ -119,41 +132,41 @@ void resetChecks() {
   Bus interrupted;
   interrupted.busy = 514;
   interrupted.fill = 522;
-  assert(resetCard(interrupted, true) == ResetResult::Idle);
+  assert(interrupted.reset(0xff) == ResetResult::Idle);
   Bus immediate;
-  assert(resetCard(immediate, true) == ResetResult::Idle);
+  assert(immediate.reset(0xff) == ResetResult::Idle);
   assert(!immediate.active && immediate.attempts == 1 && !immediate.pauses);
   Bus delayed;
   delayed.busy = 515;
   delayed.fill = 523;
   delayed.wait = 8;
   delayed.first = 0xff;
-  assert(resetCard(delayed, true) == ResetResult::Idle);
+  assert(delayed.reset(0xff) == ResetResult::Idle);
   assert(!delayed.active && delayed.attempts == 2 && delayed.pauses == 1);
   Bus absent;
   absent.first = absent.second = 0xff;
-  assert(resetCard(absent, true) == ResetResult::NoReply);
+  assert(absent.reset(0xff) == ResetResult::NoReply);
   assert(!absent.active && absent.attempts == 2 && absent.bytes.size() == 515 + 6 + 10);
   assert(absent.gpioAttempts == 1);
   Bus other;
   other.first = other.second = 0xff;
-  assert(resetCard(other, false) == ResetResult::NoReply && !other.gpioAttempts);
+  assert(other.reset(0x80) == ResetResult::NoReply && !other.gpioAttempts);
   Bus rejected;
   rejected.first = 0;
   rejected.second = 0xff;
-  assert(resetCard(rejected, true) == ResetResult::NoReply && !rejected.gpioAttempts);
+  assert(rejected.reset(0xff) == ResetResult::NoReply && !rejected.gpioAttempts);
   Bus illegal;
   illegal.first = 0xff;
   illegal.second = 5;
-  assert(resetCard(illegal, true) == ResetResult::Rejected && !illegal.gpioAttempts);
+  assert(illegal.reset(0xff) == ResetResult::Rejected && !illegal.gpioAttempts);
   Bus noise;
   noise.first = 0xff;
   noise.second = 0xfe;
-  assert(resetCard(noise, true) == ResetResult::Rejected && !noise.gpioAttempts);
+  assert(noise.reset(0xff) == ResetResult::Rejected && !noise.gpioAttempts);
   Bus busy;
   busy.busy = 516;
   busy.fill = 523;
-  assert(resetCard(busy, true) == ResetResult::Busy);
+  assert(busy.reset(0xff) == ResetResult::Busy);
   assert(!busy.active && busy.attempts == 1 && busy.bytes.size() == 523);
 
   for (Step step : {Init, Identity, Volume, Journal, Lost, Changed}) {
@@ -163,13 +176,68 @@ void resetChecks() {
     recovery.fail(step, 1, 255, 0);
     recovery.start();
     assert(recovery.needsReset(1) == (step == Init));
-    assert(recovery.silentTimeout(1) == (step == Init));
     recovery.ready();
     assert(!recovery.needsReset(1));
     recovery.fail(step, 6, 255, 1);
     recovery.start();
-    assert(!recovery.needsReset(1) && !recovery.silentTimeout(1));
+    assert(!recovery.needsReset(1));
   }
+}
+
+void zeroChecks() {
+  Bus longBusy;
+  longBusy.busy = 700;
+  longBusy.fill = 708;
+  assert(longBusy.reset(0) == ResetResult::Idle);
+  assert(longBusy.trace.fast.result == ResetResult::Busy && longBusy.trace.fast.bytes == 523);
+  assert(longBusy.trace.slow.bytes == 708 && longBusy.trace.slow.response == 1);
+  assert(!longBusy.gpioAttempts && longBusy.trace.gpio.result == ResetResult::Skipped);
+  Bus held;
+  held.held = true;
+  assert(held.reset(0) == ResetResult::Held);
+  assert(!held.active && held.bytes.empty() && held.trace.fast.before == 10);
+  assert(!held.trace.gpio.sent && held.time == 128);
+  Bus late;
+  late.releaseAfter = 31;
+  assert(late.reset(0) == ResetResult::Idle);
+  assert(late.trace.fast.result == ResetResult::Held && !late.trace.fast.sent);
+  assert(late.trace.slow.sent && late.trace.slow.before == parkedLines && !late.gpioAttempts);
+  Bus low;
+  low.allLow = true;
+  low.fill = 8192;
+  assert(low.reset(0) == ResetResult::Low);
+  assert(low.trace.fast.bytes == 523 && low.trace.slow.bytes == 8192 && low.trace.gpio.bytes == 8192);
+  assert(!low.trace.fast.sent && !low.trace.slow.sent && !low.trace.gpio.sent);
+  assert(!low.active && !low.selected && low.bytes.size() == low.fill);
+  Bus timeout;
+  timeout.busy = timeout.fill = 8192;
+  timeout.time = UINT32_MAX - 50;
+  timeout.tick = 60;
+  assert(timeout.reset(0) == ResetResult::Busy);
+  assert(timeout.trace.slow.bytes == 640 && timeout.trace.gpio.bytes == 640);
+  assert(!timeout.active && !timeout.selected && timeout.bytes.size() == 640);
+
+  Recovery card;
+  card.start();
+  card.fail(Init, 1, 0, 100);
+  assert(card.due(2100));
+  card.start();
+  card.trace = timeout.trace;
+  card.defer(3400);
+  assert(card.failedAt == 100 && card.failures == 2 && !card.due(8399) && card.due(8400));
+  assert(card.needsReset(1) && !card.recoveries && card.trace.slow.result == ResetResult::Busy);
+  card.start();
+  assert(card.trace.fast.result == ResetResult::Skipped);
+  Bus retry;
+  retry.first = 0;
+  retry.second = 0xff;
+  retry.gpioReply = 1;
+  assert(resetCard(retry, card.data, card.trace) == ResetResult::Idle);
+  assert(card.trace.fast.result == ResetResult::Rejected && card.trace.fast.response == 0);
+  assert(card.trace.slow.result == ResetResult::NoReply && card.trace.gpio.result == ResetResult::Idle);
+  assert(!card.recoveries && !retry.active && !retry.selected);
+  card.ready();
+  assert(!card.lastRequested && card.recoveries == 1 && card.attempts == 3 && !card.waitMs);
 }
 
 void automaticChecks() {
@@ -181,13 +249,12 @@ void automaticChecks() {
   Bus bus;
   bus.first = bus.second = 0xff;
   bus.gpioReply = 1;
-  assert(resetCard(bus, card.silentTimeout(1)) == ResetResult::Idle);
+  assert(resetCard(bus, card.data, card.trace) == ResetResult::Idle);
   assert(bus.gpioAttempts == 1 && !bus.active && !card.recoveries);
   card.ready();
   assert(!card.lastRequested && card.recoveries == 1 && card.attempts == 2);
   assert(!card.due(60000) && card.code == 1 && card.data == 0xff);
   card.fail(Init, 1, 0, 10000);
-  assert(!card.silentTimeout(1));
   card.start(true);
   card.fail(Init, 1, 0xff, 11000);
   assert(card.due(16000));
@@ -202,6 +269,7 @@ void automaticChecks() {
 
 int main() {
   resetChecks();
+  zeroChecks();
   automaticChecks();
   Recovery card;
   card.start();
