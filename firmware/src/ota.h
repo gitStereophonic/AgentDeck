@@ -6,6 +6,7 @@
 #include <mbedtls/sha256.h>
 #include "ota_health.h"
 #include "ota_restore.h"
+#include "ota_storage.h"
 
 // Keep a pending image unconfirmed until the device and Bridge checks pass
 extern "C" bool verifyRollbackLater() {
@@ -272,16 +273,7 @@ bool verifyManifest(const uint8_t* bytes, int length) {
     return false;
   }
 
-  uint8_t hash[32];
-  mbedtls_pk_context pk;
-  mbedtls_pk_init(&pk);
-  const auto* key = reinterpret_cast<const uint8_t*>(otaPublicKey);
-  const bool valid = !mbedtls_sha256_ret(bytes, 44, hash, 0) &&
-                     !mbedtls_pk_parse_public_key(&pk, key, sizeof(otaPublicKey)) &&
-                     !mbedtls_pk_verify(&pk, MBEDTLS_MD_SHA256, hash, sizeof(hash), bytes + 45, bytes[44]);
-  mbedtls_pk_free(&pk);
-
-  return valid;
+  return Cycle::verifySignature(bytes, 44);
 }
 
 void show(Page next) {

@@ -1,0 +1,211 @@
+#include <cassert>
+#include <initializer_list>
+#include "../src/ota_journal.h"
+
+using namespace Ota::Cycle;
+
+bool verified(const uint8_t* data, size_t n) {
+  return data[n] == 1 && data[n + 1] == 0x5a;
+}
+
+Manifest manifest(uint8_t version) {
+  Manifest result = {};
+  const bool legacy = version && version < firstBuild;
+  const size_t n = !version ? nameOffset + nameBytes : legacy ? 44 : nameOffset;
+  memcpy(result.bytes, !version ? "ADU1" : legacy ? "ADV1" : "ACY1", 4);
+  result.bytes[4] = version;
+  result.bytes[10] = 1;
+  result.bytes[12] = version;
+
+  if (!legacy) {
+    memcpy(result.bytes + 44, profile, sizeof(profile) - 1);
+  }
+
+  if (!version) {
+    memcpy(result.bytes + nameOffset, "Test.bin", 8);
+  }
+
+  result.bytes[n] = 1;
+  result.bytes[n + 1] = 0x5a;
+  result.length = n + 2;
+
+  return result;
+}
+
+Record initial() {
+  Record data = {};
+  data.stage = Stage::WritingA;
+  data.images.originalA = Image::Utility;
+  data.images.card[0] = 9;
+  data.images.previous = manifest(41);
+  data.images.candidate = manifest(42);
+  data.images.original = manifest(0);
+
+  return data;
+}
+
+// The fake store can fail before a write, lose it, or return a short record on readback
+struct Store {
+  Record records[2] = {};
+  Read status[2] = {};
+  bool failure = false, discard = false, partial = false;
+
+  Read read(unsigned index, Record& out) {
+    if (status[index] == Read::Found) {
+      out = records[index];
+    }
+
+    return status[index];
+  }
+
+  bool write(unsigned index, const Record& data) {
+    if (failure || discard) {
+      return discard;
+    }
+
+    records[index] = data;
+    status[index] = partial ? Read::Error : Read::Found;
+
+    return true;
+  }
+
+  bool seal(Record& data) {
+    const auto* bytes = reinterpret_cast<const uint8_t*>(&data);
+    memset(data.tag, 0, sizeof(data.tag));
+
+    for (size_t i = 0; i < offsetof(Record, tag); i++) {
+      data.tag[i % sizeof(data.tag)] ^= bytes[i];
+    }
+
+    return true;
+  }
+
+  bool authentic(Record data) {
+    const Record original = data;
+
+    return seal(data) && !memcmp(original.tag, data.tag, sizeof(data.tag));
+  }
+};
+
+void cycle() {
+  Store store;
+  Record loaded;
+  assert(loadJournal(store, loaded, verified) == Status::Idle);
+  Record data = initial();
+
+  for (auto stage : {Stage::WritingA, Stage::TestingA, Stage::WritingB, Stage::TestingB, Stage::Restoring}) {
+    data.stage = stage;
+    assert(saveJournal(store, data, verified));
+    assert(loadJournal(store, loaded, verified) == Status::Active);
+    assert(!memcmp(&data, &loaded, sizeof(data)));
+  }
+
+  Record clear = {};
+  clear.generation = data.generation;
+  assert(saveJournal(store, clear, verified));
+  assert(loadJournal(store, loaded, verified) == Status::Idle && loaded.generation == 6);
+  assert(!saveJournal(store, data, verified));
+  data = initial();
+  data.generation = loaded.generation;
+  assert(saveJournal(store, data, verified));
+  data.stage = Stage::TestingA;
+  assert(saveJournal(store, data, verified));
+  data.stage = Stage::Reverting;
+  assert(saveJournal(store, data, verified));
+  clear.generation = data.generation;
+  assert(saveJournal(store, clear, verified));
+}
+
+void faults() {
+  Store store;
+  Record data = initial();
+  assert(saveJournal(store, data, verified));
+  data.stage = Stage::TestingA;
+  store.failure = true;
+  assert(!saveJournal(store, data, verified));
+  store.failure = false;
+  store.discard = true;
+  assert(!saveJournal(store, data, verified));
+  store.discard = false;
+  Store cut = store;
+  cut.partial = true;
+  assert(!saveJournal(cut, data, verified));
+  Record loaded;
+  assert(loadJournal(cut, loaded, verified) == Status::Damaged);
+  assert(saveJournal(store, data, verified));
+  data.stage = Stage::WritingB;
+  assert(saveJournal(store, data, verified));
+
+  for (unsigned i : {0u, 1u}) {
+    Store missing = store;
+    missing.status[i] = Read::Missing;
+    assert(loadJournal(missing, loaded, verified) == Status::Damaged);
+
+    for (size_t byte = 0; byte < sizeof(Record); ++byte) {
+      Store damaged = store;
+      reinterpret_cast<uint8_t*>(&damaged.records[i])[byte] ^= 1;
+      assert(loadJournal(damaged, loaded, verified) == Status::Damaged);
+    }
+  }
+
+  store.records[0].generation += 2;
+  store.seal(store.records[0]);
+  assert(loadJournal(store, loaded, verified) == Status::Damaged);
+}
+
+void constraints() {
+  Store store;
+  Record data = initial();
+  data.images.original.bytes[8] = 1;
+  assert(!saveJournal(store, data, verified));
+  data = initial();
+  data.images.card[0] = 0;
+  assert(!saveJournal(store, data, verified));
+  data = initial();
+  data.images.candidate = manifest(38);
+  assert(!saveJournal(store, data, verified));
+  data = initial();
+  data.images.candidate.bytes[44] ^= 1;
+  assert(!saveJournal(store, data, verified));
+  data = initial();
+  data.images.previous.bytes[data.images.previous.length - 1] ^= 1;
+  assert(!saveJournal(store, data, verified));
+  data = initial();
+  data.stage = Stage::TestingA;
+  assert(!saveJournal(store, data, verified));
+  data.stage = Stage::WritingA;
+  assert(saveJournal(store, data, verified));
+  data.stage = Stage::WritingB;
+  assert(!saveJournal(store, data, verified));
+  data.stage = Stage::TestingA;
+  data.images.card[0]++;
+  assert(!saveJournal(store, data, verified));
+  data.images.card[0]--;
+  data.images.candidate = manifest(43);
+  assert(!saveJournal(store, data, verified));
+}
+
+void bootstrap() {
+  Store store;
+  Record data = {};
+  data.stage = Stage::TestingA;
+  data.images.originalA = Image::Reserve;
+  data.images.previous = manifest(38);
+  data.images.candidate = manifest(41);
+  data.images.original = data.images.candidate;
+  assert(saveJournal(store, data, verified));
+  data.stage = Stage::WritingB;
+  assert(saveJournal(store, data, verified));
+  data.stage = Stage::TestingB;
+  assert(saveJournal(store, data, verified));
+  Record clear = {};
+  clear.generation = data.generation;
+  assert(saveJournal(store, clear, verified));
+}
+
+int main() {
+  cycle();
+  faults();
+  constraints();
+  bootstrap();
+}
