@@ -6,6 +6,8 @@ namespace Ota {
 namespace Cycle {
 enum class Read { Missing, Found, Error };
 enum class Status { Idle, Active, Damaged };
+enum class IdlePair { None, LastStep, Retired };
+constexpr char bindingKey[] = "otaBinding";
 
 struct Binding {
   Image originalA;
@@ -153,15 +155,15 @@ struct CompactJournal : Blobs {
 
     bytes = sizeof(data.images);
 
-    return this->get("otaBinding", &data.images, bytes) == Read::Found &&
+    return this->get(bindingKey, &data.images, bytes) == Read::Found &&
            bytes == sizeof(data.images) ? Read::Found : Read::Error;
   }
 
   bool bind(const Binding& images, Binding& buffer) {
     size_t bytes = sizeof(buffer);
 
-    return this->put("otaBinding", &images, bytes) &&
-           this->get("otaBinding", &buffer, bytes) == Read::Found && bytes == sizeof(buffer) &&
+    return this->put(bindingKey, &images, bytes) &&
+           this->get(bindingKey, &buffer, bytes) == Read::Found && bytes == sizeof(buffer) &&
            !memcmp(&images, &buffer, bytes);
   }
 
@@ -176,7 +178,11 @@ struct CompactJournal : Blobs {
 
 // Never continue from an older intent when one of the two records is corrupt or missing
 template<class Store>
-Status loadJournal(Store& store, Record& active, Verify verify) {
+Status loadJournal(Store& store, Record& active, Verify verify, IdlePair* pair = nullptr) {
+  if (pair) {
+    *pair = IdlePair::None;
+  }
+
   Record other = {};
   active = {};
   const Read a = store.read(0, active);
@@ -202,10 +208,17 @@ Status loadJournal(Store& store, Record& active, Verify verify) {
       return Status::Damaged;
     }
 
+    const bool compact = !memcmp(active.format, "ADJ2", 4) && !memcmp(other.format, "ADJ2", 4);
+    const bool bothIdle = active.stage == Stage::Start && other.stage == Stage::Start;
+
     if (other.follows(active)) {
       active = other;
     } else if (!active.follows(other)) {
       return Status::Damaged;
+    }
+
+    if (pair && compact && active.stage == Stage::Start) {
+      *pair = bothIdle ? IdlePair::Retired : IdlePair::LastStep;
     }
   }
 
@@ -232,20 +245,46 @@ bool appendRecord(Store& store, Record& current, Record& next, Verify verify) {
          loadJournal(store, current, verify) != Status::Damaged && !memcmp(&current, &next, sizeof(next));
 }
 
+// The last active checkpoint still needs the binding even after the first idle write
+template<class Store>
+bool reclaimBinding(Store& store, Record& current, Verify verify) {
+  IdlePair pair;
+
+  if (loadJournal(store, current, verify, &pair) != Status::Idle) {
+    return false;
+  }
+
+  if (pair == IdlePair::None) {
+    return true;
+  }
+
+  if (pair == IdlePair::LastStep) {
+    Record idle = {};
+
+    if (!appendRecord(store, current, idle, verify) ||
+        loadJournal(store, current, verify, &pair) != Status::Idle || pair != IdlePair::Retired) {
+      return false;
+    }
+  }
+
+  return store.eraseBinding();
+}
+
 // A power loss between retirement, binding and the first step leaves an idle journal
 template<class Store>
 bool saveJournal(Store& store, Record& proposed, Verify verify) {
   Record current;
+  IdlePair pair;
 
-  if (loadJournal(store, current, verify) == Status::Damaged || current.generation == UINT32_MAX ||
+  if (loadJournal(store, current, verify, &pair) == Status::Damaged || current.generation == UINT32_MAX ||
       proposed.generation != current.generation ||
-      (current.stage == Stage::WritingB && proposed.stage == Stage::Start)) {
+      ((current.stage == Stage::WritingB || current.stage == Stage::Start) && proposed.stage == Stage::Start)) {
     return false;
   }
 
   Record next = proposed;
 
-  if (current.generation && current.stage == Stage::Start) {
+  if (current.generation && current.stage == Stage::Start && pair != IdlePair::Retired) {
     next.generation += 2;
     memcpy(next.format, "ADJ2", 4);
 

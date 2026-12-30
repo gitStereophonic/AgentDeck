@@ -284,11 +284,29 @@ struct MemoryBlobs : Store {
     return Read::Found;
   }
 
+  bool eraseBinding() {
+    if (!files[2].size) {
+      return true;
+    }
+
+    if (++calls == failAt) {
+      return false;
+    }
+
+    files[2].size = 0;
+
+    return true;
+  }
+
   bool put(const char* key, const void* data, size_t size) {
     const unsigned index = slot(key);
 
     if (++calls == failAt) {
       return false;
+    }
+
+    if (discard) {
+      return true;
     }
 
     assert(size == (index == 2 ? sizeof(Binding) : stepBytes));
@@ -362,6 +380,86 @@ void compactCycle() {
   assert(store.bindings == 2);
   store.files[2] = before.files[2];
   assert(loadJournal(store, loaded, verified) == Status::Damaged);
+}
+
+void reclaimAfterCycle() {
+  Compact store;
+  Record current = initial(), loaded;
+  assert(reclaimBinding(store, loaded, verified) && !store.calls);
+
+  for (Stage stage : {Stage::WritingA, Stage::TestingA, Stage::WritingB, Stage::TestingB, Stage::Restoring}) {
+    current.stage = stage;
+    assert(saveJournal(store, current, verified));
+    const auto calls = store.calls;
+    assert(!reclaimBinding(store, loaded, verified));
+    assert(store.calls == calls && store.files[2].size == sizeof(Binding));
+  }
+
+  Record idle = {};
+  idle.generation = current.generation;
+  assert(saveJournal(store, idle, verified));
+  const unsigned writes = store.calls;
+  const auto generation = idle.generation;
+
+  for (unsigned index : {0u, 1u, 2u}) {
+    Compact bad = store;
+    bad.files[index].bytes[0] ^= 1;
+    assert(!reclaimBinding(bad, loaded, verified));
+    assert(bad.calls == writes && bad.files[2].size == sizeof(Binding));
+    bad = store;
+    bad.files[index].size = 0;
+    assert(!reclaimBinding(bad, loaded, verified) && bad.calls == writes);
+  }
+
+  Compact lost = store;
+  lost.discard = true;
+  assert(!reclaimBinding(lost, loaded, verified));
+  assert(lost.files[2].size == sizeof(Binding) && lost.calls == writes + 1);
+
+  // Fail either the last idle checkpoint or the erase, then boot from the saved bytes
+  for (unsigned fail : {1u, 2u}) {
+    Compact cut = store;
+    cut.failAt = writes + fail;
+    assert(!reclaimBinding(cut, loaded, verified));
+    assert(cut.files[2].size == sizeof(Binding));
+    assert(loadJournal(cut, loaded, verified) == Status::Idle);
+    assert(loaded.generation == generation + fail - 1);
+    assert(reclaimBinding(cut, loaded, verified));
+    assert(!cut.files[2].size && cut.calls == writes + 3);
+    assert(loadJournal(cut, loaded, verified) == Status::Idle && loaded.generation == generation + 1);
+  }
+
+  assert(reclaimBinding(store, loaded, verified));
+  assert(!store.files[2].size && store.calls == writes + 2);
+
+  for (unsigned i = 0; i < 2; ++i) {
+    Record step;
+    assert(store.read(i, step) == Read::Found && store.authentic(step));
+    assert(step.stage == Stage::Start && step.valid(verified));
+  }
+
+  assert(reclaimBinding(store, loaded, verified) && store.calls == writes + 2);
+  assert(!saveJournal(store, loaded, verified));
+  Record next = initial();
+  next.generation = loaded.generation;
+  next.images.previous = manifest(43);
+  next.images.candidate = manifest(44);
+
+  for (unsigned fail : {1u, 2u}) {
+    Compact cut = store;
+    cut.failAt = cut.calls + fail;
+    Record attempt = next;
+    assert(!saveJournal(cut, attempt, verified));
+    assert(loadJournal(cut, loaded, verified) == Status::Idle);
+    assert(reclaimBinding(cut, loaded, verified) && !cut.files[2].size);
+    assert(saveJournal(cut, attempt, verified));
+    assert(loadJournal(cut, loaded, verified) == Status::Active);
+  }
+
+  assert(saveJournal(store, next, verified));
+  assert(next.generation == generation + 2 && store.calls == writes + 4);
+  assert(loadJournal(store, loaded, verified) == Status::Active);
+  assert(loaded.images.candidate.version() == 44);
 }
 
 void legacyRecords() {
@@ -473,6 +571,9 @@ void handoff() {
   assert(proof.finish(store, data.tag, a, b, release, verified));
   assert(!store.bindings && store.files[0].size == stepBytes && store.files[1].size == sizeof(data));
   assert(loadJournal(store, loaded, verified) == Status::Idle && loaded.generation == 3);
+  const auto writes = store.calls;
+  assert(reclaimBinding(store, loaded, verified) && store.calls == writes);
+  assert(store.files[1].size == sizeof(data));
   assert(!proof.finish(store, data.tag, a, b, release, verified));
 
   Record next = initial();
@@ -487,6 +588,7 @@ void handoff() {
 int main() {
   handoff();
   compactCycle();
+  reclaimAfterCycle();
   legacyRecords();
   cycle();
   faults();

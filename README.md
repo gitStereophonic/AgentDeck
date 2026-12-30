@@ -159,6 +159,10 @@ From v1.30 the OTA journal stores image details once and alternates compact prog
 
 With a confirmed B and the paired Mac online, the ADV compares the images against signed metadata and checks the microSD copy of any recognized utility. Treat an unverified version as a hint only. **Precheck passed** applies to this snapshot. After 30 seconds, or after changing cards, use **R** to check again. **Enter** does nothing here. **D** or **Esc** returns to OTA. Installation checks the selected release and prerequisites again before writing
 
+**Freeing NVS space after an update (v1.32).** Once a cycle finishes, the ADV reads back both journal entries and checks that each is valid and idle before removing the shared `otaBinding` record. This typically frees 24–25 NVS entries. The partition layout, settings and 45-entry threshold stay the same. The firmware running before the upgrade still needs enough space to start the cycle
+
+If **cleanup pending** appears, check **U → D → Right**. Close the OTA menu after checking. The ADV retries cleanup after the next successful boot if the journal is idle. Keep the settings intact and avoid repeating the installation just to free space
+
 **Subsequent updates.** If a utility is already in A, register its exact, reviewed standalone ESP32-S3 image on the Mac. For example, replace the file and hash below with the trusted original and its independently verified 64-digit lowercase SHA-256
 
 ```sh
