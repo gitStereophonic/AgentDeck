@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { generateKeyPairSync, sign } from 'node:crypto'
-import { copyFileSync, mkdirSync, mkdtempDisposableSync, readdirSync, writeFileSync } from 'node:fs'
+import { copyFileSync, linkSync, mkdirSync, mkdtempDisposableSync, readdirSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { pathToFileURL } from 'node:url'
-import { archive, markTested, releaseNotes, releaseTag } from '../firmware/archive.mjs'
+import { archive, markTested, preview, releaseNotes, releaseTag, savedDepth, saveDepth } from '../firmware/archive.mjs'
 import { archivePage, requestedFirmware } from './device-control.mjs'
 import { digest, readPackage } from './ota.mjs'
 
@@ -117,6 +117,7 @@ function recovery(t) {
   const key = Buffer.alloc(32, 42)
   const host = 'test.invalid'
   write('../funnel', host)
+  write('../key', key)
 
   function add(version, { tested = true, variant, tag = releaseTag(version) } = {}) {
     const image = testImage(tag, host, pem, key, variant)
@@ -132,6 +133,95 @@ function recovery(t) {
 
   return { directory, key, add, write }
 }
+
+test('history defaults to five and a one-off preview never changes the saved depth', t => {
+  const { directory, build, write } = fixture(t)
+
+  for (let i = 1; i <= 6; i++) {
+    build(i)
+  }
+
+  const names = readdirSync(directory)
+  assert.equal(preview({ directory }).count, 1)
+  assert.equal(saveDepth('2', directory), 2)
+  assert.equal(preview({ directory }).count, 4)
+  assert.equal(preview({ directory, keep: 1 }).count, 5)
+  assert.equal(savedDepth(directory), 2)
+
+  for (const value of [0, -2, 0.5, '1e2', '02', ' ', 'Infinity', '1000000000']) {
+    assert.throws(() => saveDepth(value, directory))
+    assert.throws(() => preview({ directory, keep: value }))
+  }
+
+  assert.equal(savedDepth(directory), 2)
+  assert.deepEqual(readdirSync(directory), names)
+  write('../ota-keep', 'invalid')
+  assert.throws(() => preview({ directory }))
+  assert.equal(saveDepth(5, directory), 5)
+})
+
+test('a shallow history protects the running build and a restorable predecessor after a downgrade', t => {
+  const { directory, add, write } = recovery(t)
+  const kept = current => preview({ directory, keep: 1, current }).rows
+    .filter(row => row.retention === 'keep').map(row => row.build)
+  add(35)
+  add(36)
+  add(37)
+  add(38)
+  assert.deepEqual(kept(), [38, 37])
+  assert.deepEqual(kept('v1.25'), [38, 37, 36])
+  assert.deepEqual(kept('37'), [38, 37, 36])
+  assert.throws(() => kept('v1.99'))
+  add(39, { tested: false })
+  assert.deepEqual(kept(37), [39, 38, 37, 36])
+  add(40, { tested: false })
+  assert.deepEqual(kept(39), [40, 39, 38])
+  write('../funnel', 'different.invalid')
+  assert.deepEqual(kept(38), [40, 38, 37, 36, 35])
+})
+
+test('the previous test mark cannot hide an older compatible rollback image', t => {
+  const { directory, add } = recovery(t)
+  add(36)
+  add(37, { tag: 'incompatible' })
+  add(38)
+  const plan = preview({ directory, keep: 1, current: 38 })
+  assert.equal(plan.rollback, 36)
+  assert.deepEqual(plan.files, [])
+})
+
+test('preview counts complete packages, signed notes and matching marks without touching unrelated files', t => {
+  const { directory, add, write } = recovery(t)
+  const { image, bytes, notes } = add(36)
+  add(37)
+  add(38)
+  write('36.tmp', 'unpublished')
+  write('36-other.tested', '')
+  const names = readdirSync(directory)
+  const plan = preview({ directory, keep: 1 })
+  assert.equal(plan.count, 1)
+  assert.equal(plan.bytes, bytes.length + Buffer.byteLength(notes))
+  assert.deepEqual(plan.files.map(file => file.name), ['36.adv', '36.json', '36-' + digest(image).toString('hex') + '.tested'])
+  assert.deepEqual(readdirSync(directory), names)
+  write(plan.files[2].name, 'bad mark')
+  assert.deepEqual(preview({ directory, keep: 1 }).files, [])
+  assert.throws(() => preview({ directory, current: 36 }))
+})
+
+test('linked files and unverified notes are held out of the cleanup preview', t => {
+  const { directory, build, write } = fixture(t)
+  build(1)
+  build(2)
+  build(3)
+  build(4)
+  linkSync(new URL('1.adv', directory), new URL('other', directory))
+  symlinkSync('other', new URL('2.json', directory))
+  write('3.json', 'invalid')
+  const plan = preview({ directory, keep: 1 })
+  assert.deepEqual(plan.rows.map(row => row.retention), ['keep', 'hold', 'hold', 'hold'])
+  assert.equal(plan.bytes, 0)
+  assert.equal(plan.files.length, 0)
+})
 
 function request(op, current, target, hash = Buffer.alloc(0)) {
   const header = Buffer.alloc(9)
@@ -229,6 +319,9 @@ test('publish keeps the ADV1 image intact and adds signed notes in a private cat
   const run = (...args) => execFileSync(process.execPath, ['firmware/release.mjs', ...args], {
     cwd: temp.path, encoding: 'utf8', stdio: 'pipe'
   })
+  const catalog = (...args) => execFileSync(process.execPath, ['firmware/archive.mjs', ...args], {
+    cwd: temp.path, encoding: 'utf8', stdio: 'pipe'
+  })
   const { version, tag, publicKey } = JSON.parse(run('prepare'))
   const pair = Buffer.alloc(32, 42)
   const host = 'test.invalid'
@@ -245,4 +338,11 @@ test('publish keeps the ADV1 image intact and adds signed notes in a private cat
   assert.equal(entry.build, version)
   assert.deepEqual(readPackage(version, directory).image, image)
   assert.equal(JSON.parse(run('prepare')).version, version + 1)
+  assert.match(catalog('--set-keep', '2'), /Saved OTA history depth: 2/)
+  assert.match(catalog('--keep', '1', '--current', 'v1.14'), /History depth: 1/)
+  assert.match(catalog(), /History depth: 2/)
+  assert.throws(() => catalog('--keep', '1', '--keep', '2'))
+  assert.throws(() => catalog('--tested', '26', '--set-keep', '1'))
+  assert.equal(savedDepth(directory), 2)
+  assert.equal(archive(1, directory)[0].tested, false)
 })
