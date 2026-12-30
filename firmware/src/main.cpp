@@ -1080,7 +1080,7 @@ void loop() {
     draw();
   }
 
-  Ota::confirmBoot();
+  Ota::update();
 
   if (SoundLibrary::installPack && Ota::health.phase == Ota::BootHealth::Passed &&
       SoundPack::poll() && SoundMenu::active) {

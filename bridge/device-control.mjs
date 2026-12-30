@@ -5,6 +5,7 @@ import { callApprovals } from './approval-channel.mjs'
 import { deviceIndex, deviceMessage, sessionIndex } from './device-inbox.mjs'
 import { cacheSnapshot } from './device-cache.mjs'
 import { release } from './ota.mjs'
+import { restoreList, restorePackage } from '../firmware/archive.mjs'
 
 const origin = 'http://127.0.0.1:8764'
 const headers = { 'X-AgentDeck': '1' }
@@ -137,6 +138,10 @@ async function gitSnapshot(request, pairingKey) {
 }
 
 export async function command(data, audio, post, pairingKey) {
+  if (!audio.length && data[0] === 37) {
+    return archivePage(data, pairingKey)
+  }
+
   if (!audio.length && reviewOps.includes(data[0]) && data.length <= 24) {
     const body = data.toString('hex')
     const proof = deviceProof(pairingKey, '/approval', body)
@@ -288,10 +293,66 @@ function encryptReply(key, aad, requestIv, payload, index = 0) {
   return Buffer.concat([size, iv, cipher.update(payload), cipher.final(), cipher.getAuthTag()])
 }
 
-async function sendFirmware(socket, key, aad, iv, request) {
-  const build = release()
+const archivePageSize = 8
+const firstRestoreClient = 38
 
-  if (!build || build.version !== request.readUInt32LE(5) || build.version <= request.readUInt32LE(1)) {
+export async function archivePage(request, key, directory) {
+  if (request.length !== 9 || request[0] !== 37) {
+    return Buffer.from('unavailable')
+  }
+
+  const current = request.readUInt32LE(1)
+  const page = request.readUInt32LE(5)
+
+  if (current < firstRestoreClient || current > 999999999) {
+    return Buffer.from('unavailable')
+  }
+
+  const rows = await restoreList(current, key, directory)
+  const start = page * archivePageSize
+
+  if (page && start >= rows.length) {
+    return Buffer.from('unavailable')
+  }
+
+  const selected = rows.slice(start, start + archivePageSize)
+  const reply = Buffer.alloc(16 + selected.length * 50)
+  reply.write('ADR1')
+  reply.writeUInt32LE(current, 4)
+  reply.writeUInt32LE(page, 8)
+  reply.writeUInt32LE(rows.length, 12)
+
+  for (const [index, row] of selected.entries()) {
+    const offset = 16 + index * 50
+    reply.writeUInt32LE(row.version, offset)
+    reply.writeUInt32LE(row.size, offset + 4)
+    row.hash.copy(reply, offset + 8)
+    reply.write(row.date, offset + 40, 10, 'ascii')
+  }
+
+  return reply
+}
+
+export function requestedFirmware(request, key, directory, latest = release) {
+  if (request[0] === 8 && request.length === 9) {
+    const build = latest()
+
+    return build && build.version === request.readUInt32LE(5) && build.version > request.readUInt32LE(1) ? build : null
+  }
+
+  if (request[0] !== 38 || request.length !== 41 || request.readUInt32LE(1) < firstRestoreClient) {
+    return null
+  }
+
+  const build = restorePackage(request.readUInt32LE(1), request.readUInt32LE(5), key, directory)
+
+  return build && build.hash.equals(request.subarray(9)) ? build : null
+}
+
+async function sendFirmware(socket, key, aad, iv, request) {
+  const build = requestedFirmware(request, key)
+
+  if (!build) {
     socket.end(encryptReply(key, aad, iv, Buffer.from('unavailable')))
 
     return
@@ -403,7 +464,7 @@ export function controlServer(key, allowed, handle = command, snapshot = null) {
         finished = true
         socket.setTimeout(45000)
 
-        if (!audio.length && data.length === 9 && data[0] === 8) {
+        if (!audio.length && (data[0] === 8 || data[0] === 38)) {
           await sendFirmware(socket, key, aad, frame.subarray(0, 12), data).catch(() => socket.destroy())
 
           return

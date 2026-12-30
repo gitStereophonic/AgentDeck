@@ -7,6 +7,16 @@ export const slotSize = 0x180000
 export const digest = bytes => createHash('sha256').update(bytes).digest()
 let cached
 
+// Both publication and recovery must preserve the ability to pair and update again
+export function compatibleImage(image, tag, host, publicKey, pair) {
+  return Boolean(host && publicKey && pair.length === 32 &&
+    image.length >= 65536 && image.length <= slotSize && image.length % 16 === 0 &&
+    image[0] === 0xe9 && image.readUInt16LE(12) === 9 && image[23] === 1 &&
+    image.readUInt32LE(32) === 0xabcd5432 && image.includes(tag + '\0') &&
+    image.includes(host + '\0') && image.includes(publicKey) && image.includes(pair) &&
+    digest(image.subarray(0, -32)).equals(image.subarray(-32)))
+}
+
 export function versions(directory = releases) {
   const files = readdirSync(directory, { withFileTypes: true })
   const builds = []
