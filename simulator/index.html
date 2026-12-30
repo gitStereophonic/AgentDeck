@@ -33,6 +33,7 @@
       <button id="settingsButton" data-key="o"><kbd>O</kbd> Настройки</button>
       <button id="sleepButton" data-key="z"><kbd>Z</kbd> Погасить</button>
       <button id="connectionButton" data-key="h"><kbd>H</kbd> Связь</button>
+      <button id="otaButton" data-key="u" hidden><kbd>U</kbd> OTA · демо</button>
       <span><button data-key="ArrowLeft">←</button><button data-key="ArrowRight">→</button> Агент</span>
       <span><button data-key="Enter">Enter</button> <span id="enterHint">Детали</span></span>
       <span><button data-key="k">K</button> Команды</span>
@@ -49,6 +50,19 @@
       <button data-key="y" disabled>Y · Разрешить</button>
       <button data-key="n">N · Отклонить</button>
       <button data-key="Escape">Esc · Выйти</button>
+    </nav>
+    <nav id="otaControls" aria-label="Демонстрация обновления прошивки" hidden>
+      <div>
+        <button data-key="ArrowLeft" aria-label="Предыдущий пример OTA">←</button>
+        <strong id="otaCase"></strong>
+        <button data-key="ArrowRight" aria-label="Следующий пример OTA">→</button>
+      </div>
+      <button data-key="r">R · Архив</button>
+      <button data-key="d">D · Разделы</button>
+      <button data-key="Enter">Enter · Проверить</button>
+      <button data-key="y">Y · Восстановить</button>
+      <button data-key=" ">Пробел · Следующий шаг</button>
+      <button data-key="Escape">Esc · Назад</button>
     </nav>
     <nav id="connectionControls" aria-label="Диагностика связи" hidden>
       <div>

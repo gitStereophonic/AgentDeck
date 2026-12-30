@@ -50,6 +50,20 @@ void pages() {
   row(data + 16, 25);
   assert(!catalog.load(data, 66, 38, 8, slot));
   row(data + 16, 26);
+  put(data + 4, 42);
+  put(data + 8, 0);
+  put(data + 12, 1);
+  assert(!catalog.load(data, 66, 42, 0, slot));
+  row(data + 16, 41);
+  assert(!catalog.load(data, 66, 42, 0, slot));
+  put(data + 4, 43);
+  row(data + 16, 42);
+  assert(catalog.load(data, 66, 43, 0, slot));
+  assert(!catalog.load(data, 66, 43, 1, slot));
+  put(data + 4, 38);
+  put(data + 8, 1);
+  put(data + 12, 9);
+  row(data + 16, 26);
   put(data + 20, slot + 16);
   assert(!catalog.load(data, 66, 38, 8, slot));
   put(data + 12, UINT32_MAX);
@@ -74,6 +88,7 @@ void manifest() {
   put(header + 8, choice.size);
   memcpy(header + 12, choice.hash, 32);
   assert(acceptsImage(header, 38, 37, slot, &choice));
+  assert(!acceptsImage(header, 41, 37, slot, &choice));
   assert(!acceptsImage(header, 38, 37, slot, nullptr));
   assert(!acceptsImage(header, 37, 37, slot, nullptr));
   assert(acceptsImage(header, 36, 37, slot, nullptr));
@@ -88,6 +103,13 @@ void manifest() {
   put(header + 8, choice.size);
   put(header + 4, 36);
   assert(!acceptsImage(header, 38, 36, slot, &choice));
+  put(header + 8, choice.size);
+  put(header + 4, 41);
+  choice.version = 41;
+  assert(!acceptsImage(header, 42, 41, slot, &choice));
+  put(header + 4, 42);
+  choice.version = 42;
+  assert(acceptsImage(header, 43, 42, slot, &choice));
 }
 
 int main() {

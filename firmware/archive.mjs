@@ -4,6 +4,7 @@ import { setImmediate as yieldTurn } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 import { compatibleImage, readPackage, releases, versions } from '../bridge/ota.mjs'
+import { firstCompactBuild, firstCycleBuild } from './ota-manifest.mjs'
 
 export const series = { major: 1, first: 12 }
 
@@ -73,10 +74,28 @@ export function markTested(version, directory = releases) {
   }
 }
 
+// The service can outlive a pairing change
+export function currentPair(pair, directory = releases) {
+  return Buffer.isBuffer(pair) && pair.length === 32 && pair.some(Boolean) &&
+    readFileSync(new URL('../key', directory)).equals(pair)
+}
+
+export function matchesDevice(build, pair, directory = releases) {
+  if (!currentPair(pair, directory)) {
+    return false
+  }
+
+  const host = readFileSync(new URL('../funnel', directory), 'utf8').trim().toLowerCase().replace(/\.$/, '')
+  const publicKey = readFileSync(new URL('../ota-public.pem', directory), 'utf8')
+
+  return compatibleImage(build.image, releaseTag(build.version), host, publicKey, pair)
+}
+
 // Only releases with boot self-tests, verified build metadata and an exact local test mark qualify
 export function restorePackage(current, version, pair, directory = releases) {
   if (!Number.isSafeInteger(current) || current > 999999999 || !Number.isSafeInteger(version) ||
-      version < series.first + 14 || version >= current) {
+      version < series.first + 14 || version >= current ||
+      (current >= firstCycleBuild && version < firstCompactBuild)) {
     return null
   }
 
@@ -91,10 +110,8 @@ export function restorePackage(current, version, pair, directory = releases) {
     }
 
     const info = notesFor(directory, version, hex)
-    const host = readFileSync(new URL('../funnel', directory), 'utf8').trim().toLowerCase().replace(/\.$/, '')
-    const publicKey = readFileSync(new URL('../ota-public.pem', directory), 'utf8')
 
-    if (!info || !compatibleImage(build.image, releaseTag(version), host, publicKey, pair)) {
+    if (!info || !matchesDevice(build, pair, directory)) {
       return null
     }
 

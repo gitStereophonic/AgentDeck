@@ -13,6 +13,7 @@ let lists = [[], []]
 let demoChats = []
 let sessionMenu = null
 let reviewDemo = null
+let otaDemo = null
 const pinned = [null, null]
 const picker = $('select')
 const mode = $('#mode')
@@ -981,7 +982,7 @@ function wake() {
 function updateScreen() {
   const [brightness, delay, , profile] = panel || preferences
 
-  if (composer.open) {
+  if (composer.open || otaDemo) {
     lastInput = performance.now()
   }
 
@@ -1215,6 +1216,8 @@ function swapAgents() {
 }
 
 function reset() {
+  otaDemo = null
+  reviewDemo = null
   panel = null
   gitOpen = false
   diagnostics = false
@@ -1259,8 +1262,10 @@ function report() {
     preview = null
   }
 
-  const blocked = asleep || !!panel || diagnostics || !!reviewDemo
+  const blocked = asleep || !!panel || diagnostics || !!reviewDemo || !!otaDemo
   $('#scratchButton').hidden = localBridge || !!wifi || !!preview
+  $('#otaButton').hidden = $('#scratchButton').hidden
+  $('#otaControls').hidden = asleep || !otaDemo
   $('#bashButton').hidden = $('#scratchButton').hidden
   $('#toolButton').hidden = $('#scratchButton').hidden
   $('#macButton').hidden = $('#scratchButton').hidden
@@ -1317,6 +1322,9 @@ function report() {
     } else if (diagnostics) {
       reportConnection()
       drawConnection()
+    } else if (otaDemo) {
+      reportOta()
+      drawOta()
     } else if (reviewDemo) {
       const { read, page, result } = reviewDemo
       caption.textContent = 'FN+A · ДЕМО'
@@ -2074,8 +2082,183 @@ function reviewKey(key) {
   report()
 }
 
+// Fictional builds in the offline simulator only. Each step advances locally
+const otaCases = [
+  ['update', 'Обновление', 'Проверь копию утилиты на microSD. После двух перезагрузок она вернётся в A'],
+  ['setup', 'Первый перенос', 'У прежней сборки B статус Undefined. Обе подписи проверены, A прошёл самопроверку. Enter заменит B копией A'],
+  ['validate', 'После M5Launcher', 'У B состояние Undefined. ADV сверит разметку и подпись перед подтверждением B'],
+  ['resume', 'Возврат утилиты', 'После паузы исходная карта снова на месте. Утилита вернётся в A без перезагрузки'],
+  ['blocked', 'Неизвестный A', 'Содержимое A не удалось проверить. Установка заблокирована'],
+  ['recover', 'Завершение переноса', 'Обе подписи проверены, B прошёл самопроверку. Enter закроет журнал. A останется резервной копией'],
+  ['space', 'Мало места в NVS', 'В памяти настроек мало места для журнала. Обновление приостановлено, оба образа сохранены']
+]
+
+function otaKey(key) {
+  if (!otaDemo) {
+    otaDemo = { index: 0, page: 'update', details: false, restore: false }
+    report()
+
+    return
+  }
+
+  const demo = otaDemo
+  const page = demo.page
+  const first = otaCases[demo.index][0] === page
+
+  if (demo.details) {
+    if (key === 'd' || key === 'Escape') {
+      demo.details = false
+    }
+  } else if (key === 'Escape') {
+    if (page === 'archive' || page === 'confirm') {
+      demo.page = page === 'confirm' ? 'archive' : 'update'
+      demo.restore = false
+    } else {
+      otaDemo = null
+    }
+  } else if (first && [',', '/'].includes(key)) {
+    demo.index = (demo.index + (key === '/' ? 1 : -1) + otaCases.length) % otaCases.length
+    demo.page = otaCases[demo.index][0]
+  } else if (first && key === 'd') {
+    demo.details = true
+  } else if (page === 'update' && key === 'r') {
+    demo.page = 'archive'
+  } else if (page === 'archive' && key === 'Enter') {
+    demo.page = 'confirm'
+    demo.deadline = performance.now() + 30000
+  } else if (page === 'confirm' && key === 'y') {
+    demo.restore = performance.now() < demo.deadline
+    demo.page = demo.restore ? 'download' : 'expired'
+  } else if (first && key === 'Enter') {
+    const start = { update: 'download', setup: 'copy', validate: 'valid', resume: 'utility', recover: 'finished' }
+    demo.page = start[page] || page
+  } else if (key === ' ') {
+    const next = { download: 'testA', testA: 'copy', copy: 'testB',
+      testB: demo.index === 1 ? 'reserve' : 'utility', utility: 'done' }
+    demo.page = next[page] || page
+  }
+
+  report()
+}
+
+function reportOta() {
+  const { index, page, details } = otaDemo
+  const [start, name, note] = otaCases[index]
+  const first = page === start && !details
+  const steps = ['download', 'testA', 'copy', 'testB', 'utility']
+  const button = key => $('#otaControls [data-key="' + key + '"]')
+  caption.textContent = 'OTA · ДЕМО'
+  $('#otaControls div').hidden = !first
+  $('#otaCase').textContent = (index + 1) + '/' + otaCases.length + ' · ' + name
+  button('r').hidden = !first || page !== 'update'
+  button('d').hidden = !first
+  button('Enter').hidden = !((first && !['blocked', 'space'].includes(page)) || page === 'archive')
+  const actions = { update: 'Установить', setup: 'Копировать', resume: 'Продолжить', archive: 'Сверить', recover: 'Завершить' }
+  button('Enter').textContent = 'Enter · ' + (actions[page] || 'Проверить')
+  button('y').hidden = page !== 'confirm'
+  button(' ').hidden = !steps.includes(page)
+
+  const tips = {
+    archive: 'В примере доступна одна совместимая сборка. Enter открывает проверку перед записью',
+    confirm: 'Y запускает демонстрацию восстановления из архива. Esc возвращает к списку',
+    expired: 'Время подтверждения истекло. Закрой демо и выбери сборку заново',
+    reserve: 'Теперь в B работает новая версия. В A осталась её проверенная копия',
+    valid: 'Разметка и образ подтверждены. Повторно открой U перед следующим обновлением',
+    finished: 'Журнал закрыт. AgentDeck остаётся в B, резервная версия в A и настройки сохранены',
+    done: 'AgentDeck работает в B. Исходная утилита восстановлена в A'
+  }
+  const hint = details ? 'Диагностика разделов. D или Esc для возврата' : first ? note :
+    tips[page] || 'Пробел показывает следующий этап. На ADV цикл продвигается автоматически'
+  $('output').textContent = 'Демо без записи на плату. ' + hint
+}
+
+function drawOta() {
+  const { page, details, index, restore, deadline } = otaDemo
+  const aqua = '#68efd5', gold = '#ffdb71', gray = '#acb9d8'
+  const active = index === 1 ? 'A' : 'B'
+  const current = index === 0 ? 'v1.31' : 'v1.30'
+  const target = restore ? 'v1.30' : index === 0 ? 'v1.32' : current
+  const name = 'FieldTool.bin'
+  const panel = page === 'confirm' ? '#901e32' : '#243c55'
+  const render = (title, keys, ...rows) => {
+    box(0, 16, 240, 16, panel)
+    box(0, 115, 240, 20, panel)
+    text(title, 120, 28)
+    text(keys, 120, 129)
+
+    for (const [value, y, color] of rows) {
+      text(value, 120, y + 8, color)
+    }
+  }
+
+  box(0, 0, 240, 135, '#101426')
+  text('AGENT DECK', 38, 12)
+  text('DEMO', 121, 12, aqua)
+  text('WAIT 0', 170, 12, gray)
+  text('87%', 224, 12, aqua)
+
+  if (details) {
+    render('OTA PARTITIONS   ' + current, 'R refresh   D / Esc back',
+      ['Run ' + active + '   Boot ' + active + '   Target ' + (active === 'B' ? 'A' : 'B'), 36],
+      ['A    0x270000      1536 KiB', 49], ['B    0x530000      1536 KiB', 62],
+      ['OTA state   ' + (page === 'validate' ? 'Undefined' : 'Valid'), 75, gray],
+      ['Layout OK', 88, aqua], ['Self-test passed', 101, aqua])
+  } else if (page === 'archive') {
+    render('OTA ARCHIVE   1/1', 'Enter review    Esc back', ['v1.31 -> v1.30   B > A > B', 39],
+      ['Tested   2026-12-30   1376 KiB', 55, aqua], ['SHA256   123456abcdef', 70, gray],
+      ['Up/Down select    R reload', 92, aqua])
+  } else if (page === 'update' || page === 'confirm') {
+    const confirm = page === 'confirm'
+    const seconds = Math.max(0, Math.ceil((deadline - performance.now()) / 1000))
+    render(confirm ? 'RESTORE OLDER FIRMWARE?' : 'OTA UPDATE',
+      confirm ? 'Y restore    Esc cancel' : 'Enter install  R archive  D info  Esc',
+      [current + ' -> ' + (confirm ? 'v1.30' : target) + '   B > A > B', 37],
+      ['A  ' + name, 52, aqua], ['microSD verified - restore to A', 65, aqua],
+      ['2 restarts   2 x 60 s self-test', 81],
+      [confirm ? 'Replace B   Confirm in ' + seconds + ' s' : 'Replace B   Keep power on', 98, gold])
+  } else if (page === 'setup') {
+    render('FINISH OTA SETUP', 'Enter copy    D info    Esc back', ['B  v1.26 -> v1.30', 38],
+      ['A verified   Self-test passed', 54, aqua], ['B Undefined   Copy A over B', 70, gold],
+      ['1 restart   60 s self-test', 85], ['Keep power on', 100, gold])
+  } else if (page === 'recover') {
+    render('FINISH RECOVERY', 'Enter finish    D info    Esc back', ['B  v1.30   Self-test passed', 39, aqua],
+      ['Keep A  v1.29 as backup', 55], ['Close OTA journal only', 72, gold], ['No image write or restart', 94, aqua])
+  } else if (page === 'validate') {
+    render('RECHECK BOOT B', 'Enter verify    D info    Esc back', ['B  ' + current + '   Undefined', 39, gold],
+      ['Check layout and signed image', 57], ['Mark B valid only on match', 73, aqua],
+      ['No image write or restart', 94, aqua])
+  } else if (page === 'resume') {
+    render('RESUME OTA', 'Enter resume    D info    Esc back', ['Running B   ' + current, 38, aqua],
+      ['Restore utility to A', 54], [name, 69, aqua], ['microSD copy verified', 83, aqua], ['No restart', 99, gold])
+  } else if (page === 'download' || page === 'copy') {
+    render('AGENTDECK  OTA', 'Keep power on', [page === 'copy' ? 'Copying A to B' : 'Downloading to A', 49, aqua],
+      ['65%', 92])
+    box(20, 74, 200, 6, '#354257')
+    box(20, 74, 130, 6, aqua)
+  } else if (page === 'testA' || page === 'testB') {
+    render('AGENTDECK  OTA', 'Keep power on', [target + '   Run ' + page.slice(-1), 41, aqua],
+      ['Finish self-test first', 63], ['Self-test   60 s', 86, gold])
+  } else if (page === 'utility') {
+    render('AGENTDECK  OTA', 'Keep power on', ['Restoring utility to A', 49, aqua], [name, 72],
+      ['B remains active', 94, aqua])
+  } else {
+    const results = { expired: 'Restore expired', valid: 'B validated - reopen OTA', blocked: 'Unknown A - kept intact',
+      finished: 'Setup complete - A retained', space: 'NVS space low - OTA paused',
+      reserve: 'B valid - reserve in A', done: 'B valid - utility ready' }
+    render('AGENTDECK  OTA', ['blocked', 'space'].includes(page) ? 'D info   Esc back' : 'Esc back',
+      [(page === 'expired' ? current : target) + '   Run B', 41, aqua], [results[page], 63])
+  }
+}
+
 function press(key) {
   if (wake()) {
+    return
+  }
+
+  if (otaDemo || (key === 'u' && !localBridge && !reviewDemo && !diagnostics && !panel &&
+      !wifi && !inbox && !sessionMenu && !preview)) {
+    otaKey(key)
+
     return
   }
 
@@ -2648,6 +2831,17 @@ function drawShortcuts(agent) {
 
 function draw() {
   if (asleep) {
+    return
+  }
+
+  if (otaDemo) {
+    if (otaDemo.page === 'confirm' && performance.now() >= otaDemo.deadline) {
+      otaDemo.page = 'expired'
+      report()
+    } else {
+      drawOta()
+    }
+
     return
   }
 

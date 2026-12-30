@@ -4,8 +4,10 @@ import { deviceProof } from './paired.mjs'
 import { callApprovals } from './approval-channel.mjs'
 import { deviceIndex, deviceMessage, sessionIndex } from './device-inbox.mjs'
 import { cacheSnapshot } from './device-cache.mjs'
-import { release } from './ota.mjs'
-import { restoreList, restorePackage } from '../firmware/archive.mjs'
+import { latest, readPackage, releases } from './ota.mjs'
+import { currentPair, matchesDevice, restoreList, restorePackage } from '../firmware/archive.mjs'
+import { firstCycleBuild } from '../firmware/ota-manifest.mjs'
+import { utilityManifest } from '../firmware/utility.mjs'
 
 const origin = 'http://127.0.0.1:8764'
 const headers = { 'X-AgentDeck': '1' }
@@ -140,6 +142,10 @@ async function gitSnapshot(request, pairingKey) {
 export async function command(data, audio, post, pairingKey) {
   if (!audio.length && data[0] === 37) {
     return archivePage(data, pairingKey)
+  }
+
+  if (!audio.length && (data[0] === 39 || data[0] === 40)) {
+    return requestedManifest(data, pairingKey) ?? Buffer.from('unavailable')
   }
 
   if (!audio.length && reviewOps.includes(data[0]) && data.length <= 24) {
@@ -333,20 +339,69 @@ export async function archivePage(request, key, directory) {
   return reply
 }
 
-export function requestedFirmware(request, key, directory, latest = release) {
-  if (request[0] === 8 && request.length === 9) {
-    const build = latest()
+// Signed descriptions let ADV identify installed slots without downloading or activating an image
+export function requestedManifest(request, key, directory = releases) {
+  try {
+    if (request[0] === 40 && request.length === 33) {
+      return currentPair(key, directory) ? utilityManifest(request.subarray(1), new URL('../', directory)) : null
+    }
 
-    return build && build.version === request.readUInt32LE(5) && build.version > request.readUInt32LE(1) ? build : null
+    if (request[0] !== 39 || request.length !== 5) {
+      return null
+    }
+
+    const build = readPackage(request.readUInt32LE(1), directory)
+
+    return matchesDevice(build, key, directory) ? (build.cycle ?? build.manifest) : null
+  } catch {
+    return null
   }
+}
 
-  if (request[0] !== 38 || request.length !== 41 || request.readUInt32LE(1) < firstRestoreClient) {
+export function requestedFirmware(request, key, directory = releases) {
+  const forward = request[0] === 8 && request.length === 9
+  const restore = request[0] === 38 && request.length === 41
+
+  if (!forward && !restore) {
     return null
   }
 
-  const build = restorePackage(request.readUInt32LE(1), request.readUInt32LE(5), key, directory)
+  const current = request.readUInt32LE(1)
+  const wanted = request.readUInt32LE(5)
+  let build
 
-  return build && build.hash.equals(request.subarray(9)) ? build : null
+  if (forward) {
+    try {
+      if (wanted <= current || wanted !== latest(directory)) {
+        return null
+      }
+
+      // The status poll uses a cache, but transfer must recheck the file on disk
+      build = readPackage(wanted, directory)
+
+      if (!matchesDevice(build, key, directory)) {
+        return null
+      }
+    } catch {
+      return null
+    }
+  } else {
+    if (current < firstRestoreClient) {
+      return null
+    }
+
+    build = restorePackage(current, wanted, key, directory)
+
+    if (!build || !build.hash.equals(request.subarray(9))) {
+      return null
+    }
+  }
+
+  if (current < firstCycleBuild) {
+    return build
+  }
+
+  return build.cycle ? { ...build, manifest: build.cycle } : null
 }
 
 async function sendFirmware(socket, key, aad, iv, request) {

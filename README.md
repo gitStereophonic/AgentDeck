@@ -18,6 +18,8 @@ Use a Mac with **Node.js 24** and a local Claude Code or Codex session. Run the 
 
 Open [simulator/index.html](simulator/index.html) from your local checkout in a browser. The demo uses fictional sessions and needs no running services. Press **L** to browse sessions or **F** to inspect the selected repository. The screenshots here show the Russian-language demo
 
+Press **U** in the offline demo. Use **Left/Right** to switch between five OTA scenarios and **Space** to step through simulated restarts. **R** on the update screen opens a sample archive. The examples use fictional builds and never contact an ADV
+
 ### Connect to your sessions
 
 ```sh
@@ -139,11 +141,39 @@ The default history depth is five valid builds. Use `--keep 3` for one preview o
 
 To remove old packages, run `node firmware/archive.mjs --clean --current v1.26` in a Mac terminal with the actual running version. Review the list before typing the exact one-time phrase. Any other answer cancels. The command checks the archive again before deleting files. Keep your backup separate because deletion is permanent
 
+### Keep a utility in slot A
+
+Starting with v1.29, AgentDeck runs in **B** after a successful update. **A** can hold a trusted utility or an AgentDeck backup. Both slots stay at 1,536 KiB. Back up the entire device and keep the signed packages for both slots on the paired Mac. Update the Cardputer service before installing the first compatible build
+
+**First upgrade from B.** Older firmware will overwrite A without checking for a utility. Verify that A is empty or contains a replaceable AgentDeck backup before starting. After the first restart, wait for **Valid** and **Self-test passed** in **U → D**. Exit OTA and reopen **U**. On **FINISH OTA SETUP**, check the two versions before **Enter** copies A over the old B. Wait for the second self-test and check that both **Run** and **Boot** show **B**
+
+**B Undefined** on the setup screen means the old build has a boot record without a confirmation flag. Only the first migration can replace it. Both images must match their signed manifests, the boot records must show a direct move from B to A, and A must be valid and pass its self-test. **Esc** keeps the old B. A missing or rejected record blocks the copy
+
+**Recovery from an interrupted first migration.** If v1.29 keeps reporting **Boot selection blocked** after copying A to B, leave the confirmed A intact. Keep a verified full backup before any repair. A qualified recovery installs the paired, signed v1.30 image in the inactive B for a trial boot while preserving A, settings, partition layout and the original journal. A normal upload or a factory reset is unsafe here
+
+Keep the paired Mac online with the signed v1.30 package. Wait for **Run B**, **Boot B**, **Valid** and **Self-test passed** in **U → D**. Exit and reopen **U**. On **FINISH RECOVERY**, **Enter** closes the interrupted journal after rechecking the images, boot records and original migration. **Esc** leaves it pending. This step keeps v1.29 in A and does not restart the device
+
+From v1.30 the OTA journal stores image details once and alternates compact progress records. **NVS space low** means the settings partition lacks headroom. **NVS allocation failed** means storage rejected the write even with enough reported space. Keep the working slot and settings intact and check the journal before retrying
+
+**Subsequent updates.** If a utility is already in A, register its exact, reviewed standalone ESP32-S3 image on the Mac. For example, replace the file and hash below with the trusted original and its independently verified 64-digit lowercase SHA-256
+
+```sh
+node firmware/utility.mjs --sign /path/to/FieldTool.bin "VERIFIED_SHA256"
+```
+
+Keep the identical file at `/Utilities/FieldTool.bin` on microSD. The command signs a description locally. It does not install the utility. A signature identifies the image and provides no isolation from the rest of the device. Never put an AgentDeck firmware image or a flash backup on the card
+
+1. After using M5Launcher, boot B. If **RECHECK BOOT B** appears, **Enter** rechecks the layout and signed image before marking B valid. Reopen **U**. Stop if the layout, boot record or contents of A cannot be verified
+2. Check the versions, utility name and **microSD verified** on **U**. **Enter** starts **B → A → B**. Keep the card in place, power connected and the Mac online. Each restart requires at least 60 seconds and fresh session data. Exit **U → D** to let the cycle continue
+3. After the second check, **B valid - utility ready** means the original utility was restored to A. If A was empty or held a recognized backup, it keeps a copy of AgentDeck instead
+
+If the card is missing, reinsert the original and reopen **U**. Review **RESUME OTA** before pressing **Enter**. If B fails its trial boot, keep the working A intact. An unrecognized partial write blocks automatic recovery. See the [detailed recovery steps](README.ru.md#цикл-обновления-с-утилитой-в-a)
+
 ### Restore an older build
 
-Update the Cardputer service on the Mac and install v1.26 or later on ADV. Wait for **Valid** and **Self-test passed** in **U → D**, then return to **U** and press **R**. The list shows older compatible builds from v1.14 onward with signed metadata and a local `tested` mark for the exact image
+On v1.26 or later, wait for **Valid** and **Self-test passed** in **U → D**, exit and reopen **U**, then press **R**. Only older builds with signed metadata and a local `tested` mark for the exact image are eligible. On cycle-capable firmware, start from B and choose another compatible build from v1.30 onward that understands the compact journal. Earlier clients can restore builds from v1.14 onward
 
-Use **Up/Down** to choose a build. **Enter** opens a preview. Check the version and destination slot. **Esc** cancels. Only **Y** within 30 seconds starts writing to the inactive slot, replacing its previous contents. Keep power connected until the restored build passes its own self-test
+Use **Up/Down** to choose a build. **Enter** opens a preview. Check the version, slots and utility copy. **Esc** cancels. Only **Y** within 30 seconds starts the restore. Starting with v1.29 the same two-restart cycle replaces both firmware copies and restores the utility if present
 
 Normal **U** updates still require a newer version. Use that path to return to the latest release, including from versions that lack the archive menu
 

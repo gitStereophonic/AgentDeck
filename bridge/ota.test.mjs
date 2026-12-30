@@ -13,7 +13,8 @@ import { pathToFileURL } from 'node:url'
 import {
   archive, cleanArchive, markTested, preview, releaseNotes, releaseTag, savedDepth, saveDepth
 } from '../firmware/archive.mjs'
-import { archivePage, requestedFirmware } from './device-control.mjs'
+import { cycleProfile, firstCompactBuild, header, signed } from '../firmware/ota-manifest.mjs'
+import { archivePage, requestedFirmware, requestedManifest } from './device-control.mjs'
 import { digest, readPackage } from './ota.mjs'
 
 function fixture(t) {
@@ -41,7 +42,7 @@ function fixture(t) {
     return { bytes, notes: releaseNotes(version, hash, builtAt, 'Update lists', privateKey) }
   }
 
-  return { directory, write, build, builtAt, pem: publicKey.export({ type: 'spki', format: 'pem' }) }
+  return { directory, write, build, builtAt, privateKey, pem: publicKey.export({ type: 'spki', format: 'pem' }) }
 }
 
 test('archive distinguishes legacy file dates from signed build notes without changing any package', t => {
@@ -102,7 +103,7 @@ test('corrupt packages and altered notes do not hide valid releases or expose un
   assert.equal(readPackage(12, directory).image.toString(), 'fixture')
 })
 
-function testImage(tag, host, publicKey, pair, variant = 0) {
+function testImage(tag, host, publicKey, pair, variant = 0, cycle = false) {
   const image = Buffer.alloc(65536)
   image[0] = 0xe9
   image[12] = 9
@@ -113,28 +114,36 @@ function testImage(tag, host, publicKey, pair, variant = 0) {
   image.write(publicKey, 256)
   pair.copy(image, 1024)
   image[1100] = variant
+
+  if (cycle) {
+    image.write(cycleProfile, 1200)
+  }
+
   digest(image.subarray(0, -32)).copy(image, image.length - 32)
 
   return image
 }
 
 function recovery(t) {
-  const { directory, write, build, pem } = fixture(t)
+  const { directory, write, build, pem, privateKey } = fixture(t)
   const key = Buffer.alloc(32, 42)
   const host = 'test.invalid'
   write('../funnel', host)
   write('../key', key)
 
-  function add(version, { tested = true, variant, tag = releaseTag(version) } = {}) {
-    const image = testImage(tag, host, pem, key, variant)
-    const { bytes, notes } = build(version, image)
+  function add(version, { tested = true, variant, tag = releaseTag(version), cycle = false } = {}) {
+    const image = testImage(tag, host, pem, key, variant, cycle)
+    const { bytes: legacy, notes } = build(version, image)
+    const profile = cycle ? signed(header('ACY1', version, image.length, digest(image)), privateKey) : Buffer.alloc(0)
+    const bytes = Buffer.concat([legacy, profile])
+    write(version + '.adv', bytes)
     write(version + '.json', notes)
 
     if (tested) {
       markTested(version, directory)
     }
 
-    return { image, bytes, notes }
+    return { image, bytes, notes, legacy, profile }
   }
 
   return { directory, key, add, write }
@@ -407,7 +416,7 @@ test('only explicit restore can downgrade and it rechecks the exact image and te
   const { image } = add(37)
   const hash = digest(image)
   const restore = request(38, 38, 37, hash)
-  const fetch = data => requestedFirmware(data, key, directory, () => readPackage(37, directory))
+  const fetch = data => requestedFirmware(data, key, directory)
   assert.deepEqual(fetch(restore).image, image)
   assert.deepEqual(fetch(request(8, 36, 37)).image, image)
 
@@ -428,14 +437,76 @@ test('only explicit restore can downgrade and it rechecks the exact image and te
   assert.equal(fetch(next), null)
 })
 
-test('publish keeps the ADV1 image intact and adds signed notes in a private catalog', t => {
+test('the first cycle release supports legacy bootstrap and only compatible rollback targets', async t => {
+  const { directory, key, add, write } = recovery(t)
+  const fetch = data => requestedFirmware(data, key, directory)
+  const info = version => requestedManifest(request(39, version, 0).subarray(0, 5), key, directory)
+  const old = add(38)
+  const first = add(41, { cycle: true })
+  const bootstrap = fetch(request(8, 38, 41))
+  assert.deepEqual(Buffer.concat([bootstrap.manifest, bootstrap.image]), first.legacy)
+  assert.equal(info(38).toString('ascii', 0, 4), 'ADV1')
+  assert.deepEqual(info(41), first.profile)
+  assert.equal(info(39), null)
+  assert.equal(requestedManifest(request(39, 41, 0), key, directory), null)
+  assert.equal(fetch(request(38, 41, 38, digest(old.image))), null)
+  assert.equal((await archivePage(request(37, 41, 0), key, directory)).readUInt32LE(12), 0)
+  assert.equal(preview({ current: 41, directory }).rollback, undefined)
+
+  const second = add(42, { cycle: true })
+  assert.equal(fetch(request(8, 38, 41)), null)
+  assert.deepEqual(fetch(request(8, 41, 42)).manifest, second.profile)
+  assert.ok(!requestedFirmware(request(8, 41, 42), Buffer.alloc(32), directory))
+  write('../key', Buffer.alloc(32, 10))
+  assert.ok(!fetch(request(8, 41, 42)))
+  assert.equal(info(41), null)
+  write('../key', key)
+  assert.equal(preview({ current: 42, directory }).rollback, undefined)
+  assert.equal(fetch(request(38, 42, 41, digest(first.image))), null)
+  assert.equal((await archivePage(request(37, 42, 0), key, directory)).readUInt32LE(12), 0)
+  add(43, { cycle: true, tested: false })
+  assert.equal(preview({ current: 43, directory }).rollback, 42)
+  const page = await archivePage(request(37, 43, 0), key, directory)
+  assert.equal(page.readUInt32LE(12), 1)
+  assert.equal(page.readUInt32LE(16), 42)
+  const restore = request(38, 43, 42, digest(second.image))
+  assert.deepEqual(fetch(restore).manifest, second.profile)
+  write('42.adv', second.legacy)
+  assert.equal(fetch(restore), null)
+  assert.equal(info(42), null)
+  assert.equal((await archivePage(request(37, 43, 0), key, directory)).readUInt32LE(12), 0)
+})
+
+test('a release cannot lose, change or borrow its signed profile', t => {
+  const { directory, key, add, write } = recovery(t)
+  const old = add(38)
+  const first = add(41, { cycle: true })
+  const replacement = add(41, { cycle: true, variant: 2 })
+  const altered = Buffer.from(first.profile)
+  altered[44] ^= 1
+  const badSignature = Buffer.from(first.profile)
+  badSignature[badSignature.length - 1] ^= 1
+
+  for (const trailer of [Buffer.alloc(0), altered, badSignature, replacement.profile,
+    first.profile.subarray(0, -1), Buffer.concat([first.profile, Buffer.of(0)])]) {
+    write('41.adv', Buffer.concat([first.legacy, trailer]))
+    assert.throws(() => readPackage(41, directory), /cycle profile/)
+    assert.equal(requestedFirmware(request(8, 38, 41), key, directory), null)
+  }
+
+  write('38.adv', Buffer.concat([old.bytes, first.profile]))
+  assert.throws(() => readPackage(38, directory), /trailer/)
+})
+
+test('publish signs the cycle profile while keeping the bootstrap image intact', t => {
   const temp = mkdtempDisposableSync(join(tmpdir(), 'agentdeck-release-'))
   t.after(() => temp.remove())
   const path = name => join(temp.path, name)
   mkdirSync(path('bridge'))
   mkdirSync(path('firmware/.pio/build/adv'), { recursive: true })
 
-  for (const name of ['bridge/ota.mjs', 'firmware/archive.mjs', 'firmware/archive-cleanup.mjs', 'firmware/release.mjs']) {
+  for (const name of ['bridge/ota.mjs', 'firmware/archive.mjs', 'firmware/archive-cleanup.mjs',
+    'firmware/release.mjs', 'firmware/ota-manifest.mjs']) {
     copyFileSync(new URL('../' + name, import.meta.url), path(name))
   }
 
@@ -446,11 +517,15 @@ test('publish keeps the ADV1 image intact and adds signed notes in a private cat
     cwd: temp.path, encoding: 'utf8', stdio: 'pipe'
   })
   const { version, tag, publicKey } = JSON.parse(run('prepare'))
+  assert.equal(version, firstCompactBuild)
+  assert.equal(tag, 'AgentDeck-ADV/000000042 v1.30')
   const pair = Buffer.alloc(32, 42)
   const host = 'test.invalid'
   writeFileSync(path('firmware/.agentdeck/key'), pair)
   writeFileSync(path('firmware/.agentdeck/funnel'), host)
-  const image = testImage(tag, host, publicKey, pair)
+  writeFileSync(path('firmware/.pio/build/adv/firmware.bin'), testImage(tag, host, publicKey, pair))
+  assert.throws(() => run('publish'), /cycle support/)
+  const image = testImage(tag, host, publicKey, pair, 0, true)
   writeFileSync(path('firmware/.pio/build/adv/firmware.bin'), image)
   const directory = pathToFileURL(path('firmware/.agentdeck/ota') + '/')
   assert.throws(() => run('publish', 'Bad\nnotes'))
@@ -462,14 +537,14 @@ test('publish keeps the ADV1 image intact and adds signed notes in a private cat
   assert.deepEqual(readPackage(version, directory).image, image)
   assert.equal(JSON.parse(run('prepare')).version, version + 1)
   assert.match(catalog('--set-keep', '2'), /Saved OTA history depth: 2/)
-  assert.match(catalog('--keep', '1', '--current', 'v1.14'), /History depth: 1/)
+  assert.match(catalog('--keep', '1', '--current', 'v1.30'), /History depth: 1/)
   assert.match(catalog(), /History depth: 2/)
   assert.throws(() => catalog('--keep', '1', '--keep', '2'))
-  assert.throws(() => catalog('--tested', '26', '--set-keep', '1'))
+  assert.throws(() => catalog('--tested', '42', '--set-keep', '1'))
   assert.throws(() => catalog('--clean'), /--current/)
-  assert.throws(() => catalog('--clean', '--tested', '26'))
-  assert.throws(() => catalog('--clean', '--yes', '--current', '26'))
-  assert.match(catalog('--clean', '--current', '26'), /Removed: 0 files/)
+  assert.throws(() => catalog('--clean', '--tested', '42'))
+  assert.throws(() => catalog('--clean', '--yes', '--current', '42'))
+  assert.match(catalog('--clean', '--current', '42'), /Removed: 0 files/)
   assert.equal(savedDepth(directory), 2)
   assert.equal(archive(1, directory)[0].tested, false)
 })

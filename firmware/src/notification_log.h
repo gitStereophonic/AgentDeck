@@ -22,6 +22,12 @@ namespace Storage {
 bool serviceCard();
 }
 
+namespace Ota {
+namespace Cycle {
+void serviceCard();
+}
+}
+
 namespace NoticeLog {
 enum Kind : uint8_t { Input, Finished, Failure };
 enum State : uint8_t { Loading, Ready, NoCard, FileError, Unavailable };
@@ -304,6 +310,7 @@ void worker(void*) {
             break;
           }
 
+          Ota::Cycle::serviceCard();
           SoundFiles::serviceCard();
           Offline::serviceCard();
           scanning = !linkFailed && Storage::serviceCard();
@@ -359,6 +366,7 @@ void worker(void*) {
 
     while (state.load() != Loading && !recovery.due(millis())) {
       VoiceStore::serviceCard();
+      Ota::Cycle::serviceCard();
       SoundFiles::serviceCard();
       Offline::serviceCard();
       delay(100);

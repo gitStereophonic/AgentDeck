@@ -386,6 +386,16 @@ bool Inbox::otherTransferBusy() {
   return GitMonitor::transfer.busy.load() || VoiceSync::transfer.busy.load();
 }
 
+bool Ota::idle() {
+  return Reviews::page == Reviews::Closed && !Reviews::job.busy.load() &&
+         Questions::page == Questions::Closed && !Questions::job.busy.load() && !Questions::probe.busy.load() &&
+         Control::page == Control::Closed && Inbox::page == Inbox::Closed && !Inbox::transfer.busy.load() &&
+         !Inbox::otherTransferBusy() && !Offline::fetching && Offline::page == Offline::Closed &&
+         Outbox::task == Outbox::None && Outbox::page == Outbox::Closed && !GitMonitor::active &&
+         WifiMenu::page == WifiMenu::Closed && !SessionPicker::active && !Settings::active &&
+         !Storage::active && !NoticeView::active && !Diagnostics::active;
+}
+
 void keyboard() {
   auto& keys = M5Cardputer.Keyboard;
 
@@ -548,6 +558,7 @@ void keyboard() {
     GitMonitor::active = false;
     agent.changed = tick;
   } else if (keys.isPressed() == 1 && keys.isKeyPressed('u')) {
+    GitMonitor::active = false;
     Ota::open();
   } else if (state.tab && keys.isPressed() == 1) {
     leftAgent = 1 - leftAgent;
