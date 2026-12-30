@@ -8,7 +8,7 @@ constexpr uint8_t listOp = 16, bodyOp = 10, cacheOp = 18;
 constexpr uint8_t reviewsOp = 20, previewOp = 21, answerOp = 22;
 constexpr uint8_t questionOp = 23, choicesOp = 24, handoffOp = 25;
 constexpr uint8_t questionCheckOp = 28, reportOp = 31;
-constexpr uint8_t reviewsVersion = 5;
+constexpr uint8_t reviewsVersion = 6;
 constexpr int cacheBytes = 4096;
 constexpr int maxRows = 20, maxBody = 12032;
 

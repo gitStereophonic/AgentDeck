@@ -179,7 +179,7 @@ bool loadSessions(const uint8_t* data, int length) {
 namespace LocalPoll {
 constexpr uint32_t interval = 1250, retry = 1800, maxAge = 4600;
 struct Probe {
-  uint8_t bytes[36] = {'A','D','Q','C'};
+  uint8_t bytes[36] = {'A','D','Q','D'};
   uint32_t sent;
 };
 

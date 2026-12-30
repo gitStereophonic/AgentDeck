@@ -4,7 +4,7 @@
 #include <string.h>
 
 namespace Reviews {
-constexpr uint8_t focusedAction = 10;
+constexpr uint8_t focusedAction = 10, scratchAction = 11;
 constexpr uint8_t reportSize = 54, historyLimit = 32;
 
 // The four-byte reference identifies a row for display only
@@ -43,7 +43,7 @@ struct Report {
     for (int i = 0; i < data[3]; i++) {
       const auto row = read(data + 4 + i * reportSize);
 
-      if (!row.action || row.action > focusedAction || row.status > 10 || row.flags > 7 ||
+      if (!row.action || row.action > scratchAction || row.status > 10 || row.flags > 7 ||
           row.offset < -720 || row.offset > 840 || row.acknowledged() != bool(row.received) ||
           (row.acknowledged() && !row.previewed()) || !row.created || !row.updated ||
           (row.status >= 1 && row.status <= 3 && !row.acknowledged()) ||
@@ -70,7 +70,9 @@ inline const char* reportReason(uint8_t reason) {
     "Uncommitted changes", "Empty index", "Diff changed", "Invalid preview", "Preview too large",
     "Detached HEAD", "Invalid remote", "Already merged", "Empty diff", "Unreadable diff",
     "Invalid deletion", "Branch in use", "Invalid review", "Invalid branch", "Merge source changed",
-    "Unresolved merge"
+    "Unresolved merge", "Scratch in use", "Scratch changed", "Scan incomplete", "Scan timed out",
+    "Activity unknown", "Nested repository", "Mount detected", "Unsafe object", "Shared store",
+    "Scan limit reached", "Inventory too large", "Source unavailable"
   };
 
   return reason < sizeof(reasons) / sizeof(reasons[0]) ? reasons[reason] : "Check Mac for details";

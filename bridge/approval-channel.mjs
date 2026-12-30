@@ -160,6 +160,17 @@ async function serve(socket, queue, questions) {
     const source = { sessionId: request.sessionId, cwd: request.cwd, pid: peer.pid }
     const result = await step('bash_permission', () => queue.bash(source, request.input, signal), r => r.status)
     send({ result })
+  } else if (request.op === 'scratch' && ['claude', 'codex'].includes(peer.role)) {
+    const source = { agent: peer.role === 'codex' ? 1 : 0, sessionId: request.sessionId, cwd: request.cwd,
+      ...(peer.role === 'codex' ? { turn: request.turn } : { pid: peer.pid }) }
+    const keepAlive = setInterval(() => socket.write(' '), 90_000)
+
+    try {
+      const result = await step('scratch', () => queue.scratch(source, request.input, signal), r => r.status)
+      send({ result })
+    } finally {
+      clearInterval(keepAlive)
+    }
   } else if (peer.role === 'codex' && request.op === 'confirm_command') {
     const source = { sessionId: request.sessionId, cwd: request.cwd, turn: request.turn }
     const result = await step('codex_permission', () => queue.codex(source, request.input, signal), r => r.status)

@@ -8,7 +8,7 @@ Page page = Closed;
 Inbox::Transfer job;
 constexpr uint8_t testAction = 5, deleteAction = 6, fullAction = 7, bashAction = 8, codexAction = 9;
 const char* actions[] = {"", "commit", "push", "merge", "post", "test", "delete", "approve full",
-                         "bash", "codex", "approve focused"};
+                         "bash", "codex", "approve focused", "scratch"};
 const char* results[] = {"Unknown", "Approved", "Declined", "Test only", "Expired", "Stale", "Cancelled",
                          "Waiting", "Checking", "Mac route", "Back to app"};
 const char* notice;
@@ -80,7 +80,7 @@ void fetch(uint8_t op, const uint8_t* id = nullptr, const char* decision = nullp
   job.historyList = op == Inbox::reportOp && !id;
 
   if (job.historyList) {
-    job.request[1] = 1;
+    job.request[1] = 2;
   } else if (op == Inbox::reviewsOp) {
     job.request[1] = Inbox::reviewsVersion;
     listRevision = Alerts::approvals.revision;
@@ -265,6 +265,14 @@ struct Summary {
   void draw() {
     field("session");
 
+    if (action == scratchAction) {
+      const bool valid = field("agent") && field("path", 2) && field("files") &&
+        field("links") && field("bytes") && field("changesCount");
+      canApprove = valid && readFull;
+
+      return;
+    }
+
     if (action == codexAction) {
       const bool directory = field("workdir", 2, true);
       const bool command = field("command", 3);
@@ -386,7 +394,7 @@ void update() {
 
   if (op == Inbox::answerOp) {
     // A late or reused ticket also returns 4. Only a ticket report can explain it
-    last.reply = data && job.size == 4 && data[3] <= 7 ? data[3] : 0;
+    last.reply = data && job.size == 4 && data[3] <= 8 ? data[3] : 0;
     last.checkOnce = !last.reply || last.reply == 4 || last.reply == 7;
     finish(nullptr);
     page = Outcome;
@@ -442,7 +450,7 @@ void update() {
     for (int i = 0; i < nextCount; i++) {
       const int code = data[20 + 49 * i];
 
-      if (code < 1 || code > focusedAction) {
+      if (code < 1 || code > scratchAction) {
         listFailure("Invalid action");
 
         return;
@@ -499,7 +507,7 @@ void update() {
   }
 
   page = Confirm;
-  canApprove = action != codexAction && action != focusedAction;
+  canApprove = action != codexAction && action != focusedAction && action != scratchAction;
   readFull = false;
   displayed = false;
 }
@@ -649,6 +657,10 @@ uint16_t resultColor(uint8_t status) {
 }
 
 const char* resultName(uint8_t code, uint8_t status) {
+  if (status == 1 && code == scratchAction) {
+    return "Approved - verify before use";
+  }
+
   if (status == 1 && (code == bashAction || code == codexAction)) {
     return "Allowed once";
   }
@@ -733,7 +745,8 @@ void draw() {
   if (page == Reading || page == Confirm) {
     const bool connected = online();
     const int seconds = max(0, int32_t(deadline - millis()) / 1000);
-    text(action == codexAction ? String("Codex / run") : action == focusedAction ?
+    text(action == scratchAction ? String("Delete scratch") :
+         action == codexAction ? String("Codex / run") : action == focusedAction ?
          String("approve focused") : String("Claude / ") + actions[action], 65, 20, TFT_WHITE);
     text(String(seconds) + "s", 218, 20, TFT_YELLOW);
 
@@ -760,8 +773,9 @@ void draw() {
       }
 
       if (canApprove) {
-        box(0, 117, 80, 18, action == deleteAction ? 0x98c0 : 0x036b);
-        text(isCommand() ? "Y run once" : action == deleteAction ? "Y delete" :
+        const bool deleting = action == deleteAction || action == scratchAction;
+        box(0, 117, 80, 18, deleting ? 0x98c0 : 0x036b);
+        text(isCommand() ? "Y run once" : deleting ? "Y delete" :
              action == testAction ? "Y test" : action == focusedAction ? "Y focused" : "Y approve", 40, 122, TFT_WHITE);
       } else {
         text("Read first", 40, 122, TFT_YELLOW);
@@ -825,9 +839,10 @@ void draw() {
       box(2, y - 3, 236, 14, 0x21ec);
     }
 
-    const bool wide = row[16] == fullAction || row[16] == focusedAction;
+    const bool wide = row[16] == fullAction || row[16] == focusedAction || row[16] == scratchAction;
     const bool codex = row[16] == codexAction;
-    text(codex ? "Codex" : actions[row[16]], wide ? 50 : 29, y, codex ? accent : TFT_YELLOW);
+    text(codex ? "Codex" : row[16] == scratchAction ? "Delete scratch" : actions[row[16]],
+         wide ? 50 : 29, y, codex ? accent : TFT_YELLOW);
     caption(name, wide ? 168 : 146, y, wide ? 22 : 29, i == cursor ? tick / 2 : 0, TFT_WHITE);
   }
 

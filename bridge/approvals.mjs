@@ -5,6 +5,7 @@ import { acceptsWorktree, approvalGit, approvalGitFailure, validFocus } from './
 import { alertToken, approvalAlert } from './approval-alerts.mjs'
 import { bashInput, inspectBash } from './bash-permission.mjs'
 import { projectTrust } from './approval-trust.mjs'
+import { scratchRegistry, scratchRequests } from './approval-scratch.mjs'
 import { diagnostic, diagnosticError, record, step } from './approval-diagnostics.mjs'
 
 const fields = new Map([
@@ -104,8 +105,10 @@ async function directoryIdentity(path) {
 
 export function approvalQueue(listAgents, {
   lifetime = approvalLifetime, git = approvalGit, notify, fitsDevice = () => true,
-  identifySession, trust = projectTrust, directory = directoryIdentity
+  identifySession, trust = projectTrust, directory = directoryIdentity,
+  registry = scratchRegistry({ identifySession, trust })
 } = {}) {
+  const scratch = scratchRequests(registry, enqueue)
   const pending = new Map()
   const receipts = new Map()
   const history = []
@@ -116,6 +119,7 @@ export function approvalQueue(listAgents, {
   let bashUntil = 0
   let codexUntil = 0
   let focusedUntil = 0
+  let scratchUntil = 0
 
   // Keep device metadata in memory only, separate from proposals and Mac reviews
   function report(entry, status, reason = entry.retryReason) {
@@ -157,8 +161,12 @@ export function approvalQueue(listAgents, {
     entry.alert = null
   }
 
-  async function snapshot(owner, proposal, rechecking = false) {
+  async function snapshot(owner, proposal, rechecking = false, signal) {
     const { sessionId, cwd, pid: requester } = owner
+
+    if (proposal.action === 'scratch') {
+      return scratch.check(owner, proposal, signal)
+    }
 
     if (proposal.action === 'codex') {
       if (!printable(cwd, 512) || !cwd.startsWith('/') || await trust(cwd) !== 'trusted') {
@@ -375,6 +383,10 @@ export function approvalQueue(listAgents, {
   }
 
   function remainingConnection(entry) {
+    if (entry.proposal.action === 'scratch') {
+      return scratchUntil - performance.now()
+    }
+
     if (entry.proposal.action === 'approve focused') {
       return focusedUntil - performance.now()
     }
@@ -413,7 +425,11 @@ export function approvalQueue(listAgents, {
       return { status: 'invalid_session' }
     }
 
-    const initial = await step('snapshot', () => snapshot(source, proposal), item => item.error ?? 'ok')
+    if (proposal.action === 'scratch' && performance.now() >= scratchUntil) {
+      return { status: 'adv_update_or_connection_required' }
+    }
+
+    const initial = await step('snapshot', () => snapshot(source, proposal, false, signal), item => item.error ?? 'ok')
       .catch(error => ({ error: 'sessions_unavailable', details: diagnostic(error) }))
 
     if (signal.aborted) {
@@ -438,7 +454,7 @@ export function approvalQueue(listAgents, {
       return { status: 'queue_full' }
     }
 
-    const ttl = deviceOnly ? Math.min(lifetime, 120_000) : lifetime
+    const ttl = deviceOnly && proposal.action !== 'scratch' ? Math.min(lifetime, 120_000) : lifetime
 
     return new Promise(resolve => {
       const created = Date.now()
@@ -517,12 +533,12 @@ export function approvalQueue(listAgents, {
     }
   }
 
-  function summary(receipt, supportsFocused = false) {
+  function summary(receipt, supportsFocused = false, supportsScratch = false) {
     // A final recheck still needs the Bridge even after the buttons disappear
     const active = [...pending.values()].filter(e => e.expires > Date.now())
 
     if (receipt === undefined) {
-      return { count: active.length, generation }
+      return { count: Math.max(active.length, Number(scratch.active())), generation }
     }
 
     // A late heartbeat cannot reclaim a request already released to Desktop
@@ -536,6 +552,7 @@ export function approvalQueue(listAgents, {
     deviceUntil = performance.now() + 10_000
     codexUntil = state >= 0 ? deviceUntil : 0
     focusedUntil = supportsFocused ? deviceUntil : 0
+    scratchUntil = supportsScratch && state >= 0 ? deviceUntil : 0
     bashUntil = state >= 0 || receipt >>> 31 ? deviceUntil : 0
 
     if (state >= 0) {
@@ -565,7 +582,8 @@ export function approvalQueue(listAgents, {
   }
 
   async function recheck(entry) {
-    const now = await step('recheck', () => snapshot(entry.source, entry.proposal, true), item => item.error ?? 'ok')
+    const now = await step('recheck', () => snapshot(entry.source, entry.proposal, true, entry.signal),
+      item => item.error ?? 'ok')
       .catch(() => ({ error: 'sessions_unavailable' }))
 
     if (pending.get(entry.id) !== entry || Date.now() >= entry.expires) {
@@ -644,7 +662,7 @@ export function approvalQueue(listAgents, {
     }
 
     const round = entry.round
-    const reason = await recheck(entry)
+    const reason = entry.proposal.action === 'scratch' ? await scratch.preview(entry) : await recheck(entry)
 
     if (!entry.alert || entry.deciding || entry.round !== round || pending.get(id) !== entry ||
         remainingConnection(entry) <= 0) {
@@ -683,9 +701,17 @@ export function approvalQueue(listAgents, {
     return { ticket: entry.ticket, action: entry.proposal.action, expires: entry.expires, body }
   }
 
-  function answer(ticket, word) {
+  function answer(ticket, word, asyncCheck = false) {
     const entry = ticket && [...pending.values()].find(item =>
       item.alert && remainingConnection(item) > 0 && item.ticket === ticket && !item.needsPreview)
+
+    // The signed answer is claimed synchronously. Poll its ticket during the long rescan
+    if (asyncCheck && word === 'scratch' && entry?.proposal.action === word && !entry.deciding &&
+        Date.now() < entry.expires) {
+      decide(entry, word).catch(() => finish(entry, 'stale', 'scratch_incomplete'))
+
+      return 'checking'
+    }
 
     return decide(entry, word)
   }
@@ -807,5 +833,6 @@ export function approvalQueue(listAgents, {
     }
   }
 
-  return { request, bash, codex, list, noticeState, opened, review, summary, preview, answer, outcome, reports }
+  return { request, scratch: scratch.request, bash, codex, list, noticeState, opened, review, summary,
+    preview, answer, outcome, reports }
 }

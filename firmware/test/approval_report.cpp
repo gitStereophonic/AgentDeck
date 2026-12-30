@@ -44,7 +44,10 @@ int main() {
   invalid(1, size - 1);
   invalid(3, 0);
   invalid(4, 0);
-  invalid(4, focusedAction + 1);
+  item[0] = scratchAction;
+  assert(Report::valid(data, size, true));
+  assert(Report::read(item).action == scratchAction);
+  invalid(4, scratchAction + 1);
   invalid(5, 11);
   invalid(5, 3);
   invalid(7, 8);
@@ -70,6 +73,8 @@ int main() {
   invalid(5, 2);
   assert(!strcmp(reportReason(1), "ADV disconnected"));
   assert(!strcmp(reportReason(30), "Unresolved merge"));
+  assert(!strcmp(reportReason(31), "Scratch in use"));
+  assert(!strcmp(reportReason(42), "Source unavailable"));
   assert(!strcmp(reportReason(255), "Check Mac for details"));
 
   for (int i = 1; i < historyLimit; i++) {

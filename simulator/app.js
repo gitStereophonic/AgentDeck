@@ -12,6 +12,7 @@ let live = localBridge
 let lists = [[], []]
 let demoChats = []
 let sessionMenu = null
+let scratchDemo = null
 const pinned = [null, null]
 const picker = $('select')
 const mode = $('#mode')
@@ -1254,7 +1255,9 @@ function report() {
     preview = null
   }
 
-  const blocked = asleep || !!panel || diagnostics
+  const blocked = asleep || !!panel || diagnostics || !!scratchDemo
+  $('#scratchButton').hidden = localBridge || !!wifi || !!preview
+  $('#scratchControls').hidden = asleep || !scratchDemo
   effectsPanel.hidden = blocked || live || !!wifi || !!preview || !!inbox || !!sessionMenu
   $('#controls').hidden = blocked || !!inbox || !!sessionMenu
   $('#settingsControls').hidden = asleep || !panel
@@ -1302,6 +1305,14 @@ function report() {
     } else if (diagnostics) {
       reportConnection()
       drawConnection()
+    } else if (scratchDemo) {
+      const { read, page, result } = scratchDemo
+      caption.textContent = 'FN+A · ДЕМО'
+      $('output').textContent = 'Учебный пример. Решение не отправляется, файлы не удаляются'
+      $('#scratchControls [data-key="y"]').disabled = !!result || !!page || !read
+      $('#scratchControls [data-key="n"]').disabled = !!result || !!page
+      $('#scratchControls [data-key="Enter"]').disabled = !!result
+      drawScratch()
     } else {
       reportSettings()
       drawSettings()
@@ -1917,8 +1928,61 @@ function drawWifi() {
   text(hint, 120, 128, muted, 9)
 }
 
+// Offline example only, with no identifiers or tickets from the live queue
+function drawScratch() {
+  const { page, read, result } = scratchDemo
+  const agent = agents[selected].name
+  const summary = ['session  Example', 'agent  ' + agent, 'path  /tmp/agentdeck-scratch-demo',
+    'files  62620', 'links  179', 'bytes  1572864002', 'changesCount  2']
+  const details = [
+    ['action  delete', 'target  scratch', 'agent  ' + agent, 'session  Example',
+      'path  /tmp/agentdeck-scratch-demo', 'cwd  /demo/project', 'files  62620', 'links  179'],
+    ['bytes  1572864002', 'directories  7201', 'dependencies  62500', 'artifacts  297',
+      'changes  2', 'modified  src/view.js', 'untracked  notes.txt', 'Links will not be followed']
+  ]
+  box(0, 0, 240, 135, '#0b243d')
+  box(0, 0, 240, 20, page ? '#185c96' : '#9a2538')
+  text('DEMO  /  Delete scratch', 7, 14, '#fff', 10, 'left')
+  text(result ? 'Result' : page ? page + '/2' : 'Brief', 230, 14, '#fff', 10, 'right')
+  const lines = result ? [result, 'No files removed'] : page ? details[page - 1] : summary
+
+  lines.forEach((line, index) => {
+    text(line, 8, 33 + index * 11, index === 2 ? '#87eaff' : '#fff', 10, 'left')
+  })
+
+  box(0, 117, 240, 18, '#214466')
+  const buttons = read ? 'Y delete   N deny   Enter details' : 'Read first   N deny   Enter details'
+  text(result ? 'Esc  Exit demo' : page ? 'Enter next    Esc exit' : buttons, 120, 130, '#ffdf85')
+}
+
+function scratchKey(key) {
+  if (key === 'Escape') {
+    scratchDemo = null
+  } else if (!scratchDemo) {
+    scratchDemo = { page: 0, read: false, result: '' }
+  } else if (!scratchDemo.result) {
+    if (key === 'Enter' || (key === '/' && scratchDemo.page === 1)) {
+      scratchDemo.page = (scratchDemo.page + 1) % 3
+      scratchDemo.read ||= !scratchDemo.page
+    } else if (key === ',' && scratchDemo.page) {
+      scratchDemo.page--
+    } else if (!scratchDemo.page && (key === 'n' || (key === 'y' && scratchDemo.read))) {
+      scratchDemo.result = key === 'n' ? 'Declined' : 'Approved - verify before use'
+    }
+  }
+
+  report()
+}
+
 function press(key) {
   if (wake()) {
+    return
+  }
+
+  if (scratchDemo || (!localBridge && key === 'scratch' && !diagnostics && !panel &&
+      !wifi && !inbox && !sessionMenu && !preview)) {
+    scratchKey(key)
+
     return
   }
 
@@ -2153,7 +2217,7 @@ document.addEventListener('click', event => {
   }
 })
 canvas.onclick = event => {
-  if (wake()) {
+  if (wake() || scratchDemo) {
     return
   }
 
@@ -2471,6 +2535,12 @@ function drawShortcuts(agent) {
 
 function draw() {
   if (asleep) {
+    return
+  }
+
+  if (scratchDemo) {
+    drawScratch()
+
     return
   }
 
