@@ -1,12 +1,17 @@
 import { sign, verify } from 'node:crypto'
-import { lstatSync, readFileSync, writeFileSync } from 'node:fs'
+import { lstatSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
+import { setImmediate as yieldTurn } from 'node:timers/promises'
 import { parseArgs } from 'node:util'
-import { readPackage, releases, versions } from '../bridge/ota.mjs'
+import { compatibleImage, readPackage, releases, versions } from '../bridge/ota.mjs'
 
 export const series = { major: 1, first: 12 }
 
 export function labelFor(version) {
   return version < series.first ? 'v' + version : 'v' + series.major + '.' + (version - series.first)
+}
+
+export function releaseTag(version) {
+  return 'AgentDeck-ADV/' + String(version).padStart(9, '0') + ' ' + labelFor(version)
 }
 
 function validNotes(notes) {
@@ -65,6 +70,63 @@ export function markTested(version, directory = releases) {
   if (!lstatSync(file, { throwIfNoEntry: false })?.isFile()) {
     writeFileSync(file, '', { flag: 'wx', mode: 0o600 })
   }
+}
+
+// Only releases with boot self-tests, verified build metadata and an exact local test mark qualify
+export function restorePackage(current, version, pair, directory = releases) {
+  if (!Number.isSafeInteger(current) || current > 999999999 || !Number.isSafeInteger(version) ||
+      version < series.first + 14 || version >= current) {
+    return null
+  }
+
+  try {
+    const build = readPackage(version, directory)
+    const hash = build.manifest.subarray(12, 44)
+    const hex = hash.toString('hex')
+    const tested = lstatSync(marker(directory, version, hex), { throwIfNoEntry: false })
+
+    if (!tested?.isFile() || tested.size !== 0) {
+      return null
+    }
+
+    const info = notesFor(directory, version, hex)
+    const host = readFileSync(new URL('../funnel', directory), 'utf8').trim().toLowerCase().replace(/\.$/, '')
+    const publicKey = readFileSync(new URL('../ota-public.pem', directory), 'utf8')
+
+    if (!info || !compatibleImage(build.image, releaseTag(version), host, publicKey, pair)) {
+      return null
+    }
+
+    return { ...build, hash, date: info.builtAt.slice(0, 10) }
+  } catch {
+    return null
+  }
+}
+
+export async function restoreList(current, pair, directory = releases) {
+  const candidates = new Set()
+
+  for (const file of readdirSync(directory, { withFileTypes: true })) {
+    const match = /^([1-9]\d{0,8})-[a-f0-9]{64}\.tested$/.exec(file.name)
+
+    if (match && file.isFile()) {
+      candidates.add(Number(match[1]))
+    }
+  }
+
+  const rows = []
+
+  for (const version of [...candidates].sort((a, b) => b - a)) {
+    // Let other device requests run between image checks and retain only the summary
+    await yieldTurn()
+    const build = restorePackage(current, version, pair, directory)
+
+    if (build) {
+      rows.push({ version, size: build.image.length, hash: Buffer.from(build.hash), date: build.date })
+    }
+  }
+
+  return rows
 }
 
 export function archive(keep = Infinity, directory = releases) {

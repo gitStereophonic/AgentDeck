@@ -1,7 +1,7 @@
 import { createPublicKey, generateKeyPairSync, sign } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
-import { digest, folder, latest, releases, slotSize } from '../bridge/ota.mjs'
-import { labelFor, releaseNotes, series } from './archive.mjs'
+import { compatibleImage, digest, folder, latest, releases } from '../bridge/ota.mjs'
+import { labelFor, releaseNotes, releaseTag, series } from './archive.mjs'
 
 const privateFile = new URL('ota-signing.pem', folder)
 const publicFile = new URL('ota-public.pem', folder)
@@ -19,7 +19,7 @@ const previous = latest()
 // Partition diagnostics ship with v1.14
 const version = Math.max(series.first + 14, previous + 1)
 const label = labelFor(version)
-const tag = 'AgentDeck-ADV/' + String(version).padStart(9, '0') + ' ' + label
+const tag = releaseTag(version)
 
 if (version > 999999999) {
   throw new Error('OTA version limit reached')
@@ -47,11 +47,7 @@ if (action === 'prepare') {
   const host = readFileSync(new URL('funnel', folder), 'utf8').trim().toLowerCase().replace(/\.$/, '')
   const pair = readFileSync(new URL('key', folder))
 
-  if (!host || pair.length !== 32 || image.length < 65536 || image.length > slotSize || image.length % 16 ||
-      image[0] !== 0xe9 || image.readUInt16LE(12) !== 9 || image[23] !== 1 ||
-      image.readUInt32LE(32) !== 0xabcd5432 || !image.includes(tag + '\0') ||
-      !image.includes(host + '\0') || !image.includes(publicKey) || !image.includes(pair) ||
-      !digest(image.subarray(0, -32)).equals(image.subarray(-32))) {
+  if (!compatibleImage(image, tag, host, publicKey, pair)) {
     throw new Error('Rebuild AgentDeck ADV with the current host, version and keys before publishing')
   }
 
