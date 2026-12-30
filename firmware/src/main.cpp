@@ -1,4 +1,5 @@
 #include <M5Cardputer.h>
+#include <HWCDC.h>
 #include <Preferences.h>
 #include <WiFi.h>
 #include <WiFiUdp.h>
@@ -811,6 +812,23 @@ struct ContextBar {
   }
 } contextBars[2];
 
+void drawBattery(const BatteryLevel& battery) {
+  if (battery.usbActive()) {
+    box(195, 3, 2, 3, TFT_YELLOW);
+    box(199, 3, 2, 3, TFT_YELLOW);
+    box(194, 6, 8, 3, TFT_YELLOW);
+    box(195, 9, 6, 1, TFT_YELLOW);
+    box(197, 10, 2, 3, TFT_YELLOW);
+  }
+
+  if (battery.rising()) {
+    screen.fillTriangle(207, 3, 204, 7, 210, 7, TFT_GREEN);
+    box(206, 8, 3, 4, TFT_GREEN);
+  }
+
+  text(battery.value() < 0 ? String("--%") : String(battery.value()) + "%", 225, 4, colors[1]);
+}
+
 void draw() {
   screen.fillScreen(0x1085);
   const auto muted = 0xb59c;
@@ -821,10 +839,10 @@ void draw() {
   const uint32_t now = millis();
 
   if (battery.due(now)) {
-    battery.sample(now, M5Cardputer.Power.getBatteryLevel());
+    battery.sample(now, M5Cardputer.Power.getBatteryLevel(), HWCDC::isPlugged());
   }
 
-  text(battery.value() < 0 ? String("--%") : String(battery.value()) + "%", 215, 4, colors[1]);
+  drawBattery(battery);
 
   if (linked) {
     const int waiting = Inbox::waiting();

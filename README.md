@@ -52,6 +52,10 @@ If you see **FIND MAC**, press **H** for diagnostics. Check the interface addres
 
 ## Device controls
 
+On ADV v1.25 the yellow plug beside the battery percentage indicates an active USB connection to a computer. A power adapter or a sleeping host may supply power without showing the plug. A green arrow appears when the filtered percentage gains at least two points and holds the gain for 15 seconds. It clears on a drop, USB disconnection, a sampling gap, a full reading or two minutes without another increase
+
+[Cardputer ADV](https://docs.m5stack.com/en/arduino/m5cardputer/battery) cannot report charging current or charging state. The arrow shows a trend in the voltage estimate. Keep the top switch on to charge the battery
+
 <p align="center">
   <img src="docs/images/sessions.png" width="48%" alt="Session picker showing three sample Codex sessions, their activity and elapsed time">
   <img src="docs/images/git.png" width="48%" alt="Git view showing a sample branch with one unstaged change and one conflict">
