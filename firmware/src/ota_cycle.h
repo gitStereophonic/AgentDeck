@@ -32,6 +32,7 @@ struct Snapshot {
   Image a = Image::Unknown, b = Image::Unknown;
   Copy copy = Copy::Missing;
   bool layoutMatches = false;
+  bool retry = false;
 };
 
 struct Decision {
@@ -105,11 +106,25 @@ inline Decision next(const Plan& plan, const Snapshot& now) {
         return {Action::BootA, Stage::TestingA};
       }
 
+      if (initialB && now.a == plan.originalA) {
+        return {Action::RolledBack, plan.stage};
+      }
+
+      if (initialB && now.a == Image::Empty) {
+        return utility ? withCopy(Action::RestoreUtility, Stage::Reverting) :
+                         Decision{Action::RolledBack, plan.stage};
+      }
+
       break;
 
     case Stage::TestingA:
       if (testing) {
         return withCopy(Action::CopyToB, Stage::WritingB);
+      }
+
+      // A reset between journaling and selecting the next slot can leave the old valid boot record
+      if (now.retry && initialB && newA && now.inactive == State::Valid) {
+        return {Action::BootA, plan.stage};
       }
 
       if (initialB && newA && now.inactive == State::Rejected) {
@@ -124,12 +139,20 @@ inline Decision next(const Plan& plan, const Snapshot& now) {
         return {Action::BootB, Stage::TestingB};
       }
 
+      if (now.retry && onA && newA && (now.b == Image::Empty || now.b == Image::Previous)) {
+        return withCopy(Action::CopyToB, plan.stage);
+      }
+
       break;
 
     case Stage::TestingB:
       if (testing) {
         return utility ? withCopy(Action::RestoreUtility, Stage::Restoring) :
                          Decision{Action::Complete, plan.stage};
+      }
+
+      if (now.retry && onA && newA && newB && now.inactive == State::Valid) {
+        return {Action::BootB, plan.stage};
       }
 
       // B failed its trial boot, so A is now the only confirmed AgentDeck
@@ -144,11 +167,19 @@ inline Decision next(const Plan& plan, const Snapshot& now) {
         return {Action::Complete, plan.stage};
       }
 
+      if (now.retry && utility && !onA && newB && (newA || now.a == Image::Empty)) {
+        return withCopy(Action::RestoreUtility, plan.stage);
+      }
+
       break;
 
     case Stage::Reverting:
       if (utility && initialB && now.a == Image::Utility) {
         return {Action::RolledBack, plan.stage};
+      }
+
+      if (now.retry && utility && initialB && (newA || now.a == Image::Empty)) {
+        return withCopy(Action::RestoreUtility, plan.stage);
       }
 
       break;

@@ -1,0 +1,553 @@
+#pragma once
+
+namespace Ota {
+namespace Cycle {
+enum class Mode { Update, Bootstrap, Resume, ValidateB };
+Mode mode = Mode::Update;
+Record record;
+Journal journal;
+bool resumeDue = true;
+uint32_t lastProof;
+Contents a, b;
+
+Status reload() {
+  return storageReady ? loadJournal(journal, record, verifySignature) : Status::Damaged;
+}
+
+bool persist(Stage intent) {
+  record.stage = intent;
+
+  return saveJournal(journal, record, verifySignature);
+}
+
+bool clear() {
+  const uint32_t generation = record.generation;
+  record = {};
+  record.generation = generation;
+
+  return persist(Stage::Start);
+}
+
+bool describe(Manifest& result, uint32_t build, const uint8_t* hash = nullptr) {
+  uint8_t request[33] = {uint8_t(hash ? 40 : 39)};
+  memcpy(request + 1, hash ? hash : reinterpret_cast<const uint8_t*>(&build), hash ? 32 : 4);
+  int n = 0;
+
+  if (Control::connectMac(false)) {
+    uint8_t aad[32];
+    memcpy(aad, Control::aad, 16);
+    auto& client = *Control::link;
+
+    if (DeckWire::send(client, gcm, aad, frame, request, hash ? 33 : 5, 0)) {
+      n = DeckWire::receive(client, gcm, aad, frame, block, sizeof(result.bytes), 9000);
+    }
+  }
+
+  Control::link->stop();
+  const Kind kind = hash ? Kind::Utility : build < firstBuild ? Kind::Legacy : Kind::Release;
+
+  return n > 0 && result.load(block, n, kind, verifySignature) &&
+         (hash ? !memcmp(hash, result.hash(), 32) : result.version() == build);
+}
+
+bool scan() {
+  inspect();
+
+  return report.dest && inspectFlash(report.a, block, sizeof(block), a) &&
+         inspectFlash(report.b, block, sizeof(block), b);
+}
+
+State stateOf(const esp_partition_t* slot) {
+  esp_ota_img_states_t state;
+
+  if (esp_ota_get_state_partition(slot, &state) != ESP_OK) {
+    return State::Unknown;
+  }
+
+  switch (state) {
+    case ESP_OTA_IMG_PENDING_VERIFY: return State::Pending;
+    case ESP_OTA_IMG_VALID: return State::Valid;
+    case ESP_OTA_IMG_INVALID:
+    case ESP_OTA_IMG_ABORTED: return State::Rejected;
+    default: return State::Unknown;
+  }
+}
+
+Copy cardCopy(Consumer sink = nullptr) {
+  auto& images = record.images;
+
+  if (!cardCheck.submit(images.original, images.card, sink)) {
+    return Copy::Missing;
+  }
+
+  Copy result;
+
+  while (!cardCheck.take(result, images.card)) {
+    delay(5);
+  }
+
+  return result;
+}
+
+// Only exact, independently verified contents qualify for transitions
+Decision decide(bool checkCard, bool retry = false) {
+  const auto& images = record.images;
+  Plan plan;
+  plan.stage = record.stage;
+  plan.originalA = images.originalA;
+  plan.size = images.candidate.size();
+  plan.verified = images.valid(plan.stage, verifySignature);
+  Snapshot now;
+  now.retry = retry;
+  now.layoutMatches = report.dest && report.slots == images.slots && !strcmp(report.a->label, images.label);
+
+  if (!plan.verified || !now.layoutMatches) {
+    return {Action::Block, record.stage};
+  }
+
+  now.running = report.running == report.a ? Slot::A : Slot::B;
+  now.boot = report.boot == report.a ? Slot::A : Slot::B;
+  now.state = stateOf(report.running);
+  now.inactive = stateOf(report.dest);
+  now.health = health.phase;
+  now.b = b.matches(images.candidate) ? Image::Candidate :
+          b.matches(images.previous) ? Image::Previous : !b.size && b.erasedTail ? Image::Empty : Image::Unknown;
+
+  if (record.stage == Stage::Start && a.matches(images.original)) {
+    now.a = images.originalA;
+  } else if (a.matches(images.candidate)) {
+    now.a = Image::Candidate;
+  } else if (!a.size && a.erasedTail) {
+    now.a = Image::Empty;
+  } else if (a.matches(images.original)) {
+    const bool restored = record.stage == Stage::Restoring || record.stage == Stage::Reverting;
+    now.a = !restored || a.erasedTail ? images.originalA : Image::Unknown;
+  }
+
+  const auto& running = now.running == Slot::A ? a : b;
+  const auto& expected = running.matches(images.candidate) ? images.candidate : images.previous;
+
+  if (expected.version() != otaVersion || !running.matches(expected)) {
+    return {Action::Block, record.stage};
+  }
+
+  Decision decision = next(plan, now);
+
+  if (checkCard && decision.action == Action::WaitCard) {
+    now.copy = cardCopy();
+    decision = next(plan, now);
+  }
+
+  return decision;
+}
+
+bool confirmable() {
+  const Status status = reload();
+
+  if (status == Status::Active) {
+    if (scan() && decide(false).action == Action::ConfirmRunning) {
+      return true;
+    }
+  } else if (status == Status::Idle) {
+    // A legacy installer could only check ADV1. Obtain the signed cycle profile before accepting it
+    if (lastProof && millis() - lastProof < 10000) {
+      return false;
+    }
+
+    lastProof = millis();
+    Manifest current;
+
+    if (!describe(current, otaVersion)) {
+      return false;
+    }
+
+    Contents running;
+
+    if (current.valid(Kind::Release, verifySignature) &&
+        inspectFlash(report.running, block, sizeof(block), running) && running.matches(current)) {
+      return true;
+    }
+  }
+
+  health.phase = BootHealth::Blocked;
+
+  return false;
+}
+
+const char* prepare(const RestoreBuild* restore) {
+  if (!scan() || reload() != Status::Idle || health.phase != BootHealth::Passed ||
+      report.imageState != ESP_OTA_IMG_VALID) {
+    return "Recheck boot and journal";
+  }
+
+  auto& images = record.images;
+  images.slots = report.slots;
+  strcpy(images.label, report.a->label);
+
+  if (mode == Mode::Bootstrap) {
+    if (report.running != report.a || !b.build || b.build >= otaVersion ||
+        !describe(images.previous, b.build) || !b.matches(images.previous) ||
+        !describe(images.candidate, otaVersion) || !a.matches(images.candidate)) {
+      return "Cannot verify A and B";
+    }
+
+    images.originalA = Image::Reserve;
+    images.original = images.candidate;
+    record.stage = Stage::TestingA;
+
+    return decide(false).action == Action::CopyToB ? nullptr : "No confirmed backup";
+  }
+
+  if (report.running != report.b || !describe(images.previous, otaVersion) || !b.matches(images.previous) ||
+      !describe(images.candidate, wanted) || !images.candidate.valid(Kind::Release, verifySignature) ||
+      !acceptsImage(images.candidate.bytes, otaVersion, wanted, slotSize, restore)) {
+    return "Recheck signed release";
+  }
+
+  if (!a.size && a.erasedTail) {
+    images.originalA = Image::Empty;
+  } else if (a.build && describe(images.original, a.build) && a.matches(images.original)) {
+    images.originalA = Image::Reserve;
+  } else if (describe(images.original, 0, a.hash) && a.matches(images.original)) {
+    images.originalA = Image::Utility;
+
+    if (cardCopy() != Copy::Verified) {
+      return "Check utility on microSD";
+    }
+  } else {
+    return "Unknown A - kept intact";
+  }
+
+  return decide(true).action == Action::WriteA ? nullptr : "Check backup in A";
+}
+
+struct Flash {
+  const esp_partition_t* dest;
+  esp_ota_handle_t handle;
+
+  bool begin() {
+    return health.phase == BootHealth::Passed && report.dest == dest &&
+           dest != report.running && report.running == esp_ota_get_running_partition() &&
+           report.running == esp_ota_get_boot_partition() && stateOf(report.running) == State::Valid &&
+           esp_ota_begin(dest, dest->size, &handle) == ESP_OK;
+  }
+
+  bool write(size_t offset, const uint8_t* data, size_t n) {
+    return esp_ota_write_with_offset(handle, data, n, offset) == ESP_OK;
+  }
+
+  bool matches(const uint8_t* first, uint32_t size, const uint8_t* expected) {
+    return Ota::matches(dest, first, size, expected, block);
+  }
+
+  bool end() { return esp_ota_end(handle) == ESP_OK; }
+  void abort() {
+    esp_ota_abort(handle);
+    // Only scrub a failed write while we still own the exact handle's inactive slot
+    if (dest == report.dest && dest != report.running && report.running == esp_ota_get_running_partition() &&
+        report.running == esp_ota_get_boot_partition() && stateOf(report.running) == State::Valid) {
+      esp_partition_erase_range(dest, 0, dest->size);
+    }
+  }
+};
+
+Transfer<Flash> writer;
+
+bool writeChunk(const uint8_t* bytes, size_t count) {
+  return writer.append(bytes, count);
+}
+
+// The journal must survive a readback before the first erase and before changing the boot selection
+const char* selectBoot(Action boot, bool retry = false) {
+  const auto decision = decide(false, retry);
+
+  if (decision.action != boot || !(boot == Action::BootA ? a : b).erasedTail ||
+      (record.stage != decision.intent && !persist(decision.intent))) {
+    return "Boot selection blocked";
+  }
+
+  if (esp_ota_set_boot_partition(report.dest) != ESP_OK || esp_ota_get_boot_partition() != report.dest) {
+    return "Boot selection failed";
+  }
+
+  show(Reboot);
+  delay(900);
+  ESP.restart();
+
+  return "Restart required";
+}
+
+const char* activate(Action boot) {
+  show(Checking);
+
+  if (!writer.finish() || !scan() || report.dest != writer.flash.dest) {
+    return "Flash verification failed";
+  }
+
+  return selectBoot(boot);
+}
+
+const char* download(const RestoreBuild* restore) {
+  uint8_t request[41], aad[32];
+  const size_t n = firmwareRequest(request, otaVersion, wanted, restore);
+
+  if (!Control::connectMac(false)) {
+    return "Connection failed";
+  }
+
+  auto& client = *Control::link;
+  memcpy(aad, Control::aad, 16);
+
+  if (!DeckWire::send(client, gcm, aad, frame, request, n, 0)) {
+    return "Request failed";
+  }
+
+  const int length = DeckWire::receive(client, gcm, aad, frame, block, sizeof(Manifest::bytes), 9000);
+  const Manifest& candidate = record.images.candidate;
+
+  if (length != candidate.length || memcmp(block, candidate.bytes, length) ||
+      !candidate.valid(Kind::Release, verifySignature) ||
+      !acceptsImage(candidate.bytes, otaVersion, wanted, slotSize, restore)) {
+    return "Release changed";
+  }
+
+  if (!scan() || decide(true).action != Action::WriteA ||
+      (restore && catalog.expired(millis()))) {
+    return "Recheck A and microSD";
+  }
+
+  writer.prepare(candidate);
+  writer.flash.dest = report.a;
+  progress = 0;
+  show(Writing);
+  uint32_t last = millis();
+
+  for (uint32_t pos = 0; pos < candidate.size(); pos += blockSize) {
+    const size_t count = min(size_t(candidate.size() - pos), blockSize);
+    const int got = DeckWire::receive(client, gcm, aad, frame, block, count, 9000, 1 + pos / blockSize);
+    M5Cardputer.update();
+    const bool cancel = M5Cardputer.Keyboard.isKeyPressed('`');
+
+    if (cancel || got != int(count)) {
+      writer.cancel();
+
+      return cancel ? "Update cancelled" : "Transfer interrupted";
+    }
+
+    if (!pos && !persist(Stage::WritingA)) {
+      return "Journal write failed";
+    }
+
+    if (!writeChunk(block, count)) {
+      writer.cancel();
+
+      return "Cannot write A";
+    }
+
+    progress = writer.offset * 100 / candidate.size();
+
+    if (millis() - last >= 120) {
+      last = millis();
+      ::draw();
+    }
+
+    delay(1);
+  }
+
+  client.stop();
+
+  return activate(Action::BootA);
+}
+
+const char* copyToB() {
+  if (record.stage != Stage::WritingB && !persist(Stage::WritingB)) {
+    return "Journal write failed";
+  }
+
+  const Manifest& candidate = record.images.candidate;
+  writer.prepare(candidate);
+  writer.flash.dest = report.b;
+  show(Checking);
+
+  for (uint32_t pos = 0; pos < candidate.size(); pos += blockSize) {
+    const size_t n = min(size_t(candidate.size() - pos), blockSize);
+
+    if (esp_partition_read(report.a, pos, block, n) != ESP_OK || !writeChunk(block, n)) {
+      writer.cancel();
+
+      return "B write failed - keep A";
+    }
+
+    delay(1);
+  }
+
+  return activate(Action::BootB);
+}
+
+const char* resume(bool retry = false) {
+  if (reload() != Status::Active || !scan() || health.phase != BootHealth::Passed) {
+    return "Check OTA journal";
+  }
+
+  auto decision = decide(true, retry);
+
+  if (decision.action == Action::BootA || decision.action == Action::BootB) {
+    return retry ? selectBoot(decision.action, true) : "Verified - U to resume";
+  }
+
+  if (decision.action == Action::CopyToB) {
+    return copyToB();
+  }
+
+  if (decision.action == Action::WaitCard) {
+    return "Insert same card - retry";
+  }
+
+  if (decision.action == Action::KeepA) {
+    return "B failed - keep A";
+  }
+
+  if (decision.action == Action::RestoreUtility) {
+    if (record.stage != decision.intent && !persist(decision.intent)) {
+      return "Journal write failed";
+    }
+
+    writer.prepare(record.images.original);
+    writer.flash.dest = report.a;
+    show(Checking);
+
+    if (cardCopy(writeChunk) != Copy::Verified || !writer.finish()) {
+      writer.cancel();
+
+      return "Restore failed - B safe";
+    }
+
+    if (!scan()) {
+      return "Check restored utility";
+    }
+
+    decision = decide(false);
+  }
+
+  const bool rolledBack = decision.action == Action::RolledBack;
+
+  if (!rolledBack && decision.action != Action::Complete) {
+    return "OTA stopped - check slots";
+  }
+
+  const bool restored = record.images.originalA == Image::Utility;
+
+  if (!clear()) {
+    return "Check OTA journal";
+  }
+
+  return rolledBack ? "Rolled back to B" : restored ? "B valid - utility ready" : "B valid - reserve in A";
+}
+
+void service() {
+  if (!resumeDue || page != Closed) {
+    return;
+  }
+
+  resumeDue = false;
+  const Status status = reload();
+
+  if (status == Status::Idle) {
+    return;
+  }
+
+  if (status == Status::Damaged) {
+    message = "OTA journal damaged";
+  } else {
+    fromA = report.running == report.a;
+    wanted = record.images.candidate.version();
+    show(Checking);
+    message = resume();
+  }
+
+  page = Result;
+}
+
+bool review(const RestoreBuild* restore) {
+  show(Checking);
+  message = prepare(restore);
+
+  if (message) {
+    page = Result;
+
+    return false;
+  }
+
+  page = restore ? ConfirmRestore : Review;
+
+  return true;
+}
+
+bool reviewing() {
+  mode = Mode::Update;
+  fromA = report.running == report.a;
+  const Status status = reload();
+
+  if (status == Status::Damaged || health.phase != BootHealth::Passed) {
+    message = status == Status::Damaged ? "OTA journal damaged" : "Finish self-test first";
+  } else if (status == Status::Active) {
+    mode = Mode::Resume;
+    wanted = record.images.candidate.version();
+    page = Review;
+  } else if (!fromA && report.imageState == ESP_OTA_IMG_UNDEFINED) {
+    mode = Mode::ValidateB;
+    wanted = otaVersion;
+    page = Review;
+  } else if (fromA) {
+    mode = Mode::Bootstrap;
+    wanted = otaVersion;
+    review(nullptr);
+  } else if (available()) {
+    review(nullptr);
+  } else {
+    return false;
+  }
+
+  return true;
+}
+
+const char* start(const RestoreBuild* restore) {
+  if (mode == Mode::Resume) {
+    resumeDue = false;
+
+    return resume(true);
+  }
+
+  if (mode == Mode::ValidateB) {
+    Manifest running;
+
+    if (reload() != Status::Idle || !scan() || report.running != report.b ||
+        report.imageState != ESP_OTA_IMG_UNDEFINED || !describe(running, otaVersion) ||
+        !b.matches(running) || esp_ota_mark_app_valid_cancel_rollback() != ESP_OK ||
+        stateOf(report.b) != State::Valid) {
+      return "Cannot validate B";
+    }
+
+    return "B validated - reopen OTA";
+  }
+
+  if (mode == Mode::Bootstrap) {
+    if (!scan() || decide(false).action != Action::CopyToB || !persist(Stage::TestingA)) {
+      return "Cannot confirm A";
+    }
+
+    return resume();
+  }
+
+  const char* result = download(restore);
+  Control::link->stop();
+
+  if (record.stage == Stage::WritingA && reload() == Status::Active && record.stage == Stage::WritingA &&
+      scan() && (!a.size || a.matches(record.images.original))) {
+    return resume();
+  }
+
+  return result;
+}
+}
+}

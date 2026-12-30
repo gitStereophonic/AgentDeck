@@ -2,6 +2,7 @@
 
 #include <stdint.h>
 #include <string.h>
+#include "ota_utility.h"
 
 namespace Ota {
 struct RestoreBuild {
@@ -44,8 +45,9 @@ struct RestoreCatalog {
     }
 
     const uint32_t count = number(bytes + 12);
+    const uint32_t first = running < Cycle::firstBuild ? firstSafeBuild : Cycle::firstBuild;
 
-    if (count > running - firstSafeBuild || (index && index >= count)) {
+    if (count > running - first || (index && index >= count)) {
       return false;
     }
 
@@ -64,7 +66,7 @@ struct RestoreCatalog {
       row.version = number(in);
       row.size = number(in + 4);
 
-      if (row.version < firstSafeBuild || row.version >= previous ||
+      if (row.version < first || row.version >= previous ||
           row.size < 65536 || row.size > slot || row.size % 16) {
         return false;
       }
@@ -102,7 +104,7 @@ inline size_t firmwareRequest(uint8_t (&bytes)[41], uint32_t running, uint32_t w
   return restore ? 41 : 9;
 }
 
-// Called only after the signature over the ADV1 manifest has been verified
+// Called only after the signature over the selected manifest has been verified
 inline bool acceptsImage(const uint8_t* header, uint32_t running, uint32_t wanted, size_t slot,
                          const RestoreBuild* restore) {
   const uint32_t version = RestoreCatalog::number(header + 4);
@@ -116,7 +118,8 @@ inline bool acceptsImage(const uint8_t* header, uint32_t running, uint32_t wante
     return version > running;
   }
 
-  return version >= RestoreCatalog::firstSafeBuild && version < running && version == restore->version &&
+  return version >= RestoreCatalog::firstSafeBuild && (running < Cycle::firstBuild || version >= Cycle::firstBuild) &&
+         version < running && version == restore->version &&
          size == restore->size && !memcmp(header + 12, restore->hash, 32);
 }
 }

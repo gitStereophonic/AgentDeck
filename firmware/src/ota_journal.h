@@ -9,11 +9,14 @@ enum class Status { Idle, Active, Damaged };
 
 struct Binding {
   Image originalA;
+  uint8_t slots, reserved[3];
+  char label[16];
   uint8_t card[cardBytes];
   Manifest previous, candidate, original;
 
   bool valid(Stage stage, Verify verify) const {
-    if (stage > Stage::Reverting || !previous.firmware(verify) || !candidate.valid(Kind::Release, verify) ||
+    if (stage > Stage::Reverting || (slots != 3 && slots != 4) || reserved[0] || reserved[1] || reserved[2] ||
+        !label[0] || label[15] || !previous.firmware(verify) || !candidate.valid(Kind::Release, verify) ||
         previous.version() == candidate.version() || !memcmp(previous.hash(), candidate.hash(), 32)) {
       return false;
     }
@@ -70,7 +73,7 @@ struct Record {
     }
 
     if (stage == Stage::Start) {
-      return older.stage == Stage::Restoring || older.stage == Stage::Reverting ||
+      return older.stage == Stage::Restoring || older.stage == Stage::Reverting || older.stage == Stage::WritingA ||
              (older.images.originalA != Image::Utility &&
               (older.stage == Stage::TestingA || older.stage == Stage::TestingB));
     }
@@ -79,14 +82,14 @@ struct Record {
       return false;
     }
 
-    return (older.stage == Stage::WritingA && stage == Stage::TestingA) ||
+    return (older.stage == Stage::WritingA && (stage == Stage::TestingA || stage == Stage::Reverting)) ||
            (older.stage == Stage::TestingA && (stage == Stage::WritingB || stage == Stage::Reverting)) ||
            (older.stage == Stage::WritingB && stage == Stage::TestingB) ||
            (older.stage == Stage::TestingB && stage == Stage::Restoring);
   }
 };
 
-static_assert(sizeof(Record) == 700, "Stable OTA journal encoding");
+static_assert(sizeof(Record) == 720, "Stable OTA journal encoding");
 
 // Never continue from an older intent when one of the two records is corrupt or missing
 template<class Store>

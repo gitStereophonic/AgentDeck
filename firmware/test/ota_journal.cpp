@@ -35,6 +35,8 @@ Manifest manifest(uint8_t version) {
 Record initial() {
   Record data = {};
   data.stage = Stage::WritingA;
+  data.images.slots = 4;
+  strcpy(data.images.label, "Test");
   data.images.originalA = Image::Utility;
   data.images.card[0] = 9;
   data.images.previous = manifest(41);
@@ -156,6 +158,9 @@ void faults() {
 void constraints() {
   Store store;
   Record data = initial();
+  data.images.slots = 2;
+  assert(!saveJournal(store, data, verified));
+  data = initial();
   data.images.original.bytes[8] = 1;
   assert(!saveJournal(store, data, verified));
   data = initial();
@@ -181,6 +186,12 @@ void constraints() {
   data.images.card[0]++;
   assert(!saveJournal(store, data, verified));
   data.images.card[0]--;
+  data.images.slots = 3;
+  assert(!saveJournal(store, data, verified));
+  data.images.slots = 4;
+  data.images.label[0] = 'x';
+  assert(!saveJournal(store, data, verified));
+  data.images.label[0] = 'T';
   data.images.candidate = manifest(43);
   assert(!saveJournal(store, data, verified));
 }
@@ -190,6 +201,8 @@ void bootstrap() {
   Record data = {};
   data.stage = Stage::TestingA;
   data.images.originalA = Image::Reserve;
+  data.images.slots = 3;
+  strcpy(data.images.label, "AgentDeck");
   data.images.previous = manifest(38);
   data.images.candidate = manifest(41);
   data.images.original = data.images.candidate;

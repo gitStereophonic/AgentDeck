@@ -7,6 +7,7 @@
 #include "ota_health.h"
 #include "ota_restore.h"
 #include "ota_storage.h"
+#include "ota_transfer.h"
 
 // Keep a pending image unconfirmed until the device and Bridge checks pass
 extern "C" bool verifyRollbackLater() {
@@ -49,6 +50,7 @@ constexpr Expected expected[] = {
 
 struct Report {
   const esp_partition_t *a, *b, *running, *boot, *dest;
+  uint8_t slots;
   const char *issue, *state;
   esp_ota_img_states_t imageState;
   char reason[32];
@@ -59,6 +61,29 @@ struct Report {
     return reason;
   }
 } report;
+
+// M5Launcher may rename only the utility slot. Its identity still comes from the signed image
+bool utilityLabel(const char* name) {
+  const size_t n = strnlen(name, 16);
+
+  if (!n || n == 16 || name[0] == ' ' || name[n - 1] == ' ') {
+    return false;
+  }
+
+  for (size_t i = 0; i < n; ++i) {
+    if (name[i] < 32 || name[i] > 126) {
+      return false;
+    }
+  }
+
+  for (const auto& spec : expected) {
+    if (!strcasecmp(name, spec.label)) {
+      return false;
+    }
+  }
+
+  return true;
+}
 
 const char* checkLayout() {
   constexpr size_t count = sizeof(expected) / sizeof(expected[0]);
@@ -92,7 +117,7 @@ const char* checkLayout() {
         issue = report.mismatch(spec.label, "address");
       } else if (part->size != spec.size) {
         issue = report.mismatch(spec.label, "size");
-      } else if (strcmp(part->label, spec.label)) {
+      } else if (strcmp(part->label, spec.label) && !(part == report.a && utilityLabel(part->label))) {
         issue = report.mismatch(spec.label, "label");
       }
     }
@@ -103,6 +128,8 @@ const char* checkLayout() {
   if (ESP.getFlashChipSize() != 0x800000) {
     return "Expected 8 MiB flash";
   }
+
+  report.slots = found[count - 1] ? 4 : 3;
 
   for (size_t i = 0; i < count; i++) {
     if (!found[i] && expected[i].subtype != ESP_PARTITION_SUBTYPE_APP_OTA_3) {
@@ -180,6 +207,14 @@ bool keyboardReady() {
          m5::In_I2C.readRegister(0x34, 0x1e, &columns, 1, 400000) && columns == 0xff;
 }
 
+namespace Cycle {
+bool confirmable();
+void service();
+bool reviewing();
+}
+
+bool idle();
+
 void update() {
   const uint32_t now = millis();
 
@@ -187,6 +222,10 @@ void update() {
       ((page == Archive || page == ConfirmRestore) && !linked)) {
     message = linked ? "Restore expired" : "Mac offline";
     page = Result;
+  }
+
+  if (health.phase == BootHealth::Passed && idle()) {
+    Cycle::service();
   }
 
   if (!health.due(now)) {
@@ -212,6 +251,10 @@ void update() {
   }
 
   if (report.imageState == ESP_OTA_IMG_PENDING_VERIFY) {
+    if (!idle() || !Cycle::confirmable()) {
+      return;
+    }
+
     const auto result = esp_ota_mark_app_valid_cancel_rollback();
     inspect();
 
@@ -258,22 +301,15 @@ void open() {
     message = "Mac offline";
   } else if (!report.dest) {
     message = "OTA blocked - D for details";
+  } else if (!idle()) {
+    message = "Busy - reopen OTA";
+  } else if (Cycle::reviewing()) {
+    return;
   } else if (!wanted) {
     message = "No release on Mac";
-  } else if (!available()) {
-    message = "Up to date";
   } else {
-    fromA = report.running == report.a;
-    page = Review;
+    message = "Up to date";
   }
-}
-
-bool verifyManifest(const uint8_t* bytes, int length) {
-  if (length < 53 || length > 117 || length != 45 + bytes[44] || memcmp(bytes, "ADV1", 4)) {
-    return false;
-  }
-
-  return Cycle::verifySignature(bytes, 44);
 }
 
 void show(Page next) {
@@ -322,8 +358,8 @@ bool fetchArchive(uint32_t index) {
 }
 
 bool restoreReady() {
-  return otaVersion && linked && health.phase == BootHealth::Passed && report.dest &&
-         report.imageState == ESP_OTA_IMG_VALID;
+  return idle() && otaVersion && linked && health.phase == BootHealth::Passed && report.dest &&
+         report.imageState == ESP_OTA_IMG_VALID && report.running == report.b;
 }
 
 void loadArchive(uint32_t index) {
@@ -351,100 +387,11 @@ void loadArchive(uint32_t index) {
   page = Archive;
 }
 
-const char* install(const esp_partition_t* dest, const RestoreBuild* restore) {
-  uint8_t request[41], aad[32];
-  const size_t requestSize = firmwareRequest(request, otaVersion, wanted, restore);
-
-  if (!Control::connectMac(false)) {
-    return "Connection failed";
-  }
-
-  auto& client = *Control::link;
-  memcpy(aad, Control::aad, 16);
-
-  if (!DeckWire::send(client, gcm, aad, frame, request, requestSize, 0)) {
-    return "Request failed";
-  }
-
-  uint8_t header[117];
-  const int length = DeckWire::receive(client, gcm, aad, frame, header, sizeof(header), 9000);
-
-  if (!verifyManifest(header, length)) {
-    return "Check release on Mac";
-  }
-
-  if (!acceptsImage(header, otaVersion, wanted, dest->size, restore)) {
-    return restore ? "Archive image changed" : "Wrong version or size";
-  }
-
-  const uint32_t size = RestoreCatalog::number(header + 8);
-  progress = 0;
-  show(Writing);
-  esp_ota_handle_t handle;
-  uint8_t first[16];
-  uint32_t last = millis();
-
-  for (uint32_t pos = 0; pos < size; pos += blockSize) {
-    const size_t count = min(size_t(size - pos), blockSize);
-    const int n = DeckWire::receive(client, gcm, aad, frame, block, count, 9000, 1 + pos / blockSize);
-    M5Cardputer.update();
-    const bool cancel = M5Cardputer.Keyboard.isKeyPressed('`');
-
-    if (cancel || n != int(count)) {
-      if (pos) {
-        esp_ota_abort(handle);
-      }
-
-      return cancel ? "Update cancelled" : "Transfer interrupted";
-    }
-
-    // M5Launcher lists images by their first byte, so write the header last
-    if (!pos) {
-      if (block[0] != 0xe9 || block[12] != 9 || block[13] != 0 || block[23] != 1) {
-        return "Wrong device image";
-      }
-
-      memcpy(first, block, sizeof(first));
-
-      if (esp_ota_begin(dest, size, &handle) != ESP_OK) {
-        return "Cannot prepare slot";
-      }
-    }
-
-    const size_t skip = pos ? 0 : sizeof(first);
-
-    if (esp_ota_write_with_offset(handle, block + skip, count - skip, pos + skip) != ESP_OK) {
-      esp_ota_abort(handle);
-
-      return "Write failed";
-    }
-
-    progress = (pos + count) * 100 / size;
-
-    if (millis() - last >= 120) {
-      last = millis();
-      ::draw();
-    }
-
-    delay(1);
-  }
-
-  client.stop();
-  show(Checking);
-
-  if (!matches(dest, first, size, header + 12, block) ||
-      esp_ota_write_with_offset(handle, first, sizeof(first), 0) != ESP_OK) {
-    esp_ota_abort(handle);
-
-    return "Image check failed";
-  }
-
-  if (esp_ota_end(handle) != ESP_OK || esp_ota_set_boot_partition(dest) != ESP_OK) {
-    return "Cannot activate image";
-  }
-
-  return nullptr;
 }
+
+#include "ota_update.h"
+
+namespace Ota {
 
 void key(bool back, bool enter) {
   auto& keys = M5Cardputer.Keyboard;
@@ -469,7 +416,7 @@ void key(bool back, bool enter) {
     return;
   }
 
-  if (refresh && (page == Review || page == Result || page == Archive)) {
+  if (refresh && Cycle::mode == Cycle::Mode::Update && (page == Review || page == Result || page == Archive)) {
     loadArchive(0);
 
     return;
@@ -479,8 +426,11 @@ void key(bool back, bool enter) {
     if (back) {
       open();
     } else if (enter && linked) {
-      catalog.opened = millis();
-      page = ConfirmRestore;
+      wanted = catalog.current().version;
+
+      if (Cycle::review(&catalog.current())) {
+        catalog.opened = millis();
+      }
     } else if (single) {
       uint32_t index = catalog.selected;
 
@@ -522,10 +472,11 @@ void key(bool back, bool enter) {
 
   inspect();
   const auto* dest = report.dest;
-  const bool allowed = restoring ? restoreReady() && !catalog.expired(millis()) && catalog.total :
-                                  available() && offeredVersion == wanted;
+  const bool update = Cycle::mode == Cycle::Mode::Update;
+  const bool allowed = restoring ? update && restoreReady() && !catalog.expired(millis()) && catalog.total :
+                                  !update || (available() && offeredVersion == wanted);
 
-  if (!dest || report.imageState == ESP_OTA_IMG_PENDING_VERIFY || fromA != (report.running == report.a) ||
+  if (!idle() || !dest || report.imageState == ESP_OTA_IMG_PENDING_VERIFY || fromA != (report.running == report.a) ||
       !allowed) {
     message = restoring ? "Recheck archive" : "Recheck update";
     page = Result;
@@ -533,23 +484,9 @@ void key(bool back, bool enter) {
     return;
   }
 
-  if (restoring) {
-    wanted = catalog.current().version;
-  }
-
   show(Connecting);
-  message = install(dest, restoring ? &catalog.current() : nullptr);
-  Control::link->stop();
-
-  if (message) {
-    page = Result;
-
-    return;
-  }
-
-  show(Reboot);
-  delay(900);
-  ESP.restart();
+  message = Cycle::start(restoring ? &catalog.current() : nullptr);
+  page = Result;
 }
 
 String versionLabel(uint32_t build) {

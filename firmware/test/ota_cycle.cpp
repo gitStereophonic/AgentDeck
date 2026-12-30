@@ -159,6 +159,62 @@ void rollback() {
   failedB.expect(Action::Block);
 }
 
+void interruption() {
+  Trial boot;
+  boot.writeA();
+  boot.now.inactive = State::Valid;
+  boot.expect(Action::Block);
+  boot.now.retry = true;
+  boot.expect(Action::BootA);
+  boot.now.inactive = State::Unknown;
+  boot.expect(Action::Block);
+  boot.now.retry = false;
+  boot.trialBoot(Slot::A);
+  boot.copyB();
+  boot.now.retry = true;
+  boot.expect(Action::BootB);
+  boot.now.inactive = State::Rejected;
+  boot.expect(Action::KeepA);
+
+  Trial run;
+  run.advance(Action::WriteA, Stage::WritingA);
+  run.expect(Action::RolledBack);
+  run.now.a = Image::Empty;
+  run.now.copy = Copy::Missing;
+  run.expect(Action::WaitCard);
+  run.now.copy = Copy::Verified;
+  run.advance(Action::RestoreUtility, Stage::Reverting);
+  run.expect(Action::Block);
+  run.now.retry = true;
+  run.expect(Action::RestoreUtility);
+  run.now.a = Image::Unknown;
+  run.expect(Action::Block);
+
+  Trial duringB;
+  duringB.writeA();
+  duringB.trialBoot(Slot::A);
+  duringB.advance(Action::CopyToB, Stage::WritingB);
+  duringB.now.b = Image::Empty;
+  duringB.expect(Action::Block);
+  duringB.now.retry = true;
+  duringB.expect(Action::CopyToB);
+  duringB.now.b = Image::Unknown;
+  duringB.expect(Action::Block);
+
+  Trial restoring;
+  restoring.writeA();
+  restoring.trialBoot(Slot::A);
+  restoring.copyB();
+  restoring.trialBoot(Slot::B);
+  restoring.advance(Action::RestoreUtility, Stage::Restoring);
+  restoring.now.a = Image::Empty;
+  restoring.expect(Action::Block);
+  restoring.now.retry = true;
+  restoring.expect(Action::RestoreUtility);
+  restoring.now.copy = Copy::Changed;
+  restoring.expect(Action::Block);
+}
+
 void preflight() {
   Trial run;
   run.now.copy = Copy::Missing;
@@ -254,6 +310,7 @@ int main() {
   bootstrap();
   update();
   rollback();
+  interruption();
 
   for (auto stage : {Stage::Start, Stage::WritingA, Stage::TestingA, Stage::WritingB,
                      Stage::TestingB, Stage::Restoring, Stage::Reverting}) {

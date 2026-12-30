@@ -111,12 +111,16 @@ inline bool inspectFlash(const esp_partition_t* slot, uint8_t* buffer, size_t ca
   return inspectSlot(read, valid ? image.image_len : 0, hash, buffer, capacity, out);
 }
 
+using Consumer = bool (*)(const uint8_t*, size_t);
+
 struct CardFile {
   FsFile file;
   uint32_t mount;
+  uint32_t started = millis();
+  Consumer consume;
 
   bool sameCard() const {
-    return NoticeLog::state.load() == NoticeLog::Ready &&
+    return millis() - started < 90000 && NoticeLog::state.load() == NoticeLog::Ready &&
            NoticeLog::mountId.load() == mount && NoticeLog::sameCard();
   }
 
@@ -142,7 +146,7 @@ struct CardFile {
   uint64_t size() const { return file.fileSize(); }
 
   bool read(uint8_t* data, size_t n) {
-    return file.read(data, n) == int(n);
+    return file.read(data, n) == int(n) && (!consume || consume(data, n));
   }
 
   bool close() { return file.close(); }
@@ -153,19 +157,22 @@ struct CardCheck {
   enum Job { Idle, Queued, Reading, Done };
   std::atomic<Job> job{Idle};
   Manifest utility;
-  uint32_t mount;
+  uint32_t mount, submitted;
   uint8_t expected[cardBytes], observed[cardBytes];
   Copy result;
+  Consumer consume;
 
-  bool submit(const Manifest& image, const uint8_t* card) {
+  bool submit(const Manifest& image, const uint8_t* card, Consumer sink = nullptr) {
     if (job.load() != Idle || !image.valid(Kind::Utility, verifySignature) ||
         NoticeLog::state.load() != NoticeLog::Ready) {
       return false;
     }
 
     utility = image;
+    consume = sink;
     memcpy(expected, card, sizeof(expected));
     mount = NoticeLog::mountId.load();
+    submitted = millis();
     job.store(Queued);
 
     return true;
@@ -174,6 +181,7 @@ struct CardCheck {
   Copy check() {
     CardFile source;
     source.mount = mount;
+    source.consume = consume;
     const uint8_t empty[cardBytes] = {};
     uint8_t id[32];
 
@@ -195,6 +203,15 @@ struct CardCheck {
   }
 
   bool take(Copy& status, uint8_t* card) {
+    // Only cancel a queued job. The worker may already be writing the inactive slot
+    Job waiting = Queued;
+
+    if (millis() - submitted >= 10000 && job.compare_exchange_strong(waiting, Idle)) {
+      status = Copy::Missing;
+
+      return true;
+    }
+
     if (job.load() != Done) {
       return false;
     }
