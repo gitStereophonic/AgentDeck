@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { chmod, lstat, mkdir, mkdtempDisposable, readdir, realpath, rename, symlink } from 'node:fs/promises'
+import { mkdirSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs'
+import { chmod, link, lstat, mkdir, mkdtempDisposable, open, readdir, realpath, rename, symlink,
+  writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { test } from 'node:test'
@@ -131,3 +134,149 @@ test('reject aliases and replacements even if the original root is moved back', 
   await assert.rejects(inspect(claude, moved), { code: 'scratch_changed' })
   await assert.rejects(create(claude), { code: 'scratch_changed' })
 })
+
+test('scan binds contents, Git source, links and generated files to one snapshot', async t => {
+  const { claude, create, scan } = await fixture(t)
+  const git = (...args) => execFileSync('/usr/bin/git', ['-c', 'core.hooksPath=/dev/null', ...args], {
+    cwd: claude.cwd, env: { PATH: '/usr/bin:/bin', GIT_CONFIG_NOSYSTEM: '1', GIT_ALLOW_PROTOCOL: 'file' }
+  })
+  git('init', '-q')
+  git('fetch', '-q', '--depth=1', '--no-tags', join(import.meta.dirname, '..'), 'HEAD')
+  git('update-ref', 'HEAD', 'FETCH_HEAD')
+  await writeFile(join(claude.cwd, '.gitignore'), ':local.log\nREADME.md\n')
+  const path = await create(claude)
+  await writeFile(join(path, 'LICENSE'), git('show', 'HEAD:LICENSE'))
+  await writeFile(join(path, 'README.md'), 'draft')
+  await writeFile(join(path, ':local.log'), 'local')
+  await writeFile(join(path, 'new'), 'abc')
+  await mkdir(join(path, '.next'))
+  await writeFile(join(path, '.next', 'build'), 'out')
+  await mkdir(join(path, 'node_modules'))
+  const shortcut = join(path, 'node_modules', 'link')
+  await symlink(claude.cwd, shortcut)
+  const snapshot = await scan(claude, path)
+  assert.equal(snapshot.files, 5)
+  assert.equal(snapshot.links, 1)
+  assert.equal(snapshot.directories, 3)
+  assert.equal(snapshot.bytes, git('show', 'HEAD:LICENSE').length + 16)
+  assert.equal(snapshot.dependencies, 1)
+  assert.equal(snapshot.artifacts, 1)
+  assert.equal(snapshot.head, git('rev-parse', 'HEAD').toString().trim())
+  assert.deepEqual(snapshot.changes, [
+    { path: ':local.log', kind: 'ignored' },
+    { path: 'README.md', kind: 'modified' },
+    { path: 'new', kind: 'untracked' }
+  ])
+  await writeFile(join(claude.cwd, 'outside'), 'changed')
+  assert.deepEqual(await scan(claude, path), snapshot)
+  await writeFile(join(path, 'new'), 'def')
+  const changed = await scan(claude, path)
+  assert.notEqual(changed.digest, snapshot.digest)
+  await symlink('absent', shortcut + '-new')
+  await rename(shortcut + '-new', shortcut)
+  assert.notEqual((await scan(claude, path)).digest, changed.digest)
+})
+
+test('unverified changes stay visible and active handles prevent a snapshot', async t => {
+  const { codex, create, scan } = await fixture(t)
+  const path = await create(codex)
+  const draft = join(path, 'draft')
+  await writeFile(draft, 'example')
+
+  for (const busy of [draft, path]) {
+    const handle = await open(busy, 'r')
+
+    try {
+      await assert.rejects(scan(codex, path), { code: 'scratch_busy' })
+    } finally {
+      await handle.close()
+    }
+  }
+
+  const inventory = await scan(codex, path)
+  assert.equal(inventory.head, null)
+  assert.deepEqual(inventory.changes, [{ path: 'draft', kind: 'unverified' }])
+})
+
+test('reject repositories, hard links, shared stores and oversized change lists', async t => {
+  const { claude, create, scan } = await fixture(t)
+  const repo = await create(claude)
+  await mkdir(join(repo, 'nested'))
+  await writeFile(join(repo, 'nested', '.GIT'), 'gitdir: other')
+  await assert.rejects(scan(claude, repo), { code: 'scratch_repository' })
+  const bare = await create(claude)
+
+  for (const name of ['HEAD', 'objects', 'refs']) {
+    await mkdir(join(bare, name))
+  }
+
+  await assert.rejects(scan(claude, bare), { code: 'scratch_repository' })
+  const linked = await create(claude)
+  await writeFile(join(claude.cwd, 'outside'), 'file')
+  await link(join(claude.cwd, 'outside'), join(linked, 'alias'))
+  await assert.rejects(scan(claude, linked), { code: 'scratch_unsafe_object' })
+  const shared = await create(claude)
+  await mkdir(join(shared, '.pnpm-store'))
+  await assert.rejects(scan(claude, shared), { code: 'scratch_shared_store' })
+  const large = await create(claude)
+
+  for (let i = 0; i < 129; i++) {
+    await writeFile(join(large, String(i)), '')
+  }
+
+  await assert.rejects(scan(claude, large), { code: 'scratch_preview_too_large' })
+})
+
+test('recheck the session after scanning and never share an in-flight scan', async t => {
+  const { options, claude } = await fixture(t)
+  let reads = 0
+  const { create, scan } = scratchRegistry({
+    ...options,
+    identifySession: async caller => ({
+      ...await options.identifySession(caller), startedAt: ++reads > 2 ? 20 : 10
+    })
+  })
+  const path = await create(claude)
+  const first = scan(claude, path)
+  await assert.rejects(scan(claude, path), { code: 'scratch_scanning' })
+  await assert.rejects(first, { code: 'session_changed' })
+  assert.equal(reads, 3)
+})
+
+if (process.env.AGENTDECK_LARGE_SCRATCH === '1') {
+  test('measure a large sparse dependency tree including broken links', async t => {
+    const { claude, create, scan } = await fixture(t)
+    const path = await create(claude)
+    t.diagnostic('Synthetic root: ' + path)
+    const modules = join(path, 'node_modules')
+    mkdirSync(modules)
+
+    for (let i = 0; i < 7199; i++) {
+      mkdirSync(join(modules, String(i)))
+    }
+
+    for (let i = 0; i < 62618; i++) {
+      const file = join(modules, String(i % 7199), 'item-' + i)
+      writeFileSync(file, '')
+
+      if (i < 1500) {
+        truncateSync(file, 1024 * 1024)
+      }
+    }
+
+    for (let i = 0; i < 179; i++) {
+      symlinkSync('missing', join(modules, 'link-' + i))
+    }
+
+    await writeFile(join(path, 'first'), 'a')
+    await writeFile(join(path, 'second'), 'b')
+    const start = performance.now()
+    const result = await scan(claude, path)
+    t.diagnostic('Scan milliseconds: ' + Math.round(performance.now() - start))
+    assert.equal(result.files, 62620)
+    assert.equal(result.links, 179)
+    assert.equal(result.directories, 7201)
+    assert.equal(result.bytes, 1500 * 1024 * 1024 + 2)
+    assert.deepEqual(result.changes.map(item => item.path), ['first', 'second'])
+  })
+}

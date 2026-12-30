@@ -1,11 +1,14 @@
+import { execFile } from 'node:child_process'
 import { lstat, mkdtemp, realpath } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { isDeepStrictEqual } from 'node:util'
+import { isDeepStrictEqual, promisify } from 'node:util'
 import { projectTrust } from './approval-trust.mjs'
 
 const temporary = process.platform === 'darwin' ? '/private/tmp' : '/tmp'
 const prefix = 'agentdeck-scratch-'
+const run = promisify(execFile)
+const scanner = join(import.meta.dirname, 'scratch-scan.py')
 
 function failure(code) {
   return Object.assign(new Error(code), { code })
@@ -53,6 +56,7 @@ async function rootIdentity(path, parent) {
 // Only the authenticated channel supplies the caller and only Bridge allocates paths
 export function scratchRegistry({ identifySession, trust = projectTrust, base = temporary }) {
   const entries = new Map()
+  const scanning = new Set()
   let creating = 0
 
   async function owner({ agent, id, cwd, pid, turn }) {
@@ -121,10 +125,38 @@ export function scratchRegistry({ identifySession, trust = projectTrust, base = 
     return { path, session, turn, dev: String(entry.root.dev), ino: String(entry.root.ino) }
   }
 
+  async function scan(caller, path, signal) {
+    check(!scanning.has(path) && scanning.size < 2, 'scratch_scanning')
+    scanning.add(path)
+
+    try {
+      const identity = await inspect(caller, path)
+      const args = ['-I', '-S', '-B', scanner, path, caller.cwd, identity.dev, identity.ino]
+      let inventory
+
+      try {
+        const { stdout } = await run('/usr/bin/python3', args, {
+          timeout: 60_000, maxBuffer: 32_768, signal,
+          env: { PATH: '/usr/bin:/bin:/usr/sbin:/sbin', LC_ALL: 'C' }
+        })
+        inventory = JSON.parse(stdout)
+      } catch (error) {
+        throw failure(error.killed ? 'scratch_timeout' : 'scratch_incomplete')
+      }
+
+      check(!inventory.error, inventory.error)
+      check(!signal?.aborted && isDeepStrictEqual(identity, await inspect(caller, path)), 'session_changed')
+
+      return { ...identity, ...inventory }
+    } finally {
+      scanning.delete(path)
+    }
+  }
+
   // Invalidate in-flight lookups too, without touching the filesystem
   function revoke(path) {
     return entries.delete(path)
   }
 
-  return { create, inspect, revoke }
+  return { create, inspect, scan, revoke }
 }
