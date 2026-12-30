@@ -73,6 +73,7 @@ On ADV v1.25 the yellow plug beside the battery percentage indicates an active U
 | **Fn+M** | Check microSD space and open a storage category |
 | **O** · **H** | Adjust display and sound settings or diagnose connectivity |
 | **U** then **D** | Open updates, then inspect partitions and self-test status |
+| **U** then **R** | Browse tested firmware builds from the paired Mac |
 
 For [CI and pull request status](README.ru.md#git-монитор-20-на-adv), configure `gh` for GitHub or `glab` for GitLab on the Mac. The local branch must track a remote branch with the same name
 
@@ -127,5 +128,13 @@ node --test
 Before pushing, run `git ls-files --cached --ignored --exclude-from=.gitignore`. It should print nothing. This checks paths only. Review the actual diff for sensitive content as well
 
 Share source code only. Keep `firmware/.agentdeck/`, `firmware/.pio/`, signed OTA packages and flash backups private. Signing verifies the package but does not hide the pairing key. See the [local OTA archive](README.ru.md#архив-ota-на-mac)
+
+### Restore an older build
+
+Update the Cardputer service on the Mac and install v1.26 or later on ADV. Wait for **Valid** and **Self-test passed** in **U → D**, then return to **U** and press **R**. The list shows older compatible builds from v1.14 onward with signed metadata and a local `tested` mark for the exact image
+
+Use **Up/Down** to choose a build. **Enter** opens a preview. Check the version and destination slot. **Esc** cancels. Only **Y** within 30 seconds starts writing to the inactive slot, replacing its previous contents. Keep power connected until the restored build passes its own self-test
+
+Normal **U** updates still require a newer version. Use that path to return to the latest release, including from versions that lack the archive menu
 
 [MIT license](LICENSE) · [Third-party software](THIRD_PARTY.md)

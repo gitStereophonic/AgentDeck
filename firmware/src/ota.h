@@ -5,6 +5,7 @@
 #include <mbedtls/pk.h>
 #include <mbedtls/sha256.h>
 #include "ota_health.h"
+#include "ota_restore.h"
 
 // Keep a pending image unconfirmed until the device and Bridge checks pass
 extern "C" bool verifyRollbackLater() {
@@ -12,13 +13,15 @@ extern "C" bool verifyRollbackLater() {
 }
 
 namespace Ota {
-enum Page { Closed, Review, Connecting, Writing, Checking, Reboot, Result };
+enum Page { Closed, Review, LoadingArchive, Archive, ConfirmRestore, Connecting, Writing, Checking, Reboot, Result };
 Page page = Closed;
 uint32_t wanted, progress;
 const char* message = "";
 bool fromA, details;
 constexpr size_t slotSize = 0x180000;
 constexpr size_t blockSize = 4096;
+uint8_t frame[blockSize + 28], block[blockSize];
+RestoreCatalog catalog;
 
 BootHealth health;
 bool storageReady;
@@ -176,8 +179,14 @@ bool keyboardReady() {
          m5::In_I2C.readRegister(0x34, 0x1e, &columns, 1, 400000) && columns == 0xff;
 }
 
-void confirmBoot() {
+void update() {
   const uint32_t now = millis();
+
+  if ((page == ConfirmRestore && catalog.expired(now)) ||
+      ((page == Archive || page == ConfirmRestore) && !linked)) {
+    message = linked ? "Restore expired" : "Mac offline";
+    page = Result;
+  }
 
   if (!health.due(now)) {
     return;
@@ -298,12 +307,61 @@ bool matches(const esp_partition_t* dest, const uint8_t* first, uint32_t size,
   return ok;
 }
 
-const char* install(const esp_partition_t* dest) {
-  uint8_t request[9] = {8};
+bool fetchArchive(uint32_t index) {
+  if (!Control::connectMac(false)) {
+    return false;
+  }
+
+  const uint32_t number = index / RestoreCatalog::perPage;
+  uint8_t request[9] = {37};
   memcpy(request + 1, &otaVersion, 4);
-  memcpy(request + 5, &wanted, 4);
+  memcpy(request + 5, &number, 4);
   uint8_t aad[32];
-  static uint8_t frame[blockSize + 28], block[blockSize];
+  memcpy(aad, Control::aad, 16);
+  auto& client = *Control::link;
+
+  if (!DeckWire::send(client, gcm, aad, frame, request, sizeof(request), 0)) {
+    return false;
+  }
+
+  const int n = DeckWire::receive(client, gcm, aad, frame, block, RestoreCatalog::capacity, 9000);
+
+  return n > 0 && catalog.load(block, n, otaVersion, index, slotSize);
+}
+
+bool restoreReady() {
+  return otaVersion && linked && health.phase == BootHealth::Passed && report.dest &&
+         report.imageState == ESP_OTA_IMG_VALID;
+}
+
+void loadArchive(uint32_t index) {
+  inspect();
+  page = Result;
+
+  if (!restoreReady()) {
+    message = linked ? "Restore blocked - D for details" : "Mac offline";
+
+    return;
+  }
+
+  fromA = report.running == report.a;
+  show(LoadingArchive);
+  const bool ok = fetchArchive(index);
+  Control::link->stop();
+
+  if (!ok || !catalog.total) {
+    message = ok ? "No tested builds available" : "Archive unavailable";
+    page = Result;
+
+    return;
+  }
+
+  page = Archive;
+}
+
+const char* install(const esp_partition_t* dest, const RestoreBuild* restore) {
+  uint8_t request[41], aad[32];
+  const size_t requestSize = firmwareRequest(request, otaVersion, wanted, restore);
 
   if (!Control::connectMac(false)) {
     return "Connection failed";
@@ -312,7 +370,7 @@ const char* install(const esp_partition_t* dest) {
   auto& client = *Control::link;
   memcpy(aad, Control::aad, 16);
 
-  if (!DeckWire::send(client, gcm, aad, frame, request, sizeof(request), 0)) {
+  if (!DeckWire::send(client, gcm, aad, frame, request, requestSize, 0)) {
     return "Request failed";
   }
 
@@ -323,14 +381,11 @@ const char* install(const esp_partition_t* dest) {
     return "Check release on Mac";
   }
 
-  uint32_t version, size;
-  memcpy(&version, header + 4, 4);
-  memcpy(&size, header + 8, 4);
-
-  if (version != wanted || version <= otaVersion || size < 65536 || size > dest->size || size % 16) {
-    return "Wrong version or size";
+  if (!acceptsImage(header, otaVersion, wanted, dest->size, restore)) {
+    return restore ? "Archive image changed" : "Wrong version or size";
   }
 
+  const uint32_t size = RestoreCatalog::number(header + 8);
   progress = 0;
   show(Writing);
   esp_ota_handle_t handle;
@@ -401,12 +456,14 @@ const char* install(const esp_partition_t* dest) {
 
 void key(bool back, bool enter) {
   auto& keys = M5Cardputer.Keyboard;
-  const bool toggle = keys.isPressed() == 1 && keys.isKeyPressed('d');
+  const bool single = keys.isPressed() == 1;
+  const bool toggle = single && keys.isKeyPressed('d');
+  const bool refresh = single && keys.isKeyPressed('r');
 
   if (details) {
     if (back || toggle) {
       details = false;
-    } else if (keys.isPressed() == 1 && keys.isKeyPressed('r')) {
+    } else if (refresh) {
       inspect();
     }
 
@@ -420,29 +477,76 @@ void key(bool back, bool enter) {
     return;
   }
 
+  if (refresh && (page == Review || page == Result || page == Archive)) {
+    loadArchive(0);
+
+    return;
+  }
+
+  if (page == Archive) {
+    if (back) {
+      open();
+    } else if (enter && linked) {
+      catalog.opened = millis();
+      page = ConfirmRestore;
+    } else if (single) {
+      uint32_t index = catalog.selected;
+
+      if (keys.isKeyPressed(';') && index) {
+        index--;
+      } else if (keys.isKeyPressed('.') && index + 1 < catalog.total) {
+        index++;
+      }
+
+      if (index / RestoreCatalog::perPage != catalog.selected / RestoreCatalog::perPage) {
+        loadArchive(index);
+      } else {
+        catalog.selected = index;
+      }
+    }
+
+    return;
+  }
+
+  if (page == ConfirmRestore && back) {
+    page = Archive;
+
+    return;
+  }
+
   if (back || (page == Result && enter)) {
     page = Closed;
 
     return;
   }
 
-  if (page != Review || !enter || health.phase != BootHealth::Passed) {
+  const bool restoring = page == ConfirmRestore;
+
+  const bool forward = page == Review && enter && health.phase == BootHealth::Passed;
+
+  if (!forward && !(restoring && single && keys.isKeyPressed('y'))) {
     return;
   }
 
   inspect();
   const auto* dest = report.dest;
+  const bool allowed = restoring ? restoreReady() && !catalog.expired(millis()) && catalog.total :
+                                  available() && offeredVersion == wanted;
 
   if (!dest || report.imageState == ESP_OTA_IMG_PENDING_VERIFY || fromA != (report.running == report.a) ||
-      !available() || offeredVersion != wanted) {
-    message = "Recheck update";
+      !allowed) {
+    message = restoring ? "Recheck archive" : "Recheck update";
     page = Result;
 
     return;
   }
 
+  if (restoring) {
+    wanted = catalog.current().version;
+  }
+
   show(Connecting);
-  message = install(dest);
+  message = install(dest, restoring ? &catalog.current() : nullptr);
   Control::link->stop();
 
   if (message) {
@@ -504,9 +608,51 @@ void drawReport() {
   text("R refresh   D / Esc back", 120, 121, 0xb59c);
 }
 
+void drawArchive() {
+  const bool confirm = page == ConfirmRestore;
+  const RestoreBuild& row = catalog.current();
+  const uint16_t panel = confirm ? 0x8800 : 0x2148;
+  char hash[13];
+
+  for (int i = 0; i < 6; i++) {
+    snprintf(hash + 2 * i, 3, "%02x", unsigned(row.hash[i]));
+  }
+
+  box(0, 16, 240, 16, panel);
+  text(confirm ? String("RESTORE OLDER FIRMWARE?") :
+       String("OTA ARCHIVE   ") + (catalog.selected + 1) + "/" + catalog.total, 120, 20, TFT_WHITE);
+  text(versionLabel(otaVersion) + (fromA ? " A  ->  " : " B  ->  ") +
+       versionLabel(row.version) + (fromA ? " B" : " A"), 120, 39, TFT_WHITE);
+  text(String("Tested   ") + row.date + "   " + ((row.size + 1023) / 1024) + " KiB", 120, 55, 0x77d8);
+  text(String("SHA256   ") + hash, 120, 70, 0xb59c);
+
+  if (confirm) {
+    const uint32_t elapsed = millis() - catalog.opened;
+    const uint32_t seconds = elapsed >= RestoreCatalog::confirmMs ? 0 : (RestoreCatalog::confirmMs - elapsed + 999) / 1000;
+    text(String("Overwrite slot ") + (fromA ? "B" : "A") + "   " + seconds + " s", 120, 92, TFT_YELLOW);
+  } else {
+    text("Up/Down select    R reload", 120, 92, 0x67df);
+  }
+
+  box(0, 115, 240, 20, panel);
+  text(confirm ? "Y restore    Esc cancel" : "Enter review    Esc back", 120, 121, TFT_WHITE);
+}
+
 void render() {
   if (details) {
     drawReport();
+    return;
+  }
+
+  if (page == Archive || page == ConfirmRestore) {
+    drawArchive();
+
+    return;
+  }
+
+  if (page == LoadingArchive) {
+    text("Checking OTA archive...", 120, 63, 0x67df);
+
     return;
   }
 
@@ -537,8 +683,8 @@ void render() {
     text("Keep power on", 120, 85, TFT_WHITE);
   }
 
-  const char* hint = page == Review && ready ? "Enter install  D details  Esc back" :
-                     page == Result || page == Review ? "D details   Esc back" :
+  const char* hint = page == Review && ready ? "Enter install  R archive  D info  Esc" :
+                     page == Result || page == Review ? "R archive   D details   Esc back" :
                      page == Writing ? "Esc cancel" : "Keep power on";
   text(hint, 120, 119, 0xb59c);
 }
