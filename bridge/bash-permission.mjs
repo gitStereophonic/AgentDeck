@@ -15,6 +15,22 @@ const jsonHeader = /(?:^|\s)(?:-H +|--header(?: +|=))(["'])(?:Content-Type|conte
 const headerFlag = /(?:^|[\s;|&()])["']?(?:-H|--header(?=[\s"'=]|$))/
 const codexHeader = /(?:^|\s)(?:-H|--header)(?:\s|=|$)/
 
+// Only the fixed scratchpad path may exceed the opaque-value limit
+function discussionInput(command) {
+  const header = jsonHeader.exec(command)
+
+  if (!header) {
+    return false
+  }
+
+  const endpoint = command.slice(0, header.index)
+  const mr = /^glab api -X POST "projects\/:fullpath\/merge_requests\/([1-9]\d{0,9})\/discussions"$/.exec(endpoint)
+  const tail = command.slice(header.index + header[0].length)
+  const path = /^ --input \/(?:private\/)?tmp\/claude-(\d{1,10})\/s\/\d{1,20}\/scratchpad\/mr(\d{1,10})-(?:comment|discussion)-\d{1,10}\.json$/.exec(tail)
+
+  return Boolean(mr && path && path[1] === String(process.getuid()) && path[2] === mr[1])
+}
+
 // Only relax the keyword check inside a single, closed, non-expanding PR body
 function literalPrBody(command) {
   const at = command.indexOf('<<')
@@ -78,8 +94,10 @@ function rejection(input, claude, pins) {
   }
 
   const text = command + '\n' + (description ?? '')
+  // The device codec preserves the original description using JSON escapes
+  const label = claude ? description?.replace(/№(?= *\d)/g, '#') : description
 
-  if (/[^\x20-\x7e\nА-Яа-яЁё]/u.test(text)) {
+  if (/[^\x20-\x7e\nА-Яа-яЁё]/u.test(command + '\n' + (label ?? ''))) {
     return 'unsupported_characters'
   }
 
@@ -102,7 +120,7 @@ function rejection(input, claude, pins) {
     return 'sensitive_assignment'
   }
 
-  if (longValue.test(checked)) {
+  if (longValue.test(checked) && (!claude || longValue.test(description ?? '') || !discussionInput(command))) {
     return 'sensitive_long_value'
   }
 
