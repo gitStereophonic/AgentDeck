@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { lstat, mkdtemp, realpath } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -159,4 +160,132 @@ export function scratchRegistry({ identifySession, trust = projectTrust, base = 
   }
 
   return { create, inspect, scan, revoke }
+}
+
+const fields = {
+  create: [],
+  inspect: ['path'],
+  delete: ['path', 'target', 'digest'],
+  verify: ['path', 'id', 'digest']
+}
+
+function valid(input) {
+  const keys = input && typeof input.action === 'string' && Object.hasOwn(fields, input.action)
+    ? fields[input.action] : null
+
+  return keys && Object.keys(input).length === keys.length + 1 && keys.every(key => Object.hasOwn(input, key)) &&
+    (!keys.includes('path') || (printable(input.path, 512) && input.path.startsWith('/'))) &&
+    (!keys.includes('target') || input.target === 'scratch') &&
+    (!keys.includes('digest') || (typeof input.digest === 'string' && /^[a-f0-9]{64}$/.test(input.digest))) &&
+    (!keys.includes('id') || printable(input.id, 36))
+}
+
+function rejected(error) {
+  const code = error?.code
+
+  return typeof code === 'string' && /^(scratch_[a-z_]+|invalid_session|session_changed|untrusted_project)$/.test(code)
+    ? code : 'scratch_incomplete'
+}
+
+// No grants survive a restart, and a grant alone never authorizes an operation
+export function scratchRequests(registry, enqueue) {
+  const grants = new Map()
+  const busy = new Set()
+
+  async function snapshot(source, path, signal) {
+    const { agent, sessionId, cwd, pid, turn } = source
+    const actor = { agent, id: sessionId, cwd, pid, turn }
+    const { session, turn: live, ...tree } = await registry.scan(actor, path, signal)
+    const owner = { agent, sessionId, cwd, pid, turn: live }
+    const digest = createHash('sha256').update(JSON.stringify([owner, session, tree])).digest('hex')
+    const view = {
+      action: 'scratch', target: 'scratch', session, sessionId, cwd,
+      input: { agent: agent === 1 ? 'Codex' : 'Claude', ...tree, digest }
+    }
+
+    return { source: owner, view }
+  }
+
+  async function check(source, proposal, signal) {
+    try {
+      const result = await snapshot(source, proposal.path, signal)
+
+      return result.view.input.digest === proposal.digest ? result : { error: 'scope_changed' }
+    } catch (error) {
+      return { error: rejected(error) }
+    }
+  }
+
+  async function request(source, input, signal) {
+    if (!valid(input) || ![0, 1].includes(source?.agent) || signal.aborted) {
+      return { status: 'invalid' }
+    }
+
+    const { action, path, digest, id } = input
+    const { agent, sessionId, cwd, pid, turn } = source
+    const actor = { agent, id: sessionId, cwd, pid, turn }
+
+    if (busy.has(path) && action !== 'create') {
+      return { status: 'scratch_busy' }
+    }
+
+    if (path) {
+      busy.add(path)
+    }
+
+    try {
+      if (action === 'create') {
+        return { status: 'created', path: await registry.create(actor) }
+      }
+
+      if (action === 'inspect') {
+        const { view } = await snapshot(source, path, signal)
+
+        return { status: 'inspected', sessionId, cwd, session: view.session, ...view.input }
+      }
+
+      if (action === 'verify') {
+        const grant = grants.get(path)
+
+        if (!grant || id !== grant.id || digest !== grant.digest || grant.agent !== agent ||
+            grant.sessionId !== sessionId || grant.cwd !== cwd || grant.pid !== pid) {
+          return { status: 'scratch_unknown' }
+        }
+
+        grants.delete(path)
+        clearTimeout(grant.timer)
+        const current = await check(source, { path, digest }, signal)
+
+        if (current.error || signal.aborted || performance.now() >= grant.until || !registry.revoke(path)) {
+          return { status: 'stale', reason: current.error ?? 'expired' }
+        }
+
+        return { status: 'approved', action: 'delete', target: 'scratch', path, id, digest }
+      }
+
+      if (grants.has(path)) {
+        return { status: 'verification_pending' }
+      }
+
+      const result = await enqueue(source, { action: 'scratch', path, digest }, signal, true)
+
+      if (result.status !== 'approved') {
+        return result
+      }
+
+      const timer = setTimeout(() => grants.delete(path), 120_000)
+      timer.unref()
+      grants.set(path, {
+        id: result.id, agent, sessionId, cwd, pid, digest, timer, until: performance.now() + 120_000
+      })
+
+      return { status: 'verification_required', id: result.id, path, digest }
+    } catch (error) {
+      return { status: rejected(error) }
+    } finally {
+      busy.delete(path)
+    }
+  }
+
+  return { request, check, active: () => busy.size > 0 || grants.size > 0 }
 }

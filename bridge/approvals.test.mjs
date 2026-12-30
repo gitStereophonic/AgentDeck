@@ -66,6 +66,126 @@ async function answer(queue, ticket, word) {
   return (await deviceApproval(queue, frame))[3]
 }
 
+async function scratchSetup(t, agent = 0, extra = {}) {
+  const path = '/tmp/agentdeck-scratch-fixture'
+  const tree = {
+    path, session: 'Example', turn: agent ? 'turn-1' : undefined, dev: '123', ino: '456',
+    digest: 'a'.repeat(64), files: 3, bytes: 128, links: 1, directories: 2,
+    changes: [{ path: 'draft', kind: 'unverified' }], dependencies: 1, artifacts: 0, head: null
+  }
+  const registry = {
+    create: t.mock.fn(async () => path),
+    scan: t.mock.fn(async () => structuredClone(tree)),
+    revoke: t.mock.fn(() => true)
+  }
+  const { queue, notify, signal, agents } = setup(t, { registry, ...extra })
+  const source = { agent, cwd: '/project', sessionId: agents[0].sessionId,
+    ...(agent ? { turn: tree.turn } : { pid: 10 }) }
+  const call = (input, who = source) => queue.scratch(who, input, signal)
+  assert.deepEqual(await call({ action: 'create' }), { status: 'created', path })
+  const inspected = await call({ action: 'inspect', path })
+  assert.equal(inspected.status, 'inspected')
+  assert.equal(inspected.agent, agent ? 'Codex' : 'Claude')
+  const ask = { action: 'delete', target: 'scratch', path, digest: inspected.digest }
+  queue.summary(0x50000000, true, true)
+
+  async function begin() {
+    const job = call(ask)
+    await flush()
+    const [view] = queue.list(true)
+    assert.equal(view.action, 'scratch')
+    assert.equal(view.input.digest, inspected.digest)
+    assert.deepEqual(queue.list(false), [])
+    assert.equal(await queue.review(view.id, assert.fail, signal), 'unavailable')
+    const { ticket } = await queue.preview(view.id, item => JSON.stringify(item))
+
+    return { job, ticket, verify: { action: 'verify', path, digest: inspected.digest, id: view.id } }
+  }
+
+  return { queue, notify, signal, registry, call, begin, source, ask, tree }
+}
+
+test('scratch requires a distinct ADV decision and one final verification in the original session', async t => {
+  const { queue, notify, registry, call, begin, source, ask } = await scratchSetup(t)
+  const { job, ticket, verify } = await begin()
+  assert.equal((await call(ask)).status, 'scratch_busy')
+  assert.equal(await queue.answer(ticket, 'scratch'), 'approved')
+  assert.equal(await queue.answer(ticket, 'scratch'), 'expired')
+  const result = await job
+  assert.equal(result.status, 'verification_required')
+  assert.equal(result.id, verify.id)
+  assert.equal(queue.summary().count, 1)
+  assert.equal((await call(ask)).status, 'verification_pending')
+  assert.equal((await call(verify, { ...source, sessionId: randomUUID() })).status, 'scratch_unknown')
+  assert.equal((await call(verify, { ...source, agent: 1 })).status, 'scratch_unknown')
+  const checks = await Promise.all([call(verify), call(verify)])
+  assert.deepEqual(checks.map(check => check.status), ['approved', 'scratch_busy'])
+  assert.equal(checks[0].target, 'scratch')
+  assert.equal((await call(verify)).status, 'scratch_unknown')
+  assert.equal(registry.revoke.mock.callCount(), 1)
+  assert.equal(notify.mock.callCount(), 0)
+  assert.equal(queue.summary().count, 0)
+})
+
+test('Codex scratch verification consumes the decision even after a change or turn switch', async t => {
+  const { queue, call, begin, tree, registry } = await scratchSetup(t, 1)
+  const { job, ticket, verify } = await begin()
+  assert.equal(await queue.answer(ticket, 'scratch'), 'approved')
+  assert.equal((await job).status, 'verification_required')
+  tree.turn = 'turn-2'
+  assert.equal((await call(verify)).status, 'stale')
+  tree.turn = 'turn-1'
+  assert.equal((await call(verify)).status, 'scratch_unknown')
+  const next = await begin()
+  await queue.answer(next.ticket, 'scratch')
+  await next.job
+  tree.digest = 'b'.repeat(64)
+  assert.equal((await call(next.verify)).status, 'stale')
+  assert.equal(registry.revoke.mock.callCount(), 0)
+})
+
+test('scratch never falls through to Git deletion, old devices or Desktop', async t => {
+  const { queue, notify, signal, call, source, ask } = await scratchSetup(t, 1)
+  assert.equal((await queue.request(source, { action: 'delete', target: 'scratch', text: ask.path }, signal)).status,
+    'invalid')
+
+  for (const input of [{ ...ask, worktree: ask.path }, { ...ask, target: 'paths' }, { ...ask, digest: '' },
+    { action: 'create', path: ask.path }, { ...ask, pid: 123 }, { ...ask, sessionId: randomUUID() }]) {
+    assert.equal((await call(input)).status, 'invalid')
+  }
+
+  assert.equal((await call({ ...ask, digest: 'b'.repeat(64) })).status, 'scope_changed')
+  queue.summary(0x50000000, true)
+  assert.equal((await call(ask)).status, 'adv_update_or_connection_required')
+  queue.summary(0x50000000, true, true)
+  const job = call(ask)
+  await flush()
+  t.mock.timers.tick(10001)
+  assert.equal((await job).status, 'fallback')
+  assert.equal(notify.mock.callCount(), 0)
+  assert.equal(queue.summary().count, 0)
+})
+
+test('scratch rejects changed inventory before approval, decline and expired verification', async t => {
+  const { queue, call, begin, tree } = await scratchSetup(t)
+  const original = await begin()
+  tree.changes.push({ path: 'new', kind: 'unverified' })
+  assert.equal(await queue.answer(original.ticket, 'scratch'), 'stale')
+  assert.equal((await original.job).status, 'stale')
+  assert.equal((await call(original.verify)).status, 'scratch_unknown')
+  tree.changes.pop()
+  const declined = await begin()
+  await queue.answer(declined.ticket, 'decline')
+  assert.equal((await declined.job).status, 'declined')
+  assert.equal((await call(declined.verify)).status, 'scratch_unknown')
+  const granted = await begin()
+  await queue.answer(granted.ticket, 'scratch')
+  await granted.job
+  t.mock.timers.tick(120001)
+  assert.equal((await call(granted.verify)).status, 'scratch_unknown')
+  assert.equal(queue.summary().count, 0)
+})
+
 function desktop(t) {
   const chat = { id: randomUUID(), cwd: '/demo', turn: randomUUID(), session: 'Build' }
   const source = { sessionId: chat.id, cwd: chat.cwd }
