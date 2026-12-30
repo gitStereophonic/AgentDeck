@@ -260,6 +260,10 @@ export function approvalQueue(listAgents, {
     const { pid, startedAt, kind, name } = agent
     const source = { sessionId, cwd, pid, startedAt, kind, name }
 
+    if (isClaudePermission(proposal.action) && owner.hook) {
+      source.hook = owner.hook
+    }
+
     // A known session change takes precedence over a later Git outage
     if (rechecking && (startedAt !== owner.startedAt || kind !== owner.kind || name !== owner.name)) {
       return { error: 'session_changed' }

@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { test as nodeTest } from 'node:test'
 import { setImmediate as flush } from 'node:timers/promises'
 import { supportsReview, waitForClaudeApproval } from './approval-channel.mjs'
-import { matchesTurn } from './approval-origin.mjs'
+import { matchesTurn, permissionSource } from './approval-origin.mjs'
 import { approvalQueue, bashDetails, codexInput, pendingProposal, toolDetails } from './approvals.mjs'
 import { bashInput, bashPermission } from './bash-permission.mjs'
 import { toolPermission } from './tool-permission.mjs'
@@ -841,6 +841,153 @@ test('a native tool must match the actual call and the same peer turn through th
     call.input.content = 'changed'
 
     return { action: 'accept', content: { confirmation: 'tool' } }
+  }, signal, thread)
+  assert.equal(status, 'stale')
+  assert.equal((await job).reason, 'session_changed')
+})
+
+test('live permissions reach only the relay thread while Claude is buffering the tool call', async t => {
+  const thread = randomUUID()
+  const promptId = randomUUID()
+  const peer = { type: 'user', uuid: randomUUID(), origin: { kind: 'peer' }, promptId, turnPromptId: promptId }
+  const rows = [peer]
+  const matches = request => matchesTurn(rows.map(row =>
+    JSON.stringify({ sessionId: agent.sessionId, ...row })).join('\n'), peer.uuid, request)
+  const verifyOrigin = t.mock.fn(async (request, id) => id === thread && matches(request))
+  const { queue, agents: [agent], signal } = setup(t, {
+    notify: (available, request, setRoute) => setRoute(matches(request), thread), verifyOrigin
+  })
+  const call = request => {
+    const source = permissionSource(agent.pid, request, signal)
+
+    return request.op === 'bash' ? queue.bash(source, request.input, signal) : queue.tool(source, request, signal)
+  }
+  const event = { ...permission(agent, { file_path: '/demo/private-value', limit: 1 }),
+    tool_name: 'Read', prompt_id: promptId }
+  const read = toolPermission(event, call, signal)
+  await flush()
+  const [first] = queue.list(false, undefined, thread)
+  assert.equal(first.action, 'tool')
+  assert.deepEqual(queue.list(false, first.id, randomUUID()), [])
+  const [view] = queue.list(false, first.id, thread)
+  assert.doesNotMatch(JSON.stringify([view, pendingProposal(view)]), new RegExp(promptId))
+  assert.equal(await queue.review(first.id, async form => {
+    assert.deepEqual(form.input, event.tool_input)
+
+    return { action: 'accept', content: { confirmation: 'tool' } }
+  }, signal, thread), 'approved')
+  assert.equal((await read).hookSpecificOutput.decision.behavior, 'allow')
+  assert.equal(await queue.review(first.id, assert.fail, signal, thread), 'unavailable')
+
+  const previous = { type: 'assistant', uuid: randomUUID(), parentUuid: peer.uuid,
+    message: { content: [{ type: 'tool_use', id: 'prior', name: 'mcp__agentdeck_approvals__request',
+      input: { action: 'post' } }] } }
+  const result = { type: 'user', uuid: randomUUID(), parentUuid: previous.uuid,
+    message: { content: [{ type: 'tool_result', tool_use_id: 'prior' }] } }
+  rows.push(previous, result)
+  const bash = bashPermission({ ...permission(agent, { command: jsonCommand }), prompt_id: promptId }, call, signal)
+  await flush()
+  const [second] = queue.list(false, undefined, thread)
+  assert.equal(second.action, 'bash')
+  assert.notEqual(second.id, first.id)
+  assert.equal(await queue.review(second.id, async form => {
+    assert.equal(form.input.command, jsonCommand)
+
+    return { action: 'decline' }
+  }, signal, thread), 'declined')
+  assert.equal((await bash).hookSpecificOutput.decision.behavior, 'deny')
+  assert.deepEqual(queue.list(false, undefined, thread), [])
+  assert.doesNotMatch(JSON.stringify(console.error.mock.calls), new RegExp(promptId + '|private-value|glab api'))
+})
+
+test('delayed transcript requires an exact live invocation, peer prompt and uninterrupted parent chain', t => {
+  t.mock.method(console, 'error', () => {})
+  const sessionId = randomUUID()
+  const promptId = randomUUID()
+  const peer = { type: 'user', uuid: randomUUID(), origin: { kind: 'peer' }, promptId }
+  const controller = new AbortController()
+  const input = { file_path: '/demo/example' }
+  const hook = { op: 'tool', sessionId, cwd: '/demo', promptId, toolName: 'Read', input }
+  const binding = changes => permissionSource(10, { ...hook, ...changes }, controller.signal)
+  const proposal = { action: 'tool', toolName: 'Read', input }
+  const created = Date.now()
+  const match = (source, rows, action = proposal) => matchesTurn(rows.map(row =>
+    JSON.stringify({ sessionId, ...row })).join('\n'), peer.uuid, { source, proposal: action, created })
+
+  for (const change of [{ promptId: undefined }, { promptId: randomUUID() }, { promptId: 'invalid' },
+    { agentId: 'child' }, { toolName: 'Write' }, { input: { ...input, limit: 1 } }, { mcpServer: {} }]) {
+    assert.equal(match(binding(change), [peer]), false)
+  }
+
+  const source = binding()
+  const use = { type: 'tool_use', id: 'read', name: 'Read', input }
+  const last = { type: 'assistant', uuid: randomUUID(), parentUuid: peer.uuid,
+    timestamp: new Date(created).toISOString(), message: { content: [use] } }
+
+  for (const rows of [[{ ...peer, origin: { kind: 'human' } }], [{ ...peer, turnPromptId: randomUUID() }],
+    [peer, peer], [peer, { ...peer, uuid: randomUUID() }, last], [peer, { ...last, parentUuid: randomUUID() }],
+    [peer, { ...last, subtype: 'compact_boundary' }], [peer, { ...last, timestamp: 'invalid' }],
+    [peer, { ...last, message: { content: [{ ...use, input: {} }] } }],
+    [peer, last, { ...last, uuid: randomUUID(), parentUuid: last.uuid, message: { content: [] } }]]) {
+    assert.equal(match(binding(), rows), false)
+  }
+
+  assert.equal(match({ ...source, pid: 11 }, [peer]), false)
+  assert.equal(match({ ...source, cwd: '/another' }, [peer]), false)
+  assert.equal(match(source, [peer], { action: 'post' }), false)
+  assert.equal(match(source, [peer]), true)
+  assert.equal(match(source, [peer, last]), true)
+  assert.equal(match(source, [peer]), false)
+  assert.equal(match(source, [peer, { ...last, uuid: randomUUID() }]), false)
+  assert.equal(match(binding({ promptId: undefined }), [peer, last]), true)
+  controller.abort()
+  assert.equal(match(source, [peer, last]), false)
+  assert.equal(match(binding(), [peer]), false)
+  assert.doesNotMatch(JSON.stringify(console.error.mock.calls), new RegExp(promptId + '|/demo/example'))
+})
+
+test('a delayed tool stays on ADV until handoff and a new prompt invalidates its Desktop form', async t => {
+  const thread = randomUUID()
+  const peer = { type: 'user', uuid: randomUUID(), origin: { kind: 'peer' }, promptId: randomUUID() }
+  const matches = request => matchesTurn(JSON.stringify({ ...peer, sessionId: agent.sessionId }), peer.uuid, request)
+  const notify = t.mock.fn((available, request, setRoute) => setRoute(matches(request), thread))
+  const { queue, agents: [agent], signal } = setup(t, { notify, verifyOrigin: matches })
+  const request = { ...agent, op: 'tool', promptId: peer.promptId, toolName: 'Read', input: { file_path: 'example' } }
+  queue.summary(0x50000000, true, true, true, true)
+  const job = queue.tool(permissionSource(agent.pid, request, signal), request, signal)
+  await flush()
+  const [{ id }] = queue.list(true)
+  const { ticket } = await preview(queue, id)
+  assert.deepEqual(queue.list(false, id, thread), [])
+  assert.equal(notify.mock.callCount(), 0)
+  queue.summary(0x50000000, true, true, true)
+  await flush()
+  assert.equal(await answer(queue, ticket, 'tool'), resultCodes.expired)
+  assert.equal(queue.list(false, undefined, thread)[0].id, id)
+  assert.equal(notify.mock.callCount(), 1)
+  peer.promptId = randomUUID()
+  assert.equal(await queue.review(id, assert.fail, signal, thread), 'stale')
+  assert.equal((await job).reason, 'session_changed')
+})
+
+test('a contradictory tool record arriving during a private form invalidates the answer', async t => {
+  const thread = randomUUID()
+  const peer = { type: 'user', uuid: randomUUID(), origin: { kind: 'peer' }, promptId: randomUUID() }
+  const rows = [peer]
+  const matches = request => matchesTurn(rows.map(row =>
+    JSON.stringify({ sessionId: agent.sessionId, ...row })).join('\n'), peer.uuid, request)
+  const { queue, agents: [agent], signal } = setup(t, {
+    notify: (available, request, setRoute) => setRoute(matches(request), thread), verifyOrigin: matches
+  })
+  const request = { ...agent, op: 'bash', promptId: peer.promptId, input: { command: 'printf original' } }
+  const job = queue.bash(permissionSource(agent.pid, request, signal), request.input, signal)
+  await flush()
+  const [{ id }] = queue.list(false, undefined, thread)
+  const status = await queue.review(id, async () => {
+    rows.push({ type: 'assistant', uuid: randomUUID(), parentUuid: peer.uuid, timestamp: new Date().toISOString(),
+      message: { content: [{ type: 'tool_use', name: 'Bash', input: { command: 'printf changed' } }] } })
+
+    return { action: 'accept', content: { confirmation: 'bash' } }
   }, signal, thread)
   assert.equal(status, 'stale')
   assert.equal((await job).reason, 'session_changed')
