@@ -36,6 +36,33 @@ export async function matchesCheckoutHead(cwd, revision) {
   return head.trimEnd() === revision
 }
 
+// Verify literal PR pins locally without contacting the remote or running the proposed shell
+export async function checkedPullRequest(cwd, { root, repo, branch, base, head, target, merge }) {
+  const session = await locate(cwd)
+
+  if (!session) {
+    return { reason: 'worktree_unverified' }
+  }
+
+  const tree = await requestedTree(cwd, session, merge ? session.root : root)
+  const read = async (...args) => (await git(tree.root, ...args)).trimEnd()
+  const remote = await read('remote', 'get-url', '--all', 'origin').catch(() => '')
+  const slug = remote.replace(/^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)/i, '')
+
+  if (slug === remote || slug.replace(/\.git$/, '').toLowerCase() !== repo.toLowerCase()) {
+    return { reason: 'remote_unverified' }
+  }
+
+  if (await read('symbolic-ref', '--quiet', 'HEAD') !== 'refs/heads/' + (merge ? base : branch) ||
+      await branchTip(read, 'refs/heads/' + branch) !== head ||
+      await branchTip(read, (merge ? 'refs/heads/' : 'refs/remotes/origin/') + base) !== target ||
+      !await matchesCheckoutHead(tree.root, merge ? target : head)) {
+    return { reason: 'revision_unverified' }
+  }
+
+  return { registration: tree.registration }
+}
+
 async function locate(cwd) {
   if (typeof cwd !== 'string' || !isAbsolute(cwd) || cwd.includes('\0')) {
     return null

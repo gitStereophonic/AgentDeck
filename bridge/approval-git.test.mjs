@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { mkdir, mkdtempDisposable, readdir, realpath, rename, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { test } from 'node:test'
 import { approvalQueue } from './approvals.mjs'
-import { bashPermission } from './bash-permission.mjs'
+import { bashNotice } from './approval-diagnostics.mjs'
+import { bashPermission, bashRejection } from './bash-permission.mjs'
 import { deviceApproval, fitsDevice } from './device-approvals.mjs'
 import { approvalGit, approvalGitFailure } from './git.mjs'
 
@@ -276,6 +277,189 @@ test('Git approvals in a workspace with nested repositories', async t => {
     assert.equal((await approvalGit(linked, { ...push, worktree: repo })).root, repo)
     await reject(cwd, linked)
     await reject(repo, sibling)
+  })
+
+  function bashFixture(command) {
+    const source = { ...agent, cwd: repo }
+    const event = { hook_event_name: 'PermissionRequest', tool_name: 'Bash', session_id: source.sessionId,
+      cwd: repo, tool_input: { command } }
+    const signal = AbortSignal.timeout(30000)
+    let ready
+    const queue = approvalQueue(async () => [source], {
+      fitsDevice(view) {
+        ready.resolve()
+
+        return fitsDevice(view)
+      }
+    })
+
+    async function start() {
+      queue.summary(0x50000000)
+      ready = Promise.withResolvers()
+      const job = bashPermission(event, request => queue.bash(source, request.input, signal), signal)
+      await Promise.race([job, ready.promise])
+      const [item] = queue.list(true)
+      assert.ok(item)
+      const id = Buffer.from(item.id.replaceAll('-', ''), 'hex')
+      const frame = await deviceApproval(queue, Buffer.concat([Buffer.from([21]), id]))
+      assert.equal(frame[3], 8)
+      assert.ok(frame.subarray(21).toString('latin1').includes('command ' + JSON.stringify(command)))
+      const reply = Buffer.alloc(24)
+      reply[0] = 22
+      frame.copy(reply, 1, 4, 20)
+      reply.write('bash', 17)
+
+      return { job, reply, frame }
+    }
+
+    return { queue, start, event, signal }
+  }
+
+  await t.test('checked PR shell input stays intact and requires a separate live decision', async t => {
+    t.mock.method(console, 'error', () => {})
+    const previous = process.env.TMPDIR
+    process.env.TMPDIR = root
+    t.after(() => {
+      if (previous === undefined) {
+        delete process.env.TMPDIR
+      } else {
+        process.env.TMPDIR = previous
+      }
+    })
+
+    const linked = join(cwd, 'linked')
+    const folder = join(root, 'claude-' + process.getuid(), 's', '123', 'scratchpad', 'draft')
+    const file = join(folder, 'body.md')
+    const body = 'Private fixture body\n'
+    const hash = createHash('sha256').update(body).digest('hex')
+    await mkdir(folder, { recursive: true })
+    await writeFile(file, body, { mode: 0o600 })
+    const head = git(linked, 'rev-parse', 'HEAD')
+    git(repo, 'remote', 'set-url', 'origin', 'git@github.com:team/example.git')
+    git(repo, 'update-ref', 'refs/remotes/origin/main', head)
+    const command = [
+      'cd ' + linked + ' || exit 1',
+      'K=' + folder + '; G=team/example; H=' + head + '; M=' + head + "; T='Update demo'",
+      'if [ "$(git rev-parse HEAD)" = $H ] && [ "$(git ls-remote origin refs/heads/linked | cut -f1)" = $H ] && ' +
+        '[ "$(git ls-remote origin refs/heads/main | cut -f1)" = $M ] && ' +
+        '[ "$(gh pr list -R $G --head linked --state all --json number -q length)" = 0 ] && ' +
+        '[ "$(shasum -a 256 < $K/body.md | cut -d\' \' -f1)" = ' + hash + ' ]; then',
+      '  gh pr create -R $G --base main --head linked --title "$T" --body-file $K/body.md; echo "$?"',
+      'else exit 1; fi',
+      'gh pr list -R $G --head linked --json number > $K/info.json',
+      "N=$(jq -r '.[0].number' $K/info.json); gh api repos/$G/pulls/$N > $K/result.json",
+      "git status --short; stat -f 'size=%z links=%l' example.txt"
+    ].join('\n')
+    const { queue, start, event, signal } = bashFixture(command)
+    const notices = []
+    const report = reason => notices.push(bashNotice(reason))
+
+    async function rejected(candidate, reason) {
+      const tool_input = { command: candidate }
+      assert.equal(await bashPermission({ ...event, tool_input }, assert.fail, signal, report), undefined)
+      assert.deepEqual(notices.pop(), { op: 'bash_rejected', reason })
+    }
+
+    await rejected(command.replace(linked, sibling), 'worktree_unverified')
+    await rejected(command.replace('team/example', 'team/other'), 'remote_unverified')
+    await rejected(command.replace('M=' + head, 'M=' + '0'.repeat(40)), 'revision_unverified')
+    await rejected(command.replace(head, '0'.repeat(40)), 'revision_unverified')
+    await rejected(command.replace(hash, '0'.repeat(64)), 'body_unverified')
+    await rejected(command.replace('Update demo', 'token hidden-value'), 'sensitive')
+    await rejected(command.replace('N=$(', 'X=$('), 'sensitive_assignment')
+    await rejected(command.replace('links=%l', 'links=hidden-value'), 'sensitive_assignment')
+    await rejected(command.replace('--body-file $K/body.md', '--body-file $K/other.md'), 'sensitive_assignment')
+    await rejected(command + '\nX=hidden-value', 'sensitive_assignment')
+    await rejected(command + '\necho ' + hash, 'sensitive_long_value')
+    assert.equal(bashNotice('arbitrary text'), null)
+    assert.equal(queue.summary().count, 0)
+
+    const denied = await start()
+    assert.equal(denied.frame.includes(body.trim()), false)
+    denied.reply.write('decline', 17)
+    assert.equal((await deviceApproval(queue, denied.reply))[3], 2)
+    assert.equal((await denied.job).hookSpecificOutput.decision.behavior, 'deny')
+    const accepted = await start()
+    assert.equal((await deviceApproval(queue, accepted.reply))[3], 1)
+    assert.deepEqual((await accepted.job).hookSpecificOutput.decision, { behavior: 'allow' })
+    assert.equal((await deviceApproval(queue, accepted.reply))[3], 4)
+
+    for (const change of ['replace', 'edit', 'ref']) {
+      const { job, reply } = await start()
+
+      if (change === 'replace') {
+        await rename(file, file + '.saved')
+        await writeFile(file, body, { mode: 0o600 })
+      } else if (change === 'edit') {
+        await writeFile(file, 'changed')
+      } else {
+        git(repo, 'symbolic-ref', 'refs/remotes/origin/main', 'refs/heads/linked')
+      }
+
+      assert.equal((await deviceApproval(queue, reply))[3], 5)
+      assert.equal(await job, undefined)
+      await writeFile(file, body)
+    }
+
+    await rename(file, file + '.backup')
+    await symlink(file + '.backup', file)
+    git(repo, 'update-ref', '--no-deref', 'refs/remotes/origin/main', head)
+    await rejected(command, 'body_unverified')
+    const logs = JSON.stringify(console.error.mock.calls.map(call => call.arguments))
+
+    for (const value of [head, hash, 'hidden-value', folder, 'Update demo', 'gh pr', body.trim()]) {
+      assert.equal(logs.includes(value), false)
+    }
+  })
+
+  await t.test('merge checks pin both named refs in one checkout until the Bash decision', async t => {
+    t.mock.method(console, 'error', () => {})
+    git(repo, 'remote', 'set-url', 'origin', 'https://github.com/team/example')
+    const head = git(repo, 'rev-parse', 'HEAD')
+    const base = git(repo, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.org',
+      'commit-tree', git(repo, 'write-tree'), '-m', 'Demo base')
+    git(repo, 'update-ref', 'refs/heads/fixture', base)
+    const command = [
+      'S=' + head, 'B=' + base, '[ "$(git symbolic-ref --short HEAD)" = fixture ]',
+      '[ "$(git rev-parse HEAD)" = $B ]', '[ "$(git rev-parse refs/heads/linked)" = $S ]',
+      '[ -z "$(git status --short)" ]', '[ "$(git ls-remote origin refs/heads/fixture | cut -f1)" = $B ]',
+      '[ "$(gh pr view 7 -R team/example --json state,isDraft,mergeable,headRefOid,baseRefName,baseRefOid,autoMergeRequest,title ' +
+        "--jq '[.state,.isDraft,.mergeable,.headRefOid,.baseRefName,.baseRefOid,.autoMergeRequest,.title]|map(tostring)|join(\"|\")' " +
+        '2>/dev/null)" = "OPEN|false|MERGEABLE|$S|fixture|$B|null|Demo" ]',
+      'echo "Ready"', 'gh pr merge 7 -R team/example --merge --match-head-commit $S --subject "Example" --body "Demo"; echo "exit $?"'
+    ].join(' && ')
+    const { queue, start, event, signal } = bashFixture(command)
+
+    for (const candidate of [
+      command.replace(head, '1'.repeat(40)), command.replace(base, '2'.repeat(40)),
+      command.replace('refs/heads/linked', 'refs/heads/other'), command.replace('= fixture', '= other'),
+      command.replace('merge 7', 'merge 8'), command.replace('commit $S', 'commit $B'),
+      command.replaceAll('team/example', 'other/example'), command.replace('merge 7 -R team', 'merge 7 -R other'),
+      command.replace(' && B=', ' && X=hidden-value && B='), command + '; X=hidden-value',
+      command.replaceAll('Demo', 'token hidden-value'), 'S=' + head + ' && B=' + base + ' && printf demo'
+    ]) {
+      assert.equal(await bashPermission({ ...event, tool_input: { command: candidate } }, assert.fail, signal), undefined)
+    }
+
+    assert.equal(await bashRejection({ command, description: 'password hidden-value' }, repo), 'sensitive')
+
+    for (const ref of [null, 'linked', 'fixture']) {
+      const { job, reply } = await start()
+
+      if (ref) {
+        git(repo, 'update-ref', 'refs/heads/' + ref, ref === 'linked' ? base : head)
+        assert.equal((await deviceApproval(queue, reply))[3], 5)
+        assert.equal(await job, undefined)
+        git(repo, 'update-ref', 'refs/heads/' + ref, ref === 'linked' ? head : base)
+      } else {
+        assert.equal((await deviceApproval(queue, reply))[3], 1)
+        assert.deepEqual((await job).hookSpecificOutput.decision, { behavior: 'allow' })
+      }
+
+      assert.equal((await deviceApproval(queue, reply))[3], 4)
+    }
+
+    git(repo, 'update-ref', 'refs/heads/fixture', head)
   })
 
   await t.test('replacing .git with identical contents invalidates a post during review', async () => {

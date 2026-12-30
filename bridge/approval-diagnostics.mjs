@@ -5,6 +5,17 @@ const context = new AsyncLocalStorage()
 const failures = new WeakMap()
 let serial = 0
 
+// Rejections may cross the local socket only as fixed codes, never as hook input
+const bashReasons = new Set([
+  'invalid_input', 'input_too_large', 'command_too_large', 'background', 'unsupported_characters',
+  'subagent', 'header', 'sensitive', 'sensitive_assignment', 'sensitive_long_value',
+  'worktree_unverified', 'remote_unverified', 'revision_unverified', 'body_unverified'
+])
+
+export function bashNotice(reason) {
+  return bashReasons.has(reason) ? { op: 'bash_rejected', reason } : null
+}
+
 export function traceApproval(side, run) {
   return context.run(side + '-' + ++serial, run)
 }

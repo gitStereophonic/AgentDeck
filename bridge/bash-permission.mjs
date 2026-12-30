@@ -1,15 +1,14 @@
 import { record } from './approval-diagnostics.mjs'
 import { redactCacheText } from './cache-redaction.mjs'
 import { matchesCheckoutHead } from './git.mjs'
+import { parsePullRequest, verifyPullRequest } from './bash-pr.mjs'
 
 // Reject the whole prompt when hiding part of the command would change its meaning
 const sensitiveWord = /(?:password|passwd|secret|token|authorization|api[-_]?key|private[-_]?key|access[-_]?key|bearer|cookie|credential|\.env\b|\.ssh\/|\.pem\b)/i
-const sensitive = [
-  /(?:^|\s)(?:-p|--(?:user|auth|data|key|password))(?:\s|=|$)/,
-  /(?:[a-z]+:\/\/[^\s/]*@|-----BEGIN |\b(?:gh[pousr]_|github_pat_|sk-|xox[baprs]-|AKIA)[\w-]+)/i,
-  /(?:^|[\s;])(?:env\s+)?[A-Za-z_]\w*=[^\s]+/,
-  /[A-Za-z0-9_+\/-]{48,}/
-]
+const sensitiveOption = /(?:^|\s)(?:-p|--(?:user|auth|data|key|password))(?:\s|=|$)/
+const credential = /(?:[a-z]+:\/\/[^\s/]*@|-----BEGIN |\b(?:gh[pousr]_|github_pat_|sk-|xox[baprs]-|AKIA)[\w-]+)/i
+const assignment = /(?:^|[\s;])(?:env\s+)?[A-Za-z_]\w*=[^\s]+/
+const longValue = /[A-Za-z0-9_+\/-]{48,}/
 
 // Ignore at most one literal argument for the header check only
 const jsonHeader = /(?:^|\s)(?:-H +|--header(?: +|=))(["'])(?:Content-Type|content-type): *application\/json\1(?=\s|$)/
@@ -58,7 +57,7 @@ function literalPrBody(command) {
   return !sensitiveWord.test(prose)
 }
 
-function rejection(input, claude, pin) {
+function rejection(input, claude, pin, pr) {
   if (!input || typeof input !== 'object' || Array.isArray(input) ||
       Object.keys(input).some(key => !['command', 'description', 'timeout', 'run_in_background'].includes(key))) {
     return 'invalid_input'
@@ -94,10 +93,19 @@ function rejection(input, claude, pin) {
     return 'header'
   }
 
-  const checked = pin ? text.slice(pin[0].length) : text
+  const checked = pr ? pr.scan + '\n' + (description ?? '') : pin ? text.slice(pin[0].length) : text
 
-  if (sensitive.some(pattern => pattern.test(checked)) || sensitiveWord.test(description ?? '')) {
+  if (sensitiveOption.test(text) || sensitiveOption.test(checked) || credential.test(text) ||
+      sensitiveWord.test(description ?? '')) {
     return 'sensitive'
+  }
+
+  if (assignment.test(checked)) {
+    return 'sensitive_assignment'
+  }
+
+  if (longValue.test(checked)) {
+    return 'sensitive_long_value'
   }
 
   if (sensitiveWord.test(command) && (!claude || !literalPrBody(command))) {
@@ -112,20 +120,32 @@ export function bashInput(input, { allowJsonHeader = true } = {}) {
 }
 
 // Check the literal revision locally before sending and again on each Bridge snapshot
-export async function bashRejection(input, cwd) {
-  const pin = typeof input?.command === 'string' && pinnedHead.exec(input.command)
-  const reason = rejection(input, true, pin)
+export async function inspectBash(input, cwd) {
+  const command = typeof input?.command === 'string' && input.command.length <= 12032 ? input.command : ''
+  const pin = pinnedHead.exec(command)
+  const pr = parsePullRequest(command)
+  const reason = rejection(input, true, pin, pr)
 
-  if (reason || !pin) {
-    return reason
+  if (reason) {
+    return { reason }
   }
 
-  const matches = await matchesCheckoutHead(cwd, pin[1]).catch(() => false)
+  if (pr) {
+    return verifyPullRequest(cwd, pr)
+  }
 
-  return matches ? null : 'revision_unverified'
+  if (pin && !await matchesCheckoutHead(cwd, pin[1]).catch(() => false)) {
+    return { reason: 'revision_unverified' }
+  }
+
+  return {}
 }
 
-export async function bashPermission(event, call, signal) {
+export async function bashRejection(input, cwd) {
+  return (await inspectBash(input, cwd)).reason ?? null
+}
+
+export async function bashPermission(event, call, signal, report) {
   if (event?.hook_event_name !== 'PermissionRequest' || event.tool_name !== 'Bash') {
     return record('bash_hook', 'unexpected_event')
   }
@@ -135,7 +155,13 @@ export async function bashPermission(event, call, signal) {
   const reason = event.agent_id ? 'subagent' : await bashRejection(input, cwd)
 
   if (reason || signal.aborted) {
-    return record('bash_hook', reason ?? 'cancelled')
+    record('bash_hook', reason ?? 'cancelled')
+
+    if (reason && !signal.aborted && report) {
+      await report(reason)
+    }
+
+    return
   }
 
   const result = await call({ op: 'bash', sessionId, cwd, input }, signal)

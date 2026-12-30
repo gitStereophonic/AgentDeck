@@ -3,7 +3,7 @@ import { realpath, stat } from 'node:fs/promises'
 import { isDeepStrictEqual } from 'node:util'
 import { acceptsWorktree, approvalGit, approvalGitFailure, validFocus } from './git.mjs'
 import { alertToken, approvalAlert } from './approval-alerts.mjs'
-import { bashInput, bashRejection } from './bash-permission.mjs'
+import { bashInput, inspectBash } from './bash-permission.mjs'
 import { projectTrust } from './approval-trust.mjs'
 import { diagnostic, diagnosticError, record, step } from './approval-diagnostics.mjs'
 
@@ -214,12 +214,16 @@ export function approvalQueue(listAgents, {
     let checkout = null
 
     if (proposal.action === 'bash') {
-      const reason = await bashRejection(proposal.input, cwd)
+      const { reason, registration } = await inspectBash(proposal.input, cwd)
 
       if (reason) {
         record('bash_route', reason)
 
         return { error: rechecking ? 'scope_changed' : 'fallback' }
+      }
+
+      if (registration) {
+        source.registration = registration
       }
     } else if (proposal.action !== 'test') {
       try {

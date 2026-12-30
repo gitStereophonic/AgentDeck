@@ -10,7 +10,7 @@ import { approvalLifetime, approvalQueue } from './approvals.mjs'
 import { notifyCodex } from './approval-notify.mjs'
 import { deviceApproval, fitsDevice } from './device-approvals.mjs'
 import { verifyDevice } from './paired.mjs'
-import { diagnosticError, record, step, traceApproval } from './approval-diagnostics.mjs'
+import { bashNotice, diagnosticError, record, step, traceApproval } from './approval-diagnostics.mjs'
 
 const folder = join(homedir(), '.local', 'share', 'agentdeck', 'approvals')
 const helper = fileURLToPath(new URL('./approval-peer.py', import.meta.url))
@@ -152,7 +152,11 @@ async function serve(socket, queue, questions) {
 
   const request = await step('read_request', read)
 
-  if (peer.role === 'bash-hook' && request.op === 'bash') {
+  if (peer.role === 'bash-hook' && request.op === 'bash_rejected') {
+    const notice = bashNotice(request.reason)
+    record('bash_hook', notice?.reason ?? 'invalid_notice')
+    send({ result: { status: 'recorded' } })
+  } else if (peer.role === 'bash-hook' && request.op === 'bash') {
     const source = { sessionId: request.sessionId, cwd: request.cwd, pid: peer.pid }
     const result = await step('bash_permission', () => queue.bash(source, request.input, signal), r => r.status)
     send({ result })
