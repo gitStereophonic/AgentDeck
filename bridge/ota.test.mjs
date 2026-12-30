@@ -1,12 +1,18 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { generateKeyPairSync, sign } from 'node:crypto'
-import { copyFileSync, linkSync, mkdirSync, mkdtempDisposableSync, readdirSync, symlinkSync, writeFileSync } from 'node:fs'
+import {
+  closeSync, copyFileSync, linkSync, mkdirSync, mkdtempDisposableSync, openSync, readdirSync,
+  readFileSync, renameSync, symlinkSync, writeFileSync
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { PassThrough } from 'node:stream'
 import { test } from 'node:test'
 import { pathToFileURL } from 'node:url'
-import { archive, markTested, preview, releaseNotes, releaseTag, savedDepth, saveDepth } from '../firmware/archive.mjs'
+import {
+  archive, cleanArchive, markTested, preview, releaseNotes, releaseTag, savedDepth, saveDepth
+} from '../firmware/archive.mjs'
 import { archivePage, requestedFirmware } from './device-control.mjs'
 import { digest, readPackage } from './ota.mjs'
 
@@ -223,6 +229,123 @@ test('linked files and unverified notes are held out of the cleanup preview', t 
   assert.equal(plan.files.length, 0)
 })
 
+function terminal(answer) {
+  const input = new PassThrough()
+  const output = new PassThrough()
+  input.isTTY = output.isTTY = true
+  let shown
+  output.on('data', chunk => {
+    const phrase = chunk.toString().match(/"(delete [a-f0-9]{8})"/)?.[1]
+
+    if (phrase) {
+      assert.ok(shown?.files.length)
+      const reply = answer(phrase, shown)
+      setImmediate(() => input.end(reply + '\n'))
+    }
+  })
+
+  return { input, output, show(plan) { shown = plan } }
+}
+
+test('cleanup needs an explicit running version and a fresh exact answer in a terminal', async t => {
+  const { directory, add } = recovery(t)
+  add(36)
+  add(37)
+  add(38)
+  const files = readdirSync(directory)
+  const args = { directory, keep: 1, current: 38 }
+  await assert.rejects(cleanArchive({ directory }), /--current/)
+  const pipe = terminal(() => assert.fail('unexpected prompt'))
+  pipe.input.isTTY = false
+  await assert.rejects(cleanArchive(args, pipe), /interactive terminal/)
+
+  for (const reply of ['', 'yes', 'delete', 'delete 000000000']) {
+    const result = await cleanArchive(args, terminal(() => reply))
+    assert.equal(result.cancelled, true)
+    assert.deepEqual(readdirSync(directory), files)
+  }
+})
+
+test('confirmed cleanup removes only the previewed files and keeps the installed build and its rollback', async t => {
+  const { directory, add, write } = recovery(t)
+  const old = add(34)
+  add(35, { tested: false })
+  add(36)
+  add(37)
+  add(38)
+  write('2.adv', 'corrupt')
+  write('34.tmp', 'unpublished')
+  write('note.txt', 'unrelated')
+  const args = { directory, keep: 1, current: 'v1.25' }
+  const plan = preview(args)
+  const names = ['35.adv', '35.json', '34.adv', '34.json', '34-' + digest(old.image).toString('hex') + '.tested']
+  const kept = readdirSync(directory).filter(name => !names.includes(name))
+  const result = await cleanArchive(args, terminal((phrase, shown) => {
+    assert.deepEqual(shown.files.map(file => file.name), names)
+
+    return phrase
+  }))
+  assert.deepEqual(result, { removed: 5, bytes: plan.bytes })
+  assert.deepEqual(readdirSync(directory), kept)
+  assert.equal(preview(args).rollback, 36)
+  assert.equal(preview(args).bytes, 0)
+  assert.equal((await cleanArchive(args, terminal(() => assert.fail('empty plan')))).removed, 0)
+})
+
+test('changes after preview invalidate the entire cleanup before any removal', async t => {
+  for (const change of ['publish', 'mark', 'depth', 'swap', 'link', 'metadata']) {
+    const { directory, add, write } = recovery(t)
+    add(34, { tested: false })
+    add(35)
+    add(36)
+    add(37)
+    const args = { directory, keep: 1, current: 37 }
+    const initial = readdirSync(directory)
+    const target = new URL('34.adv', directory)
+    const actions = {
+      publish: () => add(38),
+      mark: () => markTested(34, directory),
+      depth: () => saveDepth(4, directory),
+      swap: () => {
+        write('same.tmp', readFileSync(target))
+        renameSync(new URL('same.tmp', directory), target)
+      },
+      link: () => {
+        renameSync(target, new URL('saved.tmp', directory))
+        symlinkSync('saved.tmp', target)
+      },
+      metadata: () => write('36.json', 'altered')
+    }
+    const ui = terminal(phrase => {
+      actions[change]()
+
+      return phrase
+    })
+    await assert.rejects(cleanArchive(args, ui), /Archive changed/, change)
+    assert.ok(initial.every(name => readdirSync(directory).includes(name)), change)
+  }
+})
+
+test('cleanup rejects a linked archive root', async t => {
+  const { directory } = fixture(t)
+  const alias = new URL('../alias/', directory)
+  symlinkSync('ota', new URL('../alias', directory))
+  await assert.rejects(cleanArchive({ current: 38, directory: alias }, terminal(() => '')), /OTA directory/)
+})
+
+test('an open candidate on the Mac prevents the whole batch', { skip: process.platform !== 'darwin' }, async t => {
+  const { directory, add } = recovery(t)
+  add(35)
+  add(36)
+  add(37)
+  const names = readdirSync(directory)
+  const fd = openSync(new URL('35.json', directory), 'r')
+  t.after(() => closeSync(fd))
+  const args = { directory, keep: 1, current: 37 }
+  await assert.rejects(cleanArchive(args, terminal(phrase => phrase)), /in use/)
+  assert.deepEqual(readdirSync(directory), names)
+})
+
 function request(op, current, target, hash = Buffer.alloc(0)) {
   const header = Buffer.alloc(9)
   header[0] = op
@@ -312,7 +435,7 @@ test('publish keeps the ADV1 image intact and adds signed notes in a private cat
   mkdirSync(path('bridge'))
   mkdirSync(path('firmware/.pio/build/adv'), { recursive: true })
 
-  for (const name of ['bridge/ota.mjs', 'firmware/archive.mjs', 'firmware/release.mjs']) {
+  for (const name of ['bridge/ota.mjs', 'firmware/archive.mjs', 'firmware/archive-cleanup.mjs', 'firmware/release.mjs']) {
     copyFileSync(new URL('../' + name, import.meta.url), path(name))
   }
 
@@ -343,6 +466,10 @@ test('publish keeps the ADV1 image intact and adds signed notes in a private cat
   assert.match(catalog(), /History depth: 2/)
   assert.throws(() => catalog('--keep', '1', '--keep', '2'))
   assert.throws(() => catalog('--tested', '26', '--set-keep', '1'))
+  assert.throws(() => catalog('--clean'), /--current/)
+  assert.throws(() => catalog('--clean', '--tested', '26'))
+  assert.throws(() => catalog('--clean', '--yes', '--current', '26'))
+  assert.match(catalog('--clean', '--current', '26'), /Removed: 0 files/)
   assert.equal(savedDepth(directory), 2)
   assert.equal(archive(1, directory)[0].tested, false)
 })

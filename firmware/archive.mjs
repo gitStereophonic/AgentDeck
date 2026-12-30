@@ -210,7 +210,7 @@ function inspectBuild(build, directory) {
     const files = names.map(name => ({ name, bytes: regular(new URL(name, directory)).size }))
 
     return {
-      ...row, status: 'signed', tested: Boolean(mark), bytes: pkg.image.length, files,
+      ...row, status: 'signed', tested: Boolean(mark), bytes: pkg.image.length, sha256: hash, files,
       date: info?.builtAt ?? pkg.modified.toISOString(), source: info ? 'build' : 'file', notes: info?.notes ?? ''
     }
   } catch {
@@ -272,8 +272,8 @@ export function archive(keep, directory = releases) {
   return preview({ keep: keep === Infinity ? 999999999 : keep, directory }).rows
 }
 
-function showPreview(plan) {
-  console.log('OTA archive:', fileURLToPath(releases))
+function showPreview(plan, directory = releases) {
+  console.log('OTA archive:', fileURLToPath(directory))
   console.log('History depth:', plan.keep)
   console.table(plan.rows, ['build', 'version', 'retention', 'reason', 'tested', 'status', 'bytes'])
 
@@ -294,11 +294,29 @@ function showPreview(plan) {
   }
 
   console.log('Estimated reclaimable size:', plan.bytes, 'bytes (' + (plan.bytes / 1048576).toFixed(2) + ' MiB)')
+  const kept = plan.rows.filter(row => row.retention === 'keep')
+  const held = plan.rows.filter(row => row.retention === 'hold')
+  console.log('Keep:', kept.map(row => row.version).join(', ') || 'none')
+
+  if (held.length) {
+    console.log('Skipped for manual review:', held.map(row => row.version).join(', '))
+  }
 }
 
-if (import.meta.main) {
+export async function cleanArchive({ keep, current, directory = releases }, terminal = { show: showPreview }) {
+  if (current === undefined) {
+    throw new Error('Specify --current with the ADV version from U > D before cleanup')
+  }
+
+  const { confirmRemoval } = await import('./archive-cleanup.mjs')
+
+  return confirmRemoval(directory, () => preview({ keep, current, directory }), terminal)
+}
+
+async function main() {
   const { values, tokens } = parseArgs({ tokens: true, options: {
-    keep: { type: 'string' }, 'set-keep': { type: 'string' }, current: { type: 'string' }, tested: { type: 'string' }
+    keep: { type: 'string' }, 'set-keep': { type: 'string' }, current: { type: 'string' },
+    tested: { type: 'string' }, clean: { type: 'boolean' }
   } })
   const options = Object.keys(values)
 
@@ -315,6 +333,14 @@ if (import.meta.main) {
     console.log('Marked as tested on ADV:', labelFor(Number(values.tested)))
   } else if ('set-keep' in values) {
     console.log('Saved OTA history depth:', saveDepth(values['set-keep']))
+  } else if (values.clean) {
+    const result = await cleanArchive(values)
+
+    if (result.cancelled) {
+      console.log('Cancelled, no packages removed')
+    } else {
+      console.log('Removed:', result.removed, 'files,', result.bytes, 'bytes')
+    }
   } else {
     const plan = preview(values)
     showPreview(plan)
@@ -324,4 +350,11 @@ if (import.meta.main) {
       process.exitCode = 1
     }
   }
+}
+
+if (import.meta.main) {
+  main().catch(error => {
+    console.error('OTA archive:', error.message)
+    process.exitCode = 1
+  })
 }
