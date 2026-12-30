@@ -129,6 +129,14 @@ Before pushing, run `git ls-files --cached --ignored --exclude-from=.gitignore`.
 
 Share source code only. Keep `firmware/.agentdeck/`, `firmware/.pio/`, signed OTA packages and flash backups private. Signing verifies the package but does not hide the pairing key. See the [local OTA archive](README.ru.md#архив-ota-на-mac)
 
+### Manage the OTA archive on the Mac
+
+Run `node firmware/archive.mjs --current v1.26` from the repository root, substituting the version shown in **U → D**. The preview lists the exact files that could be removed and estimates their total size. It leaves the archive unchanged
+
+The default history depth is five valid builds. Use `--keep 3` for one preview or run `node firmware/archive.mjs --set-keep 3` to save a new default. The latest release, the specified running build, the newest tested build and a tested predecessor for recovery stay protected even at depth one
+
+To remove old packages, run `node firmware/archive.mjs --clean --current v1.26` in a Mac terminal with the actual running version. Review the list before typing the exact one-time phrase. Any other answer cancels. The command checks the archive again before deleting files. Keep your backup separate because deletion is permanent
+
 ### Restore an older build
 
 Update the Cardputer service on the Mac and install v1.26 or later on ADV. Wait for **Valid** and **Self-test passed** in **U → D**, then return to **U** and press **R**. The list shows older compatible builds from v1.14 onward with signed metadata and a local `tested` mark for the exact image
