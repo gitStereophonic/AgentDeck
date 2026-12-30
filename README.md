@@ -149,6 +149,12 @@ Starting with v1.29, AgentDeck runs in **B** after a successful update. **A** ca
 
 **B Undefined** on the setup screen means the old build has a boot record without a confirmation flag. Only the first migration can replace it. Both images must match their signed manifests, the boot records must show a direct move from B to A, and A must be valid and pass its self-test. **Esc** keeps the old B. A missing or rejected record blocks the copy
 
+**Recovery from an interrupted first migration.** If v1.29 keeps reporting **Boot selection blocked** after copying A to B, leave the confirmed A intact. Keep a verified full backup before any repair. A qualified recovery installs the paired, signed v1.30 image in the inactive B for a trial boot while preserving A, settings, partition layout and the original journal. A normal upload or a factory reset is unsafe here
+
+Keep the paired Mac online with the signed v1.30 package. Wait for **Run B**, **Boot B**, **Valid** and **Self-test passed** in **U → D**. Exit and reopen **U**. On **FINISH RECOVERY**, **Enter** closes the interrupted journal after rechecking the images, boot records and original migration. **Esc** leaves it pending. This step keeps v1.29 in A and does not restart the device
+
+From v1.30 the OTA journal stores image details once and alternates compact progress records. **NVS space low** means the settings partition lacks headroom. **NVS allocation failed** means storage rejected the write even with enough reported space. Keep the working slot and settings intact and check the journal before retrying
+
 **Subsequent updates.** If a utility is already in A, register its exact, reviewed standalone ESP32-S3 image on the Mac. For example, replace the file and hash below with the trusted original and its independently verified 64-digit lowercase SHA-256
 
 ```sh
@@ -165,7 +171,7 @@ If the card is missing, reinsert the original and reopen **U**. Review **RESUME 
 
 ### Restore an older build
 
-On v1.26 or later, wait for **Valid** and **Self-test passed** in **U → D**, exit and reopen **U**, then press **R**. Only older builds with signed metadata and a local `tested` mark for the exact image are eligible. On cycle-capable firmware, start from B and choose another compatible build from v1.29 onward. Earlier clients can restore builds from v1.14 onward
+On v1.26 or later, wait for **Valid** and **Self-test passed** in **U → D**, exit and reopen **U**, then press **R**. Only older builds with signed metadata and a local `tested` mark for the exact image are eligible. On cycle-capable firmware, start from B and choose another compatible build from v1.30 onward that understands the compact journal. Earlier clients can restore builds from v1.14 onward
 
 Use **Up/Down** to choose a build. **Enter** opens a preview. Check the version, slots and utility copy. **Esc** cancels. Only **Y** within 30 seconds starts the restore. Starting with v1.29 the same two-restart cycle replaces both firmware copies and restores the utility if present
 

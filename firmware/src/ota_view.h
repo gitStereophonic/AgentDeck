@@ -89,6 +89,12 @@ void drawReview() {
     drawUpdate(false);
   } else if (Cycle::mode == Cycle::Mode::Resume) {
     drawResume();
+  } else if (Cycle::mode == Cycle::Mode::RecoverSetup) {
+    banner("FINISH RECOVERY", "Enter finish    D info    Esc back");
+    text("B  v1.30   Self-test passed", 120, 39, 0x77d8);
+    text("Keep A  v1.29 as backup", 120, 55, TFT_WHITE);
+    text("Close OTA journal only", 120, 72, TFT_YELLOW);
+    text("No image write or restart", 120, 94, 0x67df);
   } else if (Cycle::mode == Cycle::Mode::Bootstrap) {
     banner("FINISH OTA SETUP", "Enter copy    D info    Esc back");
     text(String("B  ") + versionLabel(Cycle::record.images.previous.version()) + " -> " +

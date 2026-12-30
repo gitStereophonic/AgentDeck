@@ -73,6 +73,11 @@ struct Record {
     return images.valid(stage, verify);
   }
 
+  bool interruptedSetup() const {
+    return generation == 2 && !memcmp(format, "ADJ1", 4) && stage == Stage::WritingB &&
+           images.legacyB == 1 && images.slots == 4 && images.candidate.version() == firstBuild;
+  }
+
   bool follows(const Record& older) const {
     if (generation <= older.generation || generation - older.generation != 1 ||
         (!memcmp(older.format, "ADJ2", 4) && memcmp(format, "ADJ2", 4))) {
@@ -92,7 +97,8 @@ struct Record {
     }
 
     if (stage == Stage::Start) {
-      return older.stage == Stage::Restoring || older.stage == Stage::Reverting || older.stage == Stage::WritingA ||
+      return (older.interruptedSetup() && !memcmp(format, "ADJ2", 4)) ||
+             older.stage == Stage::Restoring || older.stage == Stage::Reverting || older.stage == Stage::WritingA ||
              (older.images.originalA != Image::Utility &&
               (older.stage == Stage::TestingA || older.stage == Stage::TestingB));
     }
@@ -232,7 +238,8 @@ bool saveJournal(Store& store, Record& proposed, Verify verify) {
   Record current;
 
   if (loadJournal(store, current, verify) == Status::Damaged || current.generation == UINT32_MAX ||
-      proposed.generation != current.generation) {
+      proposed.generation != current.generation ||
+      (current.stage == Stage::WritingB && proposed.stage == Stage::Start)) {
     return false;
   }
 

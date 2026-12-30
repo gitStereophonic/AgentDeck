@@ -1,8 +1,10 @@
 #pragma once
 
+#include "ota_handoff.h"
+
 namespace Ota {
 namespace Cycle {
-enum class Mode { Update, Bootstrap, Resume, ValidateB };
+enum class Mode { Update, Bootstrap, Resume, ValidateB, RecoverSetup };
 Mode mode = Mode::Update;
 ResumePreview preview = {};
 Record record;
@@ -83,13 +85,18 @@ State stateOf(const esp_partition_t* slot) {
   }
 }
 
+bool bootRecords(esp_ota_select_entry_t (&entries)[2]) {
+  const auto* data = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_OTA, nullptr);
+
+  return data && esp_partition_read(data, 0, &entries[0], sizeof(entries[0])) == ESP_OK &&
+         esp_partition_read(data, 0x1000, &entries[1], sizeof(entries[1])) == ESP_OK;
+}
+
 // The SDK checks the CRC for each slot in stateOf. Also require consecutive boot selections
 bool legacyBootPair() {
-  const auto* data = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_OTA, nullptr);
   esp_ota_select_entry_t entries[2];
 
-  if (!data || esp_partition_read(data, 0, &entries[0], sizeof(entries[0])) != ESP_OK ||
-      esp_partition_read(data, 0x1000, &entries[1], sizeof(entries[1])) != ESP_OK) {
+  if (!bootRecords(entries)) {
     return false;
   }
 
@@ -175,11 +182,90 @@ Decision decide(bool checkCard, bool retry = false) {
   return decision;
 }
 
+bool replacingLegacyB() {
+  return record.interruptedSetup() && report.running == report.b && report.boot == report.b &&
+         report.recorded && otaVersion == RestoreCatalog::firstCompactBuild;
+}
+
+// scan checks the full layout and both images. stateOf checks the CRC of
+// each boot record via the SDK before the sequence numbers can be used
+bool readHandoff(Handoff& proof) {
+  esp_ota_select_entry_t entries[2];
+
+  if (!scan() || !replacingLegacyB() || !bootRecords(entries)) {
+    return false;
+  }
+
+  const unsigned older = entries[0].ota_seq < entries[1].ota_seq ? 0 : 1;
+  const auto& previous = entries[older];
+  const auto& current = entries[1 - older];
+
+  if (previous.ota_state != ESP_OTA_IMG_VALID || current.ota_state != uint32_t(report.imageState)) {
+    return false;
+  }
+
+  proof = {previous.ota_seq, current.ota_seq, stateOf(report.a), stateOf(report.b),
+           health.phase, report.slots, report.a->label};
+
+  return true;
+}
+
+uint8_t reviewedTag[sizeof(Record::tag)];
+
+const char* recoverSetup(bool finish) {
+  Manifest replacement;
+  Handoff proof;
+
+  if (reload() != Status::Active || !replacingLegacyB() || health.phase != BootHealth::Passed) {
+    return journal.reason("Recheck recovery journal");
+  }
+
+  if (!describe(replacement, otaVersion)) {
+    return "Check signed release on Mac";
+  }
+
+  if (!readHandoff(proof) || !proof.matches(record, a, b, replacement, verifySignature)) {
+    return "Recovery mismatch - keep A";
+  }
+
+  if (!journal.ready(stepBytes)) {
+    return journal.error;
+  }
+
+  if (!finish) {
+    memcpy(reviewedTag, record.tag, sizeof(reviewedTag));
+
+    return nullptr;
+  }
+
+  if (!proof.finish(journal, reviewedTag, a, b, replacement, verifySignature)) {
+    return journal.reason("Check recovery journal");
+  }
+
+  return "Setup complete - A retained";
+}
+
 bool confirmable() {
   const Status status = reload();
 
   if (status == Status::Active) {
-    if (scan() && decide(false).action == Action::ConfirmRunning) {
+    if (replacingLegacyB()) {
+      if (lastProof && millis() - lastProof < 10000) {
+        return false;
+      }
+
+      lastProof = millis();
+      Manifest replacement;
+      Handoff proof;
+
+      if (!describe(replacement, otaVersion)) {
+        return false;
+      }
+
+      if (readHandoff(proof) && proof.matches(record, a, b, replacement, verifySignature)) {
+        return true;
+      }
+    } else if (scan() && decide(false).action == Action::ConfirmRunning) {
       return true;
     }
   } else if (status == Status::Idle) {
@@ -530,6 +616,8 @@ void service() {
 
   if (status == Status::Damaged) {
     message = journal.reason("OTA journal damaged");
+  } else if (replacingLegacyB()) {
+    message = "Recovery - Esc then U";
   } else {
     fromA = report.running == report.a;
     wanted = record.images.candidate.version();
@@ -563,6 +651,13 @@ bool reviewing() {
   if (status == Status::Damaged || health.phase != BootHealth::Passed) {
     awaitingHealth = status != Status::Damaged;
     message = status == Status::Damaged ? journal.reason("OTA journal damaged") : "Finish self-test first";
+  } else if (status == Status::Active && replacingLegacyB()) {
+    mode = Mode::RecoverSetup;
+    resumeDue = false;
+    wanted = otaVersion;
+    show(Checking);
+    message = recoverSetup(false);
+    page = message ? Result : Review;
   } else if (status == Status::Active) {
     mode = Mode::Resume;
     resumeDue = false;
@@ -609,6 +704,10 @@ bool reviewing() {
 }
 
 const char* start(const RestoreBuild* restore) {
+  if (mode == Mode::RecoverSetup) {
+    return recoverSetup(true);
+  }
+
   if (mode == Mode::Resume) {
     resumeDue = false;
 

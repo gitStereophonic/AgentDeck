@@ -1,6 +1,6 @@
 #include <cassert>
 #include <initializer_list>
-#include "../src/ota_journal.h"
+#include "../src/ota_handoff.h"
 
 using namespace Ota::Cycle;
 
@@ -389,7 +389,103 @@ void legacyRecords() {
   assert(loadJournal(store, loaded, verified) == Status::Active);
 }
 
+void handoff() {
+  Compact store;
+  Record data = {};
+  memcpy(data.format, "ADJ1", 4);
+  data.images.slots = 4;
+  data.images.legacyB = 1;
+  data.images.originalA = Image::Reserve;
+  strcpy(data.images.label, "Test");
+  data.images.previous = manifest(38);
+  data.images.original = data.images.candidate = manifest(41);
+
+  for (unsigned i = 0; i < 2; ++i) {
+    data.stage = i ? Stage::WritingB : Stage::TestingA;
+    data.generation = i + 1;
+    assert(store.seal(data));
+    store.files[i].size = sizeof(data);
+    memcpy(store.files[i].bytes, &data, sizeof(data));
+  }
+
+  Record loaded;
+  assert(loadJournal(store, loaded, verified) == Status::Active);
+  Record idle = {};
+  idle.generation = data.generation;
+  assert(!saveJournal(store, idle, verified));
+  Contents a, b;
+  a.size = b.size = 65536;
+  a.hash[0] = 41;
+  b.hash[0] = 42;
+  a.erasedTail = b.erasedTail = true;
+  const auto release = manifest(42);
+  Handoff proof = {9, 11, State::Valid, State::Pending, Ota::BootHealth::Ready, 4, "Test"};
+  assert(proof.matches(loaded, a, b, release, verified));
+  assert(!proof.finish(store, data.tag, a, b, release, verified));
+  proof.health = Ota::BootHealth::Passed;
+  assert(!proof.matches(loaded, a, b, release, verified));
+  proof.stateB = State::Valid;
+  assert(proof.matches(loaded, a, b, release, verified));
+  assert(!proof.matches(loaded, b, a, release, verified));
+  assert(!proof.matches(loaded, a, b, manifest(43), verified));
+  auto invalid = release;
+  invalid.bytes[invalid.length - 1] ^= 1;
+  assert(!proof.matches(loaded, a, b, invalid, verified));
+  auto altered = loaded;
+  altered.images.legacyB = 0;
+  assert(!proof.matches(altered, a, b, release, verified));
+  altered = loaded;
+  memcpy(altered.format, "ADJ2", 4);
+  assert(!proof.matches(altered, a, b, release, verified));
+  altered = loaded;
+  altered.stage = Stage::TestingB;
+  assert(!proof.matches(altered, a, b, release, verified));
+  auto changed = proof;
+  changed.label = "Other";
+  assert(!changed.matches(loaded, a, b, release, verified));
+  changed = proof;
+  changed.slots = 3;
+  assert(!changed.matches(loaded, a, b, release, verified));
+  changed = proof;
+  changed.stateA = State::Rejected;
+  assert(!changed.matches(loaded, a, b, release, verified));
+
+  for (unsigned seq : {0u, 7u, 9u, 10u, 15u, UINT32_MAX}) {
+    changed = proof;
+    changed.seqB = seq;
+    assert(!changed.matches(loaded, a, b, release, verified));
+  }
+
+  a.erasedTail = false;
+  assert(!proof.matches(loaded, a, b, release, verified));
+  a.erasedTail = true;
+  b.erasedTail = false;
+  assert(!proof.matches(loaded, a, b, release, verified));
+  b.erasedTail = true;
+  assert(!proof.finish(store, idle.tag, a, b, release, verified));
+  store.files[0].bytes[25] ^= 1;
+  assert(!proof.finish(store, data.tag, a, b, release, verified));
+  store.files[0].bytes[25] ^= 1;
+  assert(!store.calls);
+  store.failAt = 1;
+  assert(!proof.finish(store, data.tag, a, b, release, verified));
+  assert(loadJournal(store, loaded, verified) == Status::Active);
+  assert(proof.finish(store, data.tag, a, b, release, verified));
+  assert(!store.bindings && store.files[0].size == stepBytes && store.files[1].size == sizeof(data));
+  assert(loadJournal(store, loaded, verified) == Status::Idle && loaded.generation == 3);
+  assert(!proof.finish(store, data.tag, a, b, release, verified));
+
+  Record next = initial();
+  next.generation = loaded.generation;
+  next.images.previous = release;
+  next.images.candidate = manifest(43);
+  assert(saveJournal(store, next, verified));
+  assert(loadJournal(store, loaded, verified) == Status::Active && loaded.generation == 5);
+  assert(store.bindings == 1 && store.files[1].size == stepBytes);
+}
+
 int main() {
+  handoff();
   compactCycle();
   legacyRecords();
   cycle();

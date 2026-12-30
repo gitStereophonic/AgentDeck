@@ -2088,7 +2088,9 @@ const otaCases = [
   ['setup', 'Первый перенос', 'У прежней сборки B статус Undefined. Обе подписи проверены, A прошёл самопроверку. Enter заменит B копией A'],
   ['validate', 'После M5Launcher', 'У B состояние Undefined. ADV сверит разметку и подпись перед подтверждением B'],
   ['resume', 'Возврат утилиты', 'После паузы исходная карта снова на месте. Утилита вернётся в A без перезагрузки'],
-  ['blocked', 'Неизвестный A', 'Содержимое A не удалось проверить. Установка заблокирована']
+  ['blocked', 'Неизвестный A', 'Содержимое A не удалось проверить. Установка заблокирована'],
+  ['recover', 'Завершение переноса', 'Обе подписи проверены, B прошёл самопроверку. Enter закроет журнал. A останется резервной копией'],
+  ['space', 'Мало места в NVS', 'В памяти настроек мало места для журнала. Обновление приостановлено, оба образа сохранены']
 ]
 
 function otaKey(key) {
@@ -2128,7 +2130,7 @@ function otaKey(key) {
     demo.restore = performance.now() < demo.deadline
     demo.page = demo.restore ? 'download' : 'expired'
   } else if (first && key === 'Enter') {
-    const start = { update: 'download', setup: 'copy', validate: 'valid', resume: 'utility' }
+    const start = { update: 'download', setup: 'copy', validate: 'valid', resume: 'utility', recover: 'finished' }
     demo.page = start[page] || page
   } else if (key === ' ') {
     const next = { download: 'testA', testA: 'copy', copy: 'testB',
@@ -2150,8 +2152,8 @@ function reportOta() {
   $('#otaCase').textContent = (index + 1) + '/' + otaCases.length + ' · ' + name
   button('r').hidden = !first || page !== 'update'
   button('d').hidden = !first
-  button('Enter').hidden = !((first && page !== 'blocked') || page === 'archive')
-  const actions = { update: 'Установить', setup: 'Копировать', resume: 'Продолжить', archive: 'Сверить' }
+  button('Enter').hidden = !((first && !['blocked', 'space'].includes(page)) || page === 'archive')
+  const actions = { update: 'Установить', setup: 'Копировать', resume: 'Продолжить', archive: 'Сверить', recover: 'Завершить' }
   button('Enter').textContent = 'Enter · ' + (actions[page] || 'Проверить')
   button('y').hidden = page !== 'confirm'
   button(' ').hidden = !steps.includes(page)
@@ -2162,6 +2164,7 @@ function reportOta() {
     expired: 'Время подтверждения истекло. Закрой демо и выбери сборку заново',
     reserve: 'Теперь в B работает новая версия. В A осталась её проверенная копия',
     valid: 'Разметка и образ подтверждены. Повторно открой U перед следующим обновлением',
+    finished: 'Журнал закрыт. AgentDeck остаётся в B, резервная версия в A и настройки сохранены',
     done: 'AgentDeck работает в B. Исходная утилита восстановлена в A'
   }
   const hint = details ? 'Диагностика разделов. D или Esc для возврата' : first ? note :
@@ -2173,8 +2176,8 @@ function drawOta() {
   const { page, details, index, restore, deadline } = otaDemo
   const aqua = '#68efd5', gold = '#ffdb71', gray = '#acb9d8'
   const active = index === 1 ? 'A' : 'B'
-  const current = index === 1 ? 'v1.29' : 'v1.30'
-  const target = restore || index === 1 ? 'v1.29' : index === 0 ? 'v1.31' : current
+  const current = index === 0 ? 'v1.31' : 'v1.30'
+  const target = restore ? 'v1.30' : index === 0 ? 'v1.32' : current
   const name = 'FieldTool.bin'
   const panel = page === 'confirm' ? '#901e32' : '#243c55'
   const render = (title, keys, ...rows) => {
@@ -2201,7 +2204,7 @@ function drawOta() {
       ['OTA state   ' + (page === 'validate' ? 'Undefined' : 'Valid'), 75, gray],
       ['Layout OK', 88, aqua], ['Self-test passed', 101, aqua])
   } else if (page === 'archive') {
-    render('OTA ARCHIVE   1/1', 'Enter review    Esc back', ['v1.30 -> v1.29   B > A > B', 39],
+    render('OTA ARCHIVE   1/1', 'Enter review    Esc back', ['v1.31 -> v1.30   B > A > B', 39],
       ['Tested   2026-12-30   1376 KiB', 55, aqua], ['SHA256   123456abcdef', 70, gray],
       ['Up/Down select    R reload', 92, aqua])
   } else if (page === 'update' || page === 'confirm') {
@@ -2209,14 +2212,17 @@ function drawOta() {
     const seconds = Math.max(0, Math.ceil((deadline - performance.now()) / 1000))
     render(confirm ? 'RESTORE OLDER FIRMWARE?' : 'OTA UPDATE',
       confirm ? 'Y restore    Esc cancel' : 'Enter install  R archive  D info  Esc',
-      [current + ' -> ' + (confirm ? 'v1.29' : target) + '   B > A > B', 37],
+      [current + ' -> ' + (confirm ? 'v1.30' : target) + '   B > A > B', 37],
       ['A  ' + name, 52, aqua], ['microSD verified - restore to A', 65, aqua],
       ['2 restarts   2 x 60 s self-test', 81],
       [confirm ? 'Replace B   Confirm in ' + seconds + ' s' : 'Replace B   Keep power on', 98, gold])
   } else if (page === 'setup') {
-    render('FINISH OTA SETUP', 'Enter copy    D info    Esc back', ['B  v1.26 -> v1.29', 38],
+    render('FINISH OTA SETUP', 'Enter copy    D info    Esc back', ['B  v1.26 -> v1.30', 38],
       ['A verified   Self-test passed', 54, aqua], ['B Undefined   Copy A over B', 70, gold],
       ['1 restart   60 s self-test', 85], ['Keep power on', 100, gold])
+  } else if (page === 'recover') {
+    render('FINISH RECOVERY', 'Enter finish    D info    Esc back', ['B  v1.30   Self-test passed', 39, aqua],
+      ['Keep A  v1.29 as backup', 55], ['Close OTA journal only', 72, gold], ['No image write or restart', 94, aqua])
   } else if (page === 'validate') {
     render('RECHECK BOOT B', 'Enter verify    D info    Esc back', ['B  ' + current + '   Undefined', 39, gold],
       ['Check layout and signed image', 57], ['Mark B valid only on match', 73, aqua],
@@ -2237,8 +2243,9 @@ function drawOta() {
       ['B remains active', 94, aqua])
   } else {
     const results = { expired: 'Restore expired', valid: 'B validated - reopen OTA', blocked: 'Unknown A - kept intact',
+      finished: 'Setup complete - A retained', space: 'NVS space low - OTA paused',
       reserve: 'B valid - reserve in A', done: 'B valid - utility ready' }
-    render('AGENTDECK  OTA', page === 'blocked' ? 'D info   Esc back' : 'Esc back',
+    render('AGENTDECK  OTA', ['blocked', 'space'].includes(page) ? 'D info   Esc back' : 'Esc back',
       [(page === 'expired' ? current : target) + '   Run B', 41, aqua], [results[page], 63])
   }
 }
