@@ -4,7 +4,8 @@ namespace NoticeView {
 using namespace NoticeLog;
 constexpr uint16_t muted = 0xb59c;
 const char* kinds[] = {"Input", "Done", "Error"};
-bool active, editing, failed, diagnostics, probePage;
+bool active, editing, failed, diagnostics;
+uint8_t probePage;
 int field, position, agent = -1, kind = -1;
 char project[18];
 char previousProject[18];
@@ -18,7 +19,8 @@ bool confirming, promptShown;
 void open() {
   checkCard.store(true);
   active = true;
-  editing = failed = pinned = diagnostics = probePage = false;
+  editing = failed = pinned = diagnostics = false;
+  probePage = 0;
   confirming = promptShown = false;
   highlighted = {};
   position = 0;
@@ -68,16 +70,17 @@ void key(Keyboard_Class& keys, const Keyboard_Class::KeysState& input) {
   const char c = input.word.empty() ? 0 : input.word.back();
   const bool back = keys.isKeyPressed('`') || input.del;
 
-  if (probePage) {
-    if (back || c == ',' || c == '/' || c == 'd' || c == 'j') {
-      probePage = false;
-    }
+  if (!editing && !confirming && (diagnostics || state.load() != Ready) && (c == ',' || c == '/')) {
+    diagnostics = true;
+    probePage = (probePage + (c == '/' ? 1 : 2)) % 3;
 
     return;
   }
 
-  if (!editing && !confirming && (diagnostics || state.load() != Ready) && (c == ',' || c == '/')) {
-    diagnostics = probePage = true;
+  if (probePage) {
+    if (back || c == 'd' || c == 'j') {
+      probePage = 0;
+    }
 
     return;
   }
@@ -231,7 +234,8 @@ void drawProbes(State status, const Recovery& info) {
   const bool requested = status == Ready ? info.lastRequested : info.requested;
   snprintf(line, sizeof(line), "microSD  %s  Try %u", requested ? "Requested" : "Auto", unsigned(info.attempts));
   text(line, 120, 20, TFT_WHITE);
-  text("< > / Esc back", 120, 121, muted);
+  const bool signals = probePage == 2;
+  text(signals ? "< stats   > status   Esc back" : "< status   > MISO   Esc back", 120, 121, muted);
 
   if (info.trace.fast.result == ResetResult::Skipped) {
     text("No probe data for this try", 120, 68, muted);
@@ -239,14 +243,29 @@ void drawProbes(State status, const Recovery& info) {
     return;
   }
 
-  text("Bus    00   FF  Oth  Max  Win Stop ", 120, 36, muted);
+  text(signals ? "Bus   Byte  Hex   MISO    Result" : "Bus    00   FF  Oth  Max  Win Stop ", 120, 36, muted);
   const Probe* probes[] = {&info.trace.fast, &info.trace.slow, &info.trace.gpio};
   const char* buses[] = {"400", "100", "GPIO"};
 
   for (unsigned i = 0; i < 3; ++i) {
     const Probe& p = *probes[i];
 
-    if (p.bytes) {
+    if (signals) {
+      char samples[7] = "-", position[6] = "-", hex[3] = "-";
+
+      if (p.bytes) {
+        for (unsigned bit = 0; bit < 6; ++bit) {
+          samples[bit] = '0' + ((p.miso >> (5 - bit)) & 1);
+        }
+      }
+
+      if (p.singleAt) {
+        snprintf(position, sizeof(position), "%u", unsigned(p.singleAt));
+        snprintf(hex, sizeof(hex), "%02X", unsigned(p.singleValue));
+      }
+
+      snprintf(line, sizeof(line), "%-4s  %4s  %3s  %6s   %-6s", buses[i], position, hex, samples, p.label());
+    } else if (p.bytes) {
       snprintf(line, sizeof(line), "%-4s %4u %4u %4u %4u %4u %-5s", buses[i], unsigned(p.zeros),
                unsigned(p.ones), p.other(), unsigned(p.maxFF), unsigned(p.eligibleFF), p.reason());
     } else {
@@ -256,8 +275,18 @@ void drawProbes(State status, const Recovery& info) {
     text(line, 120, 51 + i * 16, blocked(p.result) ? TFT_YELLOW : TFT_WHITE);
   }
 
-  snprintf(line, sizeof(line), "ms  %u / %u / %u", unsigned(info.trace.fast.elapsed),
-           unsigned(info.trace.slow.elapsed), unsigned(info.trace.gpio.elapsed));
+  const Probe& gpio = info.trace.gpio;
+
+  if (signals && gpio.waitAt) {
+    snprintf(line, sizeof(line), "Wait after %u  +%u bytes  %u ms", unsigned(gpio.waitAt),
+             unsigned(gpio.bytes - gpio.waitAt), unsigned(gpio.elapsed));
+  } else if (signals) {
+    snprintf(line, sizeof(line), "No extended GPIO wait");
+  } else {
+    snprintf(line, sizeof(line), "ms  %u / %u / %u", unsigned(info.trace.fast.elapsed),
+             unsigned(info.trace.slow.elapsed), unsigned(gpio.elapsed));
+  }
+
   text(line, 120, 101, muted);
 }
 
@@ -317,8 +346,8 @@ void drawStorage(State status, const Recovery& info) {
     text(line, 120, 103, ready ? muted : TFT_YELLOW);
   }
 
-  text(waiting ? "<> stats   R retry   Esc back" : ready ? "<> stats   M storage   Esc back" :
-       "<> stats   Esc back", 120, 121, muted);
+  text(waiting ? "< MISO  > stats  R retry  Esc back" : ready ? "< MISO  > stats  M storage  Esc back" :
+       "< MISO  > stats  Esc back", 120, 121, muted);
 }
 
 void draw() {

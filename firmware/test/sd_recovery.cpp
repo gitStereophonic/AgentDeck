@@ -12,6 +12,7 @@ struct Bus {
   uint8_t first = 1, second = 1;
   uint8_t gpioReply = 0xff;
   bool active = false, selected = false, held = false, allLow = false;
+  bool lowAfterClock = false, releaseOnClock = false;
   uint32_t time = 0, tick = 1, releaseAfter = 0;
   ResetTrace trace;
   std::vector<uint8_t> stream;
@@ -21,7 +22,8 @@ struct Bus {
   void relax() { time += tick; }
 
   uint8_t levels() {
-    const bool high = !held && (!releaseAfter || time >= releaseAfter);
+    const bool driven = lowAfterClock && !bytes.empty() && (selected || (releaseOnClock && !clocks));
+    const bool high = !held && !driven && (!releaseAfter || time >= releaseAfter);
 
     return (selected ? 2 : 10) | high;
   }
@@ -94,13 +96,13 @@ struct Bus {
     ++pauses;
   }
 
-  void gpioReset(Probe& probe, bool extended) {
+  void gpioReset(Probe& probe, bool extended, bool allowWait) {
     assert(!active && !selected && attempts == 2 && !gpioAttempts);
     ++gpioAttempts;
     active = true;
     bytes.clear();
     clocks = 0;
-    resetFrame(*this, probe, extended);
+    resetFrame(*this, probe, extended, allowWait);
     end();
   }
 };
@@ -302,12 +304,12 @@ void probeChecks() {
   assert(size == strlen(line) && size < 256 && line[size - 1] == '\n');
   assert(strchr(line, '\n') == line + size - 1);
   assert(strstr(line, "DECK sd=probe try=4294967295 sd=0100 auto=1 "));
-  assert(strstr(line, "400=Busy/Bytes,523,131,262,130,2,2,0,B3B,-"));
-  assert(strstr(line, "100=Busy/Time,640,160,320,160,2,2,600,B3B,-"));
-  assert(strstr(line, "gpio=Busy/Time,640,160,320,160,2,2,600,B3B,-"));
+  assert(strstr(line, "w=0 400=Busy/Bytes,523,131,262,2,2,0,B3B,-,3F,-"));
+  assert(strstr(line, "100=Busy/Time,640,160,320,2,2,600,B3B,-,3F,-"));
+  assert(strstr(line, "gpio=Busy/Time,640,160,320,2,2,600,B3B,-,3F,-"));
   assert(!mixed.trace.format(line, 40, 7, 1, 0, false));
   assert(free.trace.format(line, sizeof(line), 9, 1, 255, true));
-  assert(strstr(line, "sd=01FF auto=0 400=Idle/Free,515,0,515,0,515,515,0,B3B,01 100=- gpio=-"));
+  assert(strstr(line, "sd=01FF auto=0 w=0 400=Idle/Free,515,0,515,515,515,0,B3B,01,3F,- 100=- gpio=-"));
   Probe largest;
   largest.result = ResetResult::Rejected;
   largest.stop = DrainStop::Bytes;
@@ -316,9 +318,80 @@ void probeChecks() {
   largest.zeros = largest.ones = 3000;
   largest.sent = true;
   ResetTrace worst{largest, largest, largest};
+  worst.gpio.waitAt = 8192;
   assert(worst.format(line, sizeof(line), UINT32_MAX, 1, 255, false) > 0);
   assert(strlen(line) < sizeof(line) && strstr(line, "gpio=Reject/Bytes"));
   assert(!worst.format(line, strlen(line), UINT32_MAX, 1, 255, false));
+}
+
+void selectionChecks() {
+  Bus pulse;
+  pulse.fill = 9728;
+  pulse.stream.assign(pulse.fill, 0);
+  pulse.stream[0] = 0x80;
+  pulse.lowAfterClock = true;
+  pulse.tick = 10;
+  pulse.time = UINT32_MAX - 1300;
+  Bus stuck = pulse;
+  assert(stuck.reset(0) == ResetResult::Busy);
+
+  for (auto p : {stuck.trace.fast, stuck.trace.slow, stuck.trace.gpio}) {
+    assert(p.singleAt == 1 && p.singleValue == 0x80 && p.miso == 0x33);
+    assert(p.zeros == p.bytes - 1 && !p.sent && !p.ones && p.other() == 1);
+  }
+
+  const Probe& gpio = stuck.trace.gpio;
+  assert(!stuck.trace.fast.waitAt && !stuck.trace.slow.waitAt && gpio.waitAt == 3840);
+  assert(gpio.stop == DrainStop::Time && gpio.elapsed == 2600 && gpio.bytes == 3939);
+  assert(stuck.gpioAttempts == 1 && !stuck.selected && !stuck.active);
+  char line[256];
+  assert(stuck.trace.format(line, sizeof(line), UINT32_MAX, 1, 0, false));
+  assert(strstr(line, "auto=1 w=3840 400=Busy/Bytes,523,522,0,0,0,0,B3B,-,33,1:80"));
+  assert(strstr(line, "gpio=Busy/Time,3939,3938,0,0,0,2600,B3B,-,33,1:80"));
+  Bus capped = pulse;
+  capped.tick = 0;
+  capped.releaseOnClock = true;
+  capped.stream[0] = 0;
+  capped.stream[522] = 0x07;
+  assert(capped.reset(0) == ResetResult::Busy);
+  assert(capped.trace.fast.singleAt == 523 && capped.trace.gpio.singleValue == 7);
+  assert(capped.trace.gpio.miso == 0x31 && capped.trace.gpio.waitAt == 8192);
+  assert(capped.trace.gpio.bytes == capped.fill && capped.trace.gpio.stop == DrainStop::Bytes);
+  Bus noisy = pulse;
+  noisy.stream[600] = 1;
+  assert(noisy.reset(0) == ResetResult::Busy);
+  assert(noisy.trace.fast.singleAt && !noisy.trace.slow.singleAt && !noisy.trace.slow.singleValue);
+  assert(!noisy.trace.gpio.waitAt && !noisy.trace.gpio.sent);
+  Bus missing = pulse;
+  missing.stream[0] = 0;
+  missing.stream[600] = 0x10;
+  assert(missing.reset(0) == ResetResult::Busy);
+  assert(!missing.trace.fast.singleAt && missing.trace.slow.singleAt == 601 && !missing.trace.gpio.waitAt);
+  Bus ff = pulse;
+  ff.stream[0] = 0xff;
+  assert(ff.reset(0) == ResetResult::Busy && !ff.trace.gpio.waitAt);
+  Bus silent = pulse;
+  assert(silent.reset(0xff) == ResetResult::Busy && !silent.gpioAttempts);
+  Bus shortRun = pulse;
+
+  for (unsigned i = 3849; i < 3856; ++i) {
+    shortRun.stream[i] = 0xff;
+  }
+
+  Bus freed = shortRun;
+  assert(shortRun.reset(0) == ResetResult::Busy && !shortRun.trace.gpio.sent);
+  assert(shortRun.trace.gpio.waitAt && shortRun.trace.gpio.maxFF == 7);
+  freed.stream[3856] = 0xff;
+  freed.fill = 3857;
+  freed.lowAfterClock = false;
+  freed.gpioReply = 1;
+  Bus rejected = freed;
+  rejected.gpioReply = 5;
+  assert(rejected.reset(0) == ResetResult::Rejected && rejected.trace.gpio.sent);
+  assert(freed.reset(0) == ResetResult::Idle);
+  assert(freed.trace.gpio.sent && freed.trace.gpio.response == 1 && freed.trace.gpio.waitAt == 3840);
+  assert(freed.trace.gpio.bytes == 3857 && freed.trace.gpio.elapsed == 940 && !freed.trace.gpio.singleAt);
+  assert(!freed.selected && !freed.active && freed.trace.gpio.stop == DrainStop::Free);
 }
 
 void automaticChecks() {
@@ -352,6 +425,7 @@ int main() {
   resetChecks();
   zeroChecks();
   probeChecks();
+  selectionChecks();
   automaticChecks();
   Recovery card;
   card.start();

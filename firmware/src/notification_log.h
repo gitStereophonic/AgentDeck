@@ -201,7 +201,7 @@ struct ResetBus : CardLines {
   void end() { SPI.endTransaction(); }
   void pause() { delay(100); }
 
-  void gpioReset(Probe& probe, bool extended) {
+  void gpioReset(Probe& probe, bool extended, bool allowWait) {
     SPI.end();
     parkCard();
     delay(20);
@@ -213,7 +213,7 @@ struct ResetBus : CardLines {
       pins.clock(false);
       pinMode(cardOut, OUTPUT);
       pinMode(cardClock, OUTPUT);
-      resetFrame(pins, probe, extended);
+      resetFrame(pins, probe, extended, allowWait);
     } else {
       probe.result = ResetResult::Held;
     }

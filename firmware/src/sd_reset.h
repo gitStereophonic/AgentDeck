@@ -11,12 +11,20 @@ struct Probe {
   ResetResult result = ResetResult::Skipped;
   DrainStop stop = DrainStop::None;
   uint16_t bytes = 0, zeros = 0, ones = 0, maxFF = 0, eligibleFF = 0;
+  uint16_t singleAt = 0, waitAt = 0;
+  uint8_t singleValue = 0, miso = 0;
   uint32_t elapsed = 0;
   uint8_t before = 0, selected = 0, released = 0;
   uint8_t response = 0xff;
   bool sent = false;
 
   unsigned other() const { return bytes - zeros - ones; }
+
+  bool singlePulse() const { return singleAt && !ones; }
+
+  void sample(uint8_t pins) {
+    miso = (miso << 1) | (pins & 1);
+  }
 
   const char* reason() const {
     switch (stop) {
@@ -45,8 +53,9 @@ struct ResetTrace {
   Probe fast, slow, gpio;
 
   size_t format(char* line, size_t capacity, uint32_t attempt, uint8_t code, uint8_t data, bool requested) const {
-    const int header = snprintf(line, capacity, "DECK sd=probe try=%u sd=%02X%02X auto=%u",
-                                unsigned(attempt), unsigned(code), unsigned(data), unsigned(!requested));
+    const int header = snprintf(line, capacity, "DECK sd=probe try=%u sd=%02X%02X auto=%u w=%u",
+                                unsigned(attempt), unsigned(code), unsigned(data), unsigned(!requested),
+                                unsigned(gpio.waitAt));
 
     if (header < 0 || size_t(header) >= capacity) {
       return 0;
@@ -64,15 +73,24 @@ struct ResetTrace {
         n = snprintf(line + used, capacity - used, " %s=-", names[i]);
       } else {
         char reply[3] = "-";
+        char samples[3] = "-", single[9] = "-";
+
+        if (p.bytes) {
+          snprintf(samples, sizeof(samples), "%02X", unsigned(p.miso));
+        }
+
+        if (p.singleAt) {
+          snprintf(single, sizeof(single), "%u:%02X", unsigned(p.singleAt), unsigned(p.singleValue));
+        }
 
         if (p.sent) {
           snprintf(reply, sizeof(reply), "%02X", unsigned(p.response));
         }
 
-        n = snprintf(line + used, capacity - used, " %s=%s/%s,%u,%u,%u,%u,%u,%u,%u,%X%X%X,%s",
+        n = snprintf(line + used, capacity - used, " %s=%s/%s,%u,%u,%u,%u,%u,%u,%X%X%X,%s,%s,%s",
                      names[i], p.label(), p.reason(), unsigned(p.bytes), unsigned(p.zeros), unsigned(p.ones),
-                     p.other(), unsigned(p.maxFF), unsigned(p.eligibleFF), unsigned(p.elapsed),
-                     unsigned(p.before), unsigned(p.selected), unsigned(p.released), reply);
+                     unsigned(p.maxFF), unsigned(p.eligibleFF), unsigned(p.elapsed),
+                     unsigned(p.before), unsigned(p.selected), unsigned(p.released), reply, samples, single);
       }
 
       if (n < 0 || size_t(n) >= capacity - used) {
@@ -104,15 +122,38 @@ inline bool blocked(ResetResult result) {
 
 // An interrupted block can contain 0xff before its token, payload and CRC have cleared
 template<class Bus>
-bool drain(Bus& bus, Probe& probe, bool extended) {
+bool drain(Bus& bus, Probe& probe, bool extended, bool allowWait = false) {
   constexpr unsigned block = 1 + 512 + 2;
   constexpr unsigned quiet = 8;
   const uint32_t start = bus.now();
-  const unsigned limit = extended ? 8192 : block + quiet;
+  unsigned limit = extended ? 8192 : block + quiet;
+  uint32_t waitStart = 0;
   unsigned high = 0;
 
   for (unsigned count = 1; count <= limit; ++count) {
+    // Keep CS low and MOSI high between sparse GPIO polls
+    if (probe.waitAt) {
+      bus.relax();
+      bus.relax();
+
+      if (bus.now() - waitStart >= 2000) {
+        probe.stop = DrainStop::Time;
+        break;
+      }
+    }
+
     const uint8_t value = bus.transfer(0xff);
+
+    if (count == 1) {
+      probe.sample(bus.levels());
+    }
+
+    if (value) {
+      const bool first = probe.bytes == probe.zeros;
+      probe.singleAt = first ? count : 0;
+      probe.singleValue = first ? value : 0;
+    }
+
     probe.bytes = count;
     probe.zeros += value == 0;
     probe.ones += value == 0xff;
@@ -134,11 +175,19 @@ bool drain(Bus& bus, Probe& probe, bool extended) {
       return true;
     }
 
-    if (extended && count % 64 == 0) {
+    if (extended && !probe.waitAt && count % 64 == 0) {
       bus.relax();
-      probe.elapsed = bus.now() - start;
+      const uint32_t now = bus.now();
+      const bool timeout = now - start >= 600;
 
-      if (probe.elapsed >= 600) {
+      if (allowWait && (timeout || count == limit) && probe.singlePulse()) {
+        probe.waitAt = count;
+        waitStart = now;
+        limit = count + 1536;
+        continue;
+      }
+
+      if (timeout) {
         probe.stop = count == limit ? DrainStop::Both : DrainStop::Time;
         break;
       }
@@ -147,16 +196,16 @@ bool drain(Bus& bus, Probe& probe, bool extended) {
 
   if (probe.stop == DrainStop::None) {
     probe.stop = DrainStop::Bytes;
-    probe.elapsed = bus.now() - start;
   }
 
+  probe.elapsed = bus.now() - start;
   probe.result = probe.zeros == probe.bytes ? ResetResult::Low : ResetResult::Busy;
 
   return false;
 }
 
 template<class Bus>
-void resetFrame(Bus& bus, Probe& probe, bool extended) {
+void resetFrame(Bus& bus, Probe& probe, bool extended, bool allowWait = false) {
   bus.select(false);
 
   // Clock with MOSI high before selecting the card
@@ -177,10 +226,12 @@ void resetFrame(Bus& bus, Probe& probe, bool extended) {
 
   bus.select(true);
   probe.selected = bus.levels();
+  probe.sample(probe.before);
+  probe.sample(probe.selected);
 
   if ((probe.before & releasedLines) != releasedLines || (probe.selected & csHigh)) {
     probe.result = ResetResult::Held;
-  } else if (drain(bus, probe, extended)) {
+  } else if (drain(bus, probe, extended, allowWait)) {
     probe.sent = true;
     // CMD0, zero argument and the mandatory CRC byte
     constexpr uint8_t idle[] = {0x40, 0, 0, 0, 0, 0x95};
@@ -208,9 +259,12 @@ void resetFrame(Bus& bus, Probe& probe, bool extended) {
     }
   }
 
+  probe.sample(bus.levels());
   bus.select(false);
+  probe.sample(bus.levels());
   bus.transfer(0xff);
   probe.released = bus.levels();
+  probe.sample(probe.released);
 
   if ((probe.released & releasedLines) != releasedLines) {
     probe.result = ResetResult::Held;
@@ -262,7 +316,9 @@ ResetResult resetCard(Bus& bus, uint8_t detail, ResetTrace& trace) {
   const bool silent = detail == 0xff && first == ResetResult::NoReply && second == ResetResult::NoReply;
 
   if (silent || (zero && second != ResetResult::Idle)) {
-    bus.gpioReset(trace.gpio, zero);
+    const bool allowWait = zero && first == ResetResult::Busy && second == ResetResult::Busy &&
+      trace.fast.singlePulse() && trace.slow.singlePulse();
+    bus.gpioReset(trace.gpio, zero, allowWait);
 
     return trace.gpio.result;
   }
