@@ -94,7 +94,9 @@ void drawReview() {
     text(String("B  ") + versionLabel(Cycle::record.images.previous.version()) + " -> " +
          versionLabel(otaVersion), 120, 38, TFT_WHITE);
     text("A verified   Self-test passed", 120, 54, 0x77d8);
-    text("Copy A over B   Keep A as backup", 120, 70, 0x67df);
+    const bool legacy = Cycle::record.images.legacyB;
+    text(legacy ? "B Undefined   Copy A over B" : "Copy A over B   Keep A as backup",
+         120, 70, legacy ? TFT_YELLOW : 0x67df);
     text("1 restart   60 s self-test", 120, 85, TFT_WHITE);
     text("Keep power on", 120, 100, TFT_YELLOW);
   } else {

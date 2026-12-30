@@ -196,7 +196,7 @@ void constraints() {
   assert(!saveJournal(store, data, verified));
 }
 
-void bootstrap() {
+void bootstrap(bool legacy) {
   Store store;
   Record data = {};
   data.stage = Stage::TestingA;
@@ -206,7 +206,34 @@ void bootstrap() {
   data.images.previous = manifest(38);
   data.images.candidate = manifest(41);
   data.images.original = data.images.candidate;
+  data.images.legacyB = legacy;
+
+  if (legacy) {
+    data.images.slots = 4;
+
+    for (uint8_t version : {25, 42}) {
+      Record wrong = data;
+      wrong.images.previous = manifest(version);
+      assert(!saveJournal(store, wrong, verified));
+    }
+
+    Record wrong = data;
+    wrong.images.previous.bytes[12] ^= 1;
+    wrong.images.previous.bytes[wrong.images.previous.length - 1] ^= 1;
+    assert(!saveJournal(store, wrong, verified));
+    wrong = data;
+    wrong.images.original = manifest(42);
+    assert(!saveJournal(store, wrong, verified));
+    wrong = data;
+    wrong.images.legacyB = 2;
+    assert(!saveJournal(store, wrong, verified));
+    wrong = data;
+    wrong.stage = Stage::WritingA;
+    assert(!saveJournal(store, wrong, verified));
+  }
+
   assert(saveJournal(store, data, verified));
+  const Record first = data;
   data.stage = Stage::WritingB;
   assert(saveJournal(store, data, verified));
   data.stage = Stage::TestingB;
@@ -214,11 +241,18 @@ void bootstrap() {
   Record clear = {};
   clear.generation = data.generation;
   assert(saveJournal(store, clear, verified));
+
+  if (legacy) {
+    Record repeated = first;
+    repeated.generation = clear.generation;
+    assert(!saveJournal(store, repeated, verified));
+  }
 }
 
 int main() {
   cycle();
   faults();
   constraints();
-  bootstrap();
+  bootstrap(false);
+  bootstrap(true);
 }

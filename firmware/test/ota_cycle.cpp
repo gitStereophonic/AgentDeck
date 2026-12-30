@@ -101,6 +101,62 @@ void bootstrap() {
   run.expect(Action::Complete);
 }
 
+void legacyBootstrap() {
+  assert(legacySequence(4, 9, 7));
+  assert(legacySequence(3, 7, 6));
+  assert(!legacySequence(0, 9, 7));
+  assert(!legacySequence(4, 5, 7));
+  assert(!legacySequence(4, 13, 7));
+  assert(!legacySequence(4, 8, 6));
+  assert(!legacySequence(4, 9, 0));
+  assert(!legacySequence(4, 1, UINT32_MAX));
+
+  Trial run(Image::Reserve);
+  run.plan.stage = Stage::TestingA;
+  run.now.a = Image::Candidate;
+  run.now.running = run.now.boot = Slot::A;
+  run.now.inactive = State::Undefined;
+  run.expect(Action::Block);
+  run.plan.legacyB = true;
+
+  for (State inactive : {State::Unknown, State::Rejected, State::Pending, State::Valid}) {
+    run.now.inactive = inactive;
+    run.expect(Action::Block);
+  }
+
+  run.now.inactive = State::Undefined;
+  run.now.state = State::Pending;
+  run.now.health = BootHealth::Ready;
+  run.expect(Action::Block);
+  run.now.state = State::Valid;
+  run.expect(Action::WaitHealth);
+  run.now.health = BootHealth::Passed;
+  run.now.b = Image::Unknown;
+  run.expect(Action::Block);
+  run.now.b = Image::Previous;
+  run.plan.originalA = Image::Utility;
+  run.expect(Action::Block);
+  run.plan.originalA = Image::Reserve;
+  run.advance(Action::CopyToB, Stage::WritingB);
+  run.now.retry = true;
+  run.now.b = Image::Empty;
+  run.expect(Action::CopyToB);
+  run.now.inactive = State::Unknown;
+  run.expect(Action::Block);
+  run.now.inactive = State::Undefined;
+  run.now.b = Image::Candidate;
+  run.advance(Action::BootB, Stage::TestingB);
+  run.expect(Action::BootB);
+  run.now.inactive = State::Rejected;
+  run.expect(Action::KeepA);
+  run.now.retry = false;
+  run.now.inactive = State::Undefined;
+  run.trialBoot(Slot::B);
+  run.expect(Action::Complete);
+  run.now.inactive = State::Undefined;
+  run.expect(Action::Block);
+}
+
 void update() {
   Trial run;
   run.writeA();
@@ -297,9 +353,13 @@ void invariantChecks(Stage stage) {
       for (auto b : {Image::Previous, Image::Candidate, Image::Unknown}) {
         run.now.b = b;
 
-        for (auto inactive : {State::Unknown, State::Valid, State::Rejected}) {
+        for (auto inactive : {State::Unknown, State::Valid, State::Rejected, State::Undefined}) {
           run.now.inactive = inactive;
           checkGuards(run);
+          Trial legacy = run;
+          legacy.plan.originalA = Image::Reserve;
+          legacy.plan.legacyB = true;
+          checkGuards(legacy);
         }
       }
     }
@@ -330,6 +390,7 @@ int main() {
   resumePreview();
   preflight();
   bootstrap();
+  legacyBootstrap();
   update();
   rollback();
   interruption();

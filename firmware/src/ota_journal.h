@@ -1,6 +1,6 @@
 #pragma once
 
-#include "ota_utility.h"
+#include "ota_restore.h"
 
 namespace Ota {
 namespace Cycle {
@@ -9,13 +9,13 @@ enum class Status { Idle, Active, Damaged };
 
 struct Binding {
   Image originalA;
-  uint8_t slots, reserved[3];
+  uint8_t slots, legacyB, reserved[2];
   char label[16];
   uint8_t card[cardBytes];
   Manifest previous, candidate, original;
 
   bool valid(Stage stage, Verify verify) const {
-    if (stage > Stage::Reverting || (slots != 3 && slots != 4) || reserved[0] || reserved[1] || reserved[2] ||
+    if (stage > Stage::Reverting || (slots != 3 && slots != 4) || reserved[0] || reserved[1] ||
         !label[0] || label[15] || !previous.firmware(verify) || !candidate.valid(Kind::Release, verify) ||
         previous.version() == candidate.version() || !memcmp(previous.hash(), candidate.hash(), 32)) {
       return false;
@@ -23,6 +23,13 @@ struct Binding {
 
     const uint8_t zero[cardBytes] = {};
     const bool bound = memcmp(card, zero, sizeof(card));
+
+    if (legacyB) {
+      return legacyB == 1 && !bound && originalA == Image::Reserve &&
+             (stage == Stage::TestingA || stage == Stage::WritingB || stage == Stage::TestingB) &&
+             previous.version() >= RestoreCatalog::firstSafeBuild && previous.version() < firstBuild &&
+             !memcmp(&original, &candidate, sizeof(candidate));
+    }
 
     if (originalA == Image::Utility) {
       return bound && original.valid(Kind::Utility, verify);
@@ -55,6 +62,12 @@ struct Record {
       const Binding empty = {};
 
       return !memcmp(&images, &empty, sizeof(images));
+    }
+
+    if (images.legacyB && !((stage == Stage::TestingA && generation == 1) ||
+                            (stage == Stage::WritingB && generation == 2) ||
+                            (stage == Stage::TestingB && generation == 3))) {
+      return false;
     }
 
     return images.valid(stage, verify);

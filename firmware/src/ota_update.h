@@ -66,12 +66,31 @@ State stateOf(const esp_partition_t* slot) {
   }
 
   switch (state) {
+    case ESP_OTA_IMG_UNDEFINED: return State::Undefined;
     case ESP_OTA_IMG_PENDING_VERIFY: return State::Pending;
     case ESP_OTA_IMG_VALID: return State::Valid;
     case ESP_OTA_IMG_INVALID:
     case ESP_OTA_IMG_ABORTED: return State::Rejected;
     default: return State::Unknown;
   }
+}
+
+// The SDK checks the CRC for each slot in stateOf. Also require consecutive boot selections
+bool legacyBootPair() {
+  const auto* data = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_OTA, nullptr);
+  esp_ota_select_entry_t entries[2];
+
+  if (!data || esp_partition_read(data, 0, &entries[0], sizeof(entries[0])) != ESP_OK ||
+      esp_partition_read(data, 0x1000, &entries[1], sizeof(entries[1])) != ESP_OK) {
+    return false;
+  }
+
+  const unsigned current = entries[0].ota_state == ESP_OTA_IMG_VALID ? 0 : 1;
+  const auto& active = entries[current];
+  const auto& previous = entries[1 - current];
+
+  return active.ota_state == ESP_OTA_IMG_VALID && previous.ota_state == ESP_OTA_IMG_UNDEFINED &&
+         legacySequence(report.slots, active.ota_seq, previous.ota_seq);
 }
 
 Copy cardCopy(Consumer sink = nullptr) {
@@ -98,6 +117,7 @@ Decision decide(bool checkCard, bool retry = false) {
   plan.originalA = images.originalA;
   plan.size = images.candidate.size();
   plan.verified = images.valid(plan.stage, verifySignature);
+  plan.legacyB = images.legacyB;
   Snapshot now;
   now.retry = retry;
   now.layoutMatches = report.dest && report.slots == images.slots && !strcmp(report.a->label, images.label);
@@ -110,6 +130,11 @@ Decision decide(bool checkCard, bool retry = false) {
   now.boot = report.boot == report.a ? Slot::A : Slot::B;
   now.state = stateOf(report.running);
   now.inactive = stateOf(report.dest);
+
+  if (plan.legacyB && now.running == Slot::A && now.inactive == State::Undefined && !legacyBootPair()) {
+    return {Action::Block, record.stage};
+  }
+
   now.health = health.phase;
   now.b = b.matches(images.candidate) ? Image::Candidate :
           b.matches(images.previous) ? Image::Previous : !b.size && b.erasedTail ? Image::Empty : Image::Unknown;
@@ -190,6 +215,12 @@ const char* prepare(const RestoreBuild* restore) {
         !describe(images.previous, b.build) || !b.matches(images.previous) ||
         !describe(images.candidate, otaVersion) || !a.matches(images.candidate)) {
       return "Cannot verify A and B";
+    }
+
+    images.legacyB = stateOf(report.b) == State::Undefined;
+
+    if (images.legacyB && record.generation) {
+      return "No confirmed backup";
     }
 
     images.originalA = Image::Reserve;

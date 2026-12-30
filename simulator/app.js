@@ -2085,7 +2085,7 @@ function reviewKey(key) {
 // Fictional builds in the offline simulator only. Each step advances locally
 const otaCases = [
   ['update', 'Обновление', 'Проверь копию утилиты на microSD. После двух перезагрузок она вернётся в A'],
-  ['setup', 'Первый перенос', 'Самопроверка A уже прошла. Новая версия заменит старую в B, в A останется резервная копия'],
+  ['setup', 'Первый перенос', 'У прежней сборки B статус Undefined. Обе подписи проверены, A прошёл самопроверку. Enter заменит B копией A'],
   ['validate', 'После M5Launcher', 'У B состояние Undefined. ADV сверит разметку и подпись перед подтверждением B'],
   ['resume', 'Возврат утилиты', 'После паузы исходная карта снова на месте. Утилита вернётся в A без перезагрузки'],
   ['blocked', 'Неизвестный A', 'Содержимое A не удалось проверить. Установка заблокирована']
@@ -2215,7 +2215,7 @@ function drawOta() {
       [confirm ? 'Replace B   Confirm in ' + seconds + ' s' : 'Replace B   Keep power on', 98, gold])
   } else if (page === 'setup') {
     render('FINISH OTA SETUP', 'Enter copy    D info    Esc back', ['B  v1.26 -> v1.29', 38],
-      ['A verified   Self-test passed', 54, aqua], ['Copy A over B   Keep A as backup', 70, aqua],
+      ['A verified   Self-test passed', 54, aqua], ['B Undefined   Copy A over B', 70, gold],
       ['1 restart   60 s self-test', 85], ['Keep power on', 100, gold])
   } else if (page === 'validate') {
     render('RECHECK BOOT B', 'Enter verify    D info    Esc back', ['B  ' + current + '   Undefined', 39, gold],

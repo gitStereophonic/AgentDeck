@@ -147,6 +147,8 @@ Starting with v1.29, AgentDeck runs in **B** after a successful update. **A** ca
 
 **First upgrade from B.** Older firmware will overwrite A without checking for a utility. Verify that A is empty or contains a replaceable AgentDeck backup before starting. After the first restart, wait for **Valid** and **Self-test passed** in **U → D**. Exit OTA and reopen **U**. On **FINISH OTA SETUP**, check the two versions before **Enter** copies A over the old B. Wait for the second self-test and check that both **Run** and **Boot** show **B**
 
+**B Undefined** on the setup screen means the old build has a boot record without a confirmation flag. Only the first migration can replace it. Both images must match their signed manifests, the boot records must show a direct move from B to A, and A must be valid and pass its self-test. **Esc** keeps the old B. A missing or rejected record blocks the copy
+
 **Subsequent updates.** If a utility is already in A, register its exact, reviewed standalone ESP32-S3 image on the Mac. For example, replace the file and hash below with the trusted original and its independently verified 64-digit lowercase SHA-256
 
 ```sh

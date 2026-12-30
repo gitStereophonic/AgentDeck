@@ -11,7 +11,7 @@ enum class Action : uint8_t {
   RestoreUtility, Complete, RolledBack, KeepA
 };
 enum class Slot : uint8_t { Unknown, A, B };
-enum class State : uint8_t { Unknown, Pending, Valid, Rejected };
+enum class State : uint8_t { Unknown, Pending, Valid, Rejected, Undefined };
 enum class Copy : uint8_t { Missing, Changed, Verified };
 
 // Images are classified by verified length and digest against this transaction, never by label
@@ -23,6 +23,7 @@ struct Plan {
   uint32_t size = 0;
   // Authenticated cycle-capable release and intact, matching transaction metadata
   bool verified = false;
+  bool legacyB = false;
 };
 
 struct Snapshot {
@@ -62,6 +63,12 @@ struct ResumePreview {
   }
 };
 
+// Only the direct transition from OTA slot 2 to slot 0 qualifies for first setup
+inline bool legacySequence(uint32_t slots, uint32_t currentA, uint32_t previousB) {
+  return (slots == 3 || slots == 4) && previousB && currentA > previousB && currentA != UINT32_MAX &&
+         (previousB - 1) % slots == 2 && currentA - previousB == slots - 2;
+}
+
 inline Action checkHealth(const Snapshot& now, bool testing) {
   if (now.health == BootHealth::Blocked || now.health == BootHealth::Failed) {
     return Action::Block;
@@ -98,6 +105,24 @@ inline Decision next(const Plan& plan, const Snapshot& now) {
   const bool initialB = !onA && now.b == Image::Previous;
   const bool newA = now.a == Image::Candidate;
   const bool newB = now.b == Image::Candidate;
+
+  if (plan.legacyB) {
+    if (plan.originalA != Image::Reserve || !newA ||
+        (plan.stage != Stage::TestingA && plan.stage != Stage::WritingB && plan.stage != Stage::TestingB)) {
+      return stop;
+    }
+
+    if (onA) {
+      const bool failed = plan.stage == Stage::TestingB && now.inactive == State::Rejected;
+
+      if (now.state != State::Valid || (!failed && now.inactive != State::Undefined)) {
+        return stop;
+      }
+    } else if (plan.stage != Stage::TestingB || !newB || now.inactive != State::Valid) {
+      return stop;
+    }
+  }
+
   const bool testing = now.inactive == State::Valid &&
                        ((plan.stage == Stage::TestingA && onA && newA && now.b == Image::Previous) ||
                         (plan.stage == Stage::TestingB && !onA && newB && newA));
@@ -140,7 +165,7 @@ inline Decision next(const Plan& plan, const Snapshot& now) {
       break;
 
     case Stage::TestingA:
-      if (testing) {
+      if (testing || (plan.legacyB && now.b == Image::Previous)) {
         return withCopy(Action::CopyToB, Stage::WritingB);
       }
 
@@ -173,7 +198,7 @@ inline Decision next(const Plan& plan, const Snapshot& now) {
                          Decision{Action::Complete, plan.stage};
       }
 
-      if (now.retry && onA && newA && newB && now.inactive == State::Valid) {
+      if (now.retry && onA && newA && newB && now.inactive == (plan.legacyB ? State::Undefined : State::Valid)) {
         return {Action::BootB, plan.stage};
       }
 
