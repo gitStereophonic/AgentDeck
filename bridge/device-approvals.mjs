@@ -54,7 +54,13 @@ function render(view) {
   const { session, sessionId, cwd, action, target, text, checkout } = view
   let fields
 
-  if (action === 'scratch') {
+  if (action === 'bash') {
+    // Keep new or unusual option names inside JSON so they cannot forge preview fields
+    const { command, description, timeout, run_in_background, ...extra } = view.input
+    const options = Object.keys(extra).length ? extra : undefined
+    fields = Object.entries({ action, session, sessionId, cwd, agentId: view.agentId, blocked: view.blocked,
+      command, description, timeout, run_in_background, options })
+  } else if (action === 'scratch') {
     const { agent, path, files, directories, links, bytes, dependencies, artifacts, changes, ...identity } = view.input
     fields = Object.entries({ action: 'delete', target, agent, session, path, cwd, changesCount: changes.length })
 

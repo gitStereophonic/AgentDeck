@@ -139,7 +139,7 @@ function mergeChecks(text, source, base) {
 
     // A standalone echo must not break the short-circuit chain before the merge
     if (match[2]) {
-      text = text.replace(/^echo "[\w ]+" *(?:;|\n)[ \n]*/, '')
+      text = text.replace(/^echo "[^"$\x60\\\n]*" *(?:;|\n)[ \n]*/, '')
     }
   }
 
@@ -156,7 +156,7 @@ function parseMerge(root, { source, base, text }) {
     return null
   }
 
-  const line = checks.text.trimEnd().replace(/^echo "[\w ]+" *&&[ \n]*/, '')
+  const line = checks.text.trimEnd().replace(/^echo "[^"$\x60\\\n]*" *&&[ \n]*/, '')
     .replace(/; echo "[\w ]*\$\?"$/, '')
   const merge = /^gh pr merge ([1-9]\d*) (?:-R|--repo) ([\w.-]+\/[\w.-]+) (--merge|--rebase) --match-head-commit (\$\w+|[a-f0-9]+)(.*)$/.exec(line)
 
@@ -179,21 +179,28 @@ function parseMerge(root, { source, base, text }) {
 
   return {
     merge: true, root, repo: checks.view.repo, origin: checks.origin, branch: checks.branch,
-    base: checks.base, head: source.value, target: base.value, scan: [...(root ?? '').split('/'), text].join('\n')
+    base: checks.base, head: source.value, target: base.value
   }
 }
 
 export function parseBashRevisions(command) {
-  const [cd, variables, checks, publish, ...rest] = command.split('\n')
+  const [cd, variables, checks, publish] = command.split('\n', 4)
   const root = directory.exec(cd)?.[1]
   const pins = revisions(root ? command.slice(cd.length + 1) : command)
 
-  if (pins?.base) {
-    return parseMerge(root, pins)
+  // A malformed pinned PR must not silently become an ordinary unbound command
+  const guardedMerge = command.includes('$(gh pr view ') && command.includes('gh pr merge ') &&
+    command.includes('--match-head-commit') && command.includes('$(git rev-parse HEAD)') &&
+    /^ *[A-Za-z_]\w*=/.test(root ? variables : cd)
+
+  if (guardedMerge || pins?.base) {
+    const merge = pins?.base && parseMerge(root, pins)
+
+    return merge || (guardedMerge ? { invalid: true } : null)
   }
 
   if (pins && !root && pins.source.variable === '$H' && pins.source.separator === '&&') {
-    return { single: true, head: pins.source.value, scan: pins.text }
+    return { single: true, head: pins.source.value }
   }
 
   if (!root) {
@@ -207,14 +214,14 @@ export function parseBashRevisions(command) {
   const digest = checksum.exec(checks)
 
   if (!subject || !pr || !digest) {
-    return null
+    return variables?.startsWith('K=') && checks?.includes('shasum -a 256') &&
+      publish?.includes('gh pr create ') ? { invalid: true } : null
   }
 
   const [, folder, repo] = values
   const { source, base: destination } = pair
   const head = source.value
   const target = destination.value
-  const title = subject[1]
   const [, base, branch, file] = pr
   const [, hash] = digest
   const expected = 'if [ "$(git rev-parse HEAD)" = ' + source.variable + ' ] && ' +
@@ -224,16 +231,10 @@ export function parseBashRevisions(command) {
     '[ "$(shasum -a 256 < $K/' + file + ' | cut -d\' \' -f1)" = ' + hash + ' ]; then'
 
   if (checks !== expected || base === branch || branch.startsWith('-') || base.startsWith('-')) {
-    return null
+    return { invalid: true }
   }
 
-  // Keep all other values under the normal secret checks, including the title and verification commands
-  const tail = rest.join('\n')
-    .replace(/^N=(?=\$\(jq -r '\.\[0\]\.number' \$K\/[\w-]+\.json\); gh api repos\/\$G\/pulls\/\$N(?: |$))/m, '')
-    .replace(/(?:^|; )stat -f '(?:[a-z]+=%[izlm] ){1,7}[a-z]+=%[izlm]'(?= )/gm, match => match.replaceAll('=', ' '))
-  const scan = [...root.split('/'), ...folder.split('/'), repo, title, checks.replace(hash, ''), publish, tail].join('\n')
-
-  return { root, folder, repo, head, target, branch, base, file, hash, scan }
+  return { root, folder, repo, head, target, branch, base, file, hash }
 }
 
 async function bodyIdentity({ folder, file, hash }) {

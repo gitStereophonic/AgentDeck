@@ -4,7 +4,7 @@ import { test as nodeTest } from 'node:test'
 import { setImmediate as flush } from 'node:timers/promises'
 import { supportsReview, waitForClaudeApproval } from './approval-channel.mjs'
 import { matchesTurn } from './approval-origin.mjs'
-import { approvalQueue, codexInput } from './approvals.mjs'
+import { approvalQueue, bashDetails, codexInput, pendingProposal } from './approvals.mjs'
 import { bashInput, bashPermission } from './bash-permission.mjs'
 import { deviceApproval, fitsDevice } from './device-approvals.mjs'
 
@@ -413,7 +413,7 @@ test('GitLab inline comments preserve the Bash command and numbered description 
   const call = request => queue.bash(agent, request.input, signal)
   assert.equal(bashInput({ ...input, description: 'Post comment #2' }), true)
   assert.equal(bashInput({ command: 'printf ok', description: 'Comment № 2' }), true)
-  assert.equal(bashInput({ command: 'printf ok', description: 'Comment №2' }, { allowJsonHeader: false }), false)
+  assert.equal(codexInput({ command: 'printf ok', description: 'Comment №2', workdir: '/demo' }), false)
 
   for (const word of ['decline', 'bash']) {
     const job = bashPermission(permission(agent, input), call, signal)
@@ -430,67 +430,91 @@ test('GitLab inline comments preserve the Bash command and numbered description 
   }
 })
 
-test('a discussion path cannot exempt other values, commands or extra headers', async t => {
-  const { queue, agents: [agent], signal } = setup(t)
+test('Bash routes nested GitLab files, compound commands and arbitrary text without logging arguments', async t => {
+  const { queue, agents: [agent], signal, notify } = setup(t)
   queue.summary(0x50000000)
-  const command = discussionCommand
-  const invalid = [
-    command.replace('mr17-', 'mr18-'), command.replace('mr17-comment-2', 'x'.repeat(60)),
-    command.replace('claude-' + process.getuid(), 'claude-' + (process.getuid() + 1)),
-    command.replace('scratchpad/', 'scratchpad/../'), command.replace('/discussions', '/other'),
-    command.replace('mr17-comment-2', 'mr17-comment-$N'), command.replace('application/json', 'text/plain'),
-    command + ' -H "X-Example: private-value"', command + '; echo done', command + ' ' + 'x'.repeat(48),
-    'cat ' + discussionPath, 'printf "№2"'
+  const nested = discussionCommand.replace('mr17-comment-2.json', 'post/draft2.json')
+  const log = discussionPath.replace('mr17-comment-2.json', 'post/result.json')
+  const inputs = [
+    { command: nested, description: 'Post comment №2' },
+    { command: nested.replace('/discussions', '').replace('POST', 'PUT') + ' > ' + log + '; jq . ' + log },
+    { command: nested + ' --header "Authorization: Bearer private-value" --data $PAYLOAD' },
+    { command: 'X=private-value && printf "%s" "$X"', run_in_background: true, timeout: 12345 },
+    { command: 'printf "№2 ⛵️ 你好 🐟 \u202e\t\\u0041"\r\ncommand "second"', description: '测试\n' + 'x'.repeat(600) },
+    { command: 'printf ' + 'a'.repeat(90), ['\ncommand "forged"']: 1, session: 'forged-session' },
+    { command: 'printf ok', description: 'token private-value', other: { content: 'line\nbreak' } }
   ]
 
-  for (const tool of [...invalid.map(command => ({ command })),
-    ...['Comment №2 ' + 'x'.repeat(48), 'Comment №2 token private-value', 'Comment №2\u202e', 'Comment №x']
-      .map(description => ({ command, description }))]) {
-    assert.equal(await bashPermission(permission(agent, tool), assert.fail, signal), undefined)
-    assert.equal((await queue.bash(agent, tool, signal)).status, 'fallback')
+  for (const input of inputs) {
+    const job = bashPermission(permission(agent, input), r => queue.bash(agent, r.input, signal), signal)
+    await flush()
+    const [item] = queue.list(true)
+    assert.deepEqual(item.input, input)
+    assert.deepEqual(queue.list(false, item.id), [])
+    const { ticket, body } = await preview(queue, item.id)
+    const fields = body.split('\n').map(line => {
+      const at = line.indexOf(' ')
+
+      return [line.slice(0, at), JSON.parse(line.slice(at + 1))]
+    })
+    const view = Object.fromEntries(fields)
+    assert.equal(fields.filter(([key]) => key === 'command').length, 1)
+    assert.equal(view.session, agent.name)
+    const { command, description, timeout, run_in_background, ...extra } = input
+    assert.equal(view.command, command)
+    assert.equal(view.description, description)
+    assert.equal(view.timeout, timeout)
+    assert.equal(view.run_in_background, run_in_background)
+    assert.deepEqual(view.options ?? {}, extra)
+    assert.doesNotMatch(body, /\u202e|\r|\t/)
+    assert.equal(await answer(queue, ticket, 'decline'), resultCodes.declined)
+    assert.equal((await job).hookSpecificOutput.decision.behavior, 'deny')
+    assert.equal(await answer(queue, ticket, 'bash'), resultCodes.expired)
   }
 
-  assert.equal(queue.summary().count, 0)
+  assert.equal(notify.mock.callCount(), 0)
   const logs = JSON.stringify(console.error.mock.calls.map(call => call.arguments))
-  assert.doesNotMatch(logs, /scratchpad|mr17|private-value|glab api/)
+  assert.doesNotMatch(logs + JSON.stringify(queue.reports()), /scratchpad|draft2|private-value|glab api|forged/)
 })
 
-test('only a literal JSON type is eligible for the Claude header exception', async t => {
+test('only valid Claude events reach Bridge and Codex restrictions stay separate', async t => {
+  const { queue, agents: [agent], signal } = setup(t)
+
+  for (const input of [null, [], {}, { command: 1 }, { command: ' ' }, { command: 'ok', timeout: 0 },
+    { command: 'ok', run_in_background: 'yes' }, { command: 'ok', description: {} }]) {
+    assert.equal(await bashPermission(permission(agent, input), assert.fail, signal), undefined)
+    assert.equal((await queue.bash(agent, input, signal)).status, 'invalid_input')
+  }
+
+  for (const command of [discussionCommand, 'printf ok --data test', 'X=value printf ok', 'echo token',
+    'printf 🐟', 'printf ' + 'x'.repeat(48), 'printf ok -H "X: y"', 'cat .env']) {
+    assert.equal(bashInput({ command }), true)
+    assert.equal(codexInput({ command, workdir: '/demo', description: 'Check' }), false)
+  }
+
+  const event = permission(agent, { command: 'printf ok' })
+  assert.equal(await bashPermission({ ...event, tool_name: 'Read' }, assert.fail, signal), undefined)
+  assert.equal(await bashPermission({ ...event, hook_event_name: 'PreToolUse' }, assert.fail, signal), undefined)
+  assert.equal(await bashPermission(event, assert.fail, AbortSignal.abort()), undefined)
+  assert.equal(queue.summary().count, 0)
+})
+
+test('a subagent is identified on ADV and cannot inherit the parent relay thread', async t => {
   const { queue, agents: [agent], signal } = setup(t)
   queue.summary(0x50000000)
+  const input = { command: 'printf ok' }
+  const event = { ...permission(agent, input), agent_id: 'child' }
+  const job = bashPermission(event, request => {
+    assert.equal(request.op, 'bash_agent')
 
-  for (const flag of ['-H "Content-Type: application/json"', "--header 'Content-Type: application/json'",
-    '--header="content-type:application/json"']) {
-    const command = 'glab api -X POST example ' + flag
-    assert.equal(bashInput({ command }), true)
-    assert.equal(codexInput({ command, description: 'Create MR', workdir: '/demo' }), false)
-  }
-
-  for (const flag of ['-H "Content-Type: application/json"$EXTRA', '-H "Content-Type: application/json; extra"',
-    '--header "$HEADER"', '-H "X-Custom: private-value"', '--header="Authorization: Bearer example"']) {
-    assert.equal(bashInput({ command: 'glab api -X POST example ' + flag }), false)
-  }
-
-  for (const flag of ['-H "X-Custom: private-value"', '--header="X-Custom: private-value"',
-    '-H"X-Custom: private-value"', '-H "Authorization: Bearer example"', '-H "$HEADER"',
-    '--header "Content-Type: application/json"',
-    '-H "Content-Type: application/json; charset=utf-8"', '-H "Content-Type: application/json"$EXTRA',
-    '-H "Content-Type: application/json\\nX-Other: private-value"', '--password example', '--data example']) {
-    const tool = { command: jsonCommand + ' ' + flag }
-    assert.equal(await bashPermission(permission(agent, tool), assert.fail, signal), undefined)
-    assert.equal((await queue.bash(agent, tool, signal)).status, 'fallback')
-  }
-
-  for (const extra of [{ description: 'private-value -H "Content-Type: application/json"' },
-    { description: 'token private-value' }, { run_in_background: true }, { unknown: true }]) {
-    assert.equal(await bashPermission(permission(agent, { command: jsonCommand, ...extra }), assert.fail, signal), undefined)
-  }
-
-  const logs = JSON.stringify(console.error.mock.calls.map(call => call.arguments))
-  assert.match(logs, /bash_hook.*header/)
-  assert.match(logs, /bash_hook.*sensitive/)
-  assert.doesNotMatch(logs, /glab|private-value|example.json/)
-  assert.equal(queue.summary().count, 0)
+    return queue.bash(agent, request.input, signal, request.agentId)
+  }, signal)
+  await flush()
+  const [item] = queue.list(true)
+  const { body, ticket } = await preview(queue, item.id)
+  assert.ok(body.split('\n').includes('agentId "child"'))
+  assert.equal(await answer(queue, ticket, 'decline'), resultCodes.declined)
+  assert.equal((await job).hookSpecificOutput.decision.behavior, 'deny')
 })
 
 test('long Claude commands reach ADV in full or stay on Mac without granting permission', async t => {
@@ -512,40 +536,13 @@ test('long Claude commands reach ADV in full or stay on Mac without granting per
 
   const escaped = permission(agent, { command: '"'.repeat(6500) })
   assert.equal(await bashPermission(escaped, call, signal), undefined)
-  assert.equal(await bashPermission(permission(agent, { command: 'a '.repeat(6100) }), assert.fail, signal), undefined)
+  assert.equal(await bashPermission(permission(agent, { command: 'a '.repeat(6100) }), call, signal), undefined)
   assert.equal(queue.summary().count, 0)
-  assert.equal(notify.mock.callCount(), 1)
+  assert.equal(notify.mock.callCount(), 2)
   assert.deepEqual(queue.list(), [])
   const logs = JSON.stringify(console.error.mock.calls.map(call => call.arguments))
   assert.match(logs, /route.*adv_preview_too_large/)
-  assert.match(logs, /bash_hook.*command_too_large/)
   assert.doesNotMatch(logs, /sample line/)
-})
-
-test('only literal PR body documentation can mention credential labels', async t => {
-  const { queue, agents: [agent], signal } = setup(t)
-  queue.summary(0x50000000)
-  const prefix = 'gh pr create --title "Demo" --body-file - '
-  const body = '## Passwords\n- Tokens through CLI\nUse \x60APP_PASSWORD_FILE\x60.'
-  const command = prefix + "<<'BODY'\n" + body + '\nBODY'
-  assert.equal(bashInput({ command }), true)
-  assert.equal(codexInput({ command, workdir: '/demo', description: 'Demo' }), false)
-
-  for (const input of [{ command: command.replace("'BODY'", 'BODY') },
-    { command: command.replace(prefix, 'cat ') }, { command: command.slice(0, -5) },
-    { command: command.replace('## Passwords', 'BODY\n## Passwords') },
-    { command: command + '\ncat <<\'EOF\'\nHello\nEOF' },
-    { command: command + '\n## Passwords' }, { command, description: '## Passwords' },
-    { command: command.replace('Demo', 'token') }, { command: command + '\ncat .env' },
-    ...['## Passwords: private-value', 'password private-value', '- Tokens: private-value',
-      'APP_PASSWORD_FILE=private-value', 'APP_PASSWORD_FILE : private-value', 'X=private-value',
-      'Bearer private-value', 'ghp_example', 'A'.repeat(48), 'https://user:pass@example.org']
-      .map(line => ({ command: command.replace('\nBODY', '\n' + line + '\nBODY') }))]) {
-    assert.equal(await bashPermission(permission(agent, input), assert.fail, signal), undefined)
-    assert.equal((await queue.bash(agent, input, signal)).status, 'fallback')
-  }
-
-  assert.equal(queue.summary().count, 0)
 })
 
 test('literal PR prose reaches the device unchanged and still needs a Bash decision', async t => {
@@ -578,44 +575,31 @@ test('literal PR prose reaches the device unchanged and still needs a Bash decis
   assert.equal(queue.summary().count, 0)
 })
 
-test('PR prose exceptions do not apply to values, other fields or shell commands', async t => {
-  const { queue, agents: [agent], signal } = setup(t)
-  queue.summary(0x50000000)
-  const prose = '- Update the password files'
-  const command = 'gh pr create --title "Demo" --body-file - <<\'EOF\'\n' + prose + '\nEOF'
-  const values = ['- **Passwords**: private-value', 'The password is private-value',
-    'password files: private-value', 'password files = private-value', 'password private-value',
-    '- Tokens through \x60cli\x60: private-value', '\x60APP_PASSWORD_FILE\x60 = private-value',
-    'The new password and token: private-value', 'Authorization: private-value', 'API_KEY=private-value']
+test('private Bash parameters reach the exact Desktop form without returning them to the model', async t => {
+  const thread = randomUUID()
+  const { queue, agents: [agent], signal } = setup(t, {
+    notify: (available, request, setRoute) => setRoute(true, thread),
+    verifyOrigin: async () => true
+  })
+  const input = { command: 'printf "private-value 🐟 \u202e"\n' + 'x'.repeat(15000), description: 'token private-value' }
+  const job = queue.bash(agent, input, signal)
+  await flush()
+  const [{ id }] = queue.list(false, undefined, thread)
+  const [view] = queue.list(false, id, thread)
+  assert.equal(pendingProposal(view).privatePreview, true)
+  assert.doesNotMatch(JSON.stringify(pendingProposal(view)), /private-value|printf|token|xxxx/)
+  assert.deepEqual(pendingProposal(merge), merge)
+  let shown
+  const status = await queue.review(id, async form => {
+    shown = bashDetails(form)
 
-  for (const input of [{ command: command.replace('Demo', prose) }, { command, description: prose },
-    { command: command.replace("'EOF'", 'EOF') }, { command: command + '\necho ' + prose },
-    ...values.map(value => ({ command: command.replace('\nEOF', '\n' + value + '\nEOF') }))]) {
-    assert.equal(await bashPermission(permission(agent, input), assert.fail, signal), undefined)
-    assert.equal((await queue.bash(agent, input, signal)).status, 'fallback')
-  }
-
-  assert.equal(codexInput({ command, workdir: '/demo', description: 'Demo' }), false)
-  assert.doesNotMatch(JSON.stringify(console.error.mock.calls.map(call => call.arguments)), /private-value|password files/)
-  assert.equal(queue.summary().count, 0)
-})
-
-test('an unverified H assignment never leaves the hook or opens a Bridge preview', async t => {
-  const { queue, agents: [agent], signal } = setup(t)
-  queue.summary(0x50000000)
-  const sha = 'a'.repeat(40)
-
-  for (const prefix of ['H=' + sha.slice(1), 'H=' + sha + 'a', 'H=$(example)',
-    'OTHER=' + sha, 'env H=' + sha, 'H=' + sha + ' && X=private-value']) {
-    const input = { command: prefix + ' && printf ok' }
-    assert.equal(await bashPermission(permission(agent, input), assert.fail, signal), undefined)
-    assert.equal((await queue.bash(agent, input, signal)).status, 'fallback')
-  }
-
-  assert.equal(queue.summary().count, 0)
-  const logs = JSON.stringify(console.error.mock.calls.map(call => call.arguments))
-  assert.match(logs, /bash_hook.*sensitive/)
-  assert.doesNotMatch(logs, /aaaaaaa|private-value/)
+    return { action: 'accept', content: { confirmation: 'bash' } }
+  }, signal, thread)
+  assert.equal(status, 'approved')
+  assert.deepEqual(JSON.parse(shown[2]), input)
+  assert.doesNotMatch(shown[2], /\u202e|\n/)
+  assert.equal((await job).status, 'approved')
+  assert.doesNotMatch(JSON.stringify(console.error.mock.calls), /private-value|printf|token/)
 })
 
 test('Bash follows only the exact active relay turn, including after a separate MCP decision', () => {
@@ -632,6 +616,9 @@ test('Bash follows only the exact active relay turn, including after a separate 
   const matches = (...rows) => matchesTurn(rows.map(row => JSON.stringify({ ...source, ...row })).join('\n'),
     messageId, request)
   assert.equal(matches(peer, result, last), true)
+  request.proposal.agentId = 'child'
+  assert.equal(matches(peer, result, last), false)
+  delete request.proposal.agentId
   assert.equal(matches({ ...peer, origin: undefined }, result, last), false)
   assert.equal(matches(peer, { ...result, message: { content: 'Another turn' } }, last), false)
   assert.equal(matches(peer, result, { ...last, isSidechain: true }), false)
@@ -651,8 +638,9 @@ test('only the paired Desktop thread can see and decide a Bash request without A
   const { queue, agents: [agent], signal } = setup(t, { notify, verifyOrigin })
   const input = { command: 'printf ok', timeout: 500, description: 'Check' }
   assert.equal(supportsReview({ threadId: thread }, 'bash'), false)
-  assert.equal(supportsReview({ bashReview: true }, 'bash'), false)
-  assert.equal(supportsReview({ bashReview: true, threadId: thread }, 'bash'), true)
+  assert.equal(supportsReview({ bashReview: true, threadId: thread }, 'bash'), false)
+  assert.equal(supportsReview({ bashReview: 2 }, 'bash'), false)
+  assert.equal(supportsReview({ bashReview: 2, threadId: thread }, 'bash'), true)
   const job = bashPermission(permission(agent, input), r => queue.bash(agent, r.input, signal), signal)
   await flush()
   const [{ id, expires }] = queue.list(false, undefined, thread)

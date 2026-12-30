@@ -3,7 +3,7 @@ import { realpath, stat } from 'node:fs/promises'
 import { isDeepStrictEqual } from 'node:util'
 import { acceptsWorktree, approvalGit, approvalGitFailure, validFocus } from './git.mjs'
 import { alertToken, approvalAlert } from './approval-alerts.mjs'
-import { bashInput, inspectBash } from './bash-permission.mjs'
+import { bashInput, codexShellText, inspectBash } from './bash-permission.mjs'
 import { projectTrust } from './approval-trust.mjs'
 import { scratchRegistry, scratchRequests } from './approval-scratch.mjs'
 import { diagnostic, diagnosticError, record, step } from './approval-diagnostics.mjs'
@@ -89,8 +89,27 @@ export function codexInput(input) {
 
   return !Object.keys(extra).length && printable(workdir, 512) && workdir.startsWith('/') &&
     printable(description, 512) && printable(command, 4000, true) &&
-    bashInput({ command, description }, { allowJsonHeader: false }) &&
-    bashInput({ command: workdir }, { allowJsonHeader: false })
+    codexShellText(command, description) && codexShellText(workdir)
+}
+
+// Keep the full snapshot in the local MCP process for the form comparison only
+export function pendingProposal(view) {
+  if (view.action !== 'bash') {
+    return view
+  }
+
+  const { id, expires, session, sessionId, cwd, action, blocked } = view
+
+  return { id, expires, session, sessionId, cwd, action, blocked, privatePreview: true,
+    next: 'One Claude Bash invocation. Show this scope only. Full arguments appear in the human review form.' }
+}
+
+export function bashDetails(view) {
+  const input = JSON.stringify(view.input).replace(/[^\x20-\x7eА-Яа-яЁё]/g, c =>
+    '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'))
+
+  return ['Однократный запуск Bash в Claude Code', 'Точные параметры в формате JSON', input,
+    view.blocked ? 'Запуск заблокирован · ' + view.blocked : 'Это отдельное решение о запуске команды']
 }
 
 async function directoryIdentity(path) {
@@ -220,6 +239,7 @@ export function approvalQueue(listAgents, {
     }
 
     let checkout = null
+    let blocked
 
     if (proposal.action === 'bash') {
       const { reason, registration } = await inspectBash(proposal.input, cwd)
@@ -227,7 +247,7 @@ export function approvalQueue(listAgents, {
       if (reason) {
         record('bash_route', reason)
 
-        return { error: rechecking ? 'scope_changed' : 'fallback' }
+        blocked = reason
       }
 
       if (registration) {
@@ -248,10 +268,14 @@ export function approvalQueue(listAgents, {
 
     const view = { ...proposal, session: name || 'Claude', sessionId, cwd, checkout }
 
+    if (blocked) {
+      view.blocked = blocked
+    }
+
     const serialized = JSON.stringify(view)
     const largeDiff = ['merge', 'approve full', 'approve focused'].includes(proposal.action)
 
-    // Bash has its own input limit and ADV checks the entire encoded preview
+    // ADV checks the entire encoded preview
     if (!printable(view.session, 256) || (!largeDiff && proposal.action !== 'bash' && serialized.length > 8000)) {
       return { error: 'invalid_preview' }
     }
@@ -309,12 +333,22 @@ export function approvalQueue(listAgents, {
   }
 
   // Only the authenticated PermissionRequest hook can enter this path
-  function bash(source, input, signal) {
+  function bash(source, input, signal, agentId) {
+    if (!bashInput(input) || (agentId !== undefined && (typeof agentId !== 'string' || !agentId))) {
+      return { status: 'invalid_input' }
+    }
+
     if (performance.now() >= bashUntil) {
       record('bash_route', 'adv_unavailable')
     }
 
-    return enqueue(source, { action: 'bash', input: structuredClone(input) }, signal, false)
+    const proposal = { action: 'bash', input: structuredClone(input) }
+
+    if (agentId !== undefined) {
+      proposal.agentId = agentId
+    }
+
+    return enqueue(source, proposal, signal, false)
   }
 
   // A Codex decision belongs only to the original live tool call
@@ -652,6 +686,10 @@ export function approvalQueue(listAgents, {
 
     if (word !== entry.proposal.action) {
       return finish(entry, word === 'decline' ? 'declined' : 'cancelled')
+    }
+
+    if (entry.view.blocked) {
+      return finish(entry, 'stale', 'scope_changed')
     }
 
     const reason = await recheck(entry)

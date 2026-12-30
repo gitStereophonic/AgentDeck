@@ -41,7 +41,7 @@ export function matchesTurn(data, messageId, { source, proposal, created }) {
   const tool = bash ? 'Bash' : 'mcp__agentdeck_approvals__request'
   const input = bash ? proposal.input : proposal
 
-  if (last?.type !== 'assistant' || !Array.isArray(calls) ||
+  if ((bash && proposal.agentId) || last?.type !== 'assistant' || !Array.isArray(calls) ||
       !(Math.abs(Date.parse(last.timestamp) - created) <= 30_000) ||
       !calls.some(block => block.type === 'tool_use' && block.name === tool &&
         isDeepStrictEqual(block.input, input))) {

@@ -134,7 +134,7 @@ export async function waitForClaudeApproval(socket, queue, source, proposal, sig
 
 export function supportsReview(request, action) {
   if (action === 'bash') {
-    return request.bashReview === true && typeof request.threadId === 'string' && Boolean(request.threadId)
+    return request.bashReview === 2 && typeof request.threadId === 'string' && Boolean(request.threadId)
   }
 
   if (action === 'approve focused') {
@@ -160,9 +160,11 @@ async function serve(socket, queue, questions) {
     const notice = bashNotice(request.reason)
     record('bash_hook', notice?.reason ?? 'invalid_notice')
     send({ result: { status: 'recorded' } })
-  } else if (peer.role === 'bash-hook' && request.op === 'bash') {
+  } else if (peer.role === 'bash-hook' && (request.op === 'bash' ||
+      (request.op === 'bash_agent' && request.agentId !== undefined))) {
     const source = { sessionId: request.sessionId, cwd: request.cwd, pid: peer.pid }
-    const result = await step('bash_permission', () => queue.bash(source, request.input, signal), r => r.status)
+    const result = await step('bash_permission', () => queue.bash(source, request.input, signal, request.agentId),
+      r => r.status)
     send({ result })
   } else if (request.op === 'scratch' && ['claude', 'codex'].includes(peer.role)) {
     const source = { agent: peer.role === 'codex' ? 1 : 0, sessionId: request.sessionId, cwd: request.cwd,

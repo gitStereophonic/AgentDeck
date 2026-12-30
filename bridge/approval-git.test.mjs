@@ -7,7 +7,7 @@ import { dirname, join } from 'node:path'
 import { test } from 'node:test'
 import { approvalQueue } from './approvals.mjs'
 import { bashNotice } from './approval-diagnostics.mjs'
-import { bashInput, bashPermission, bashRejection } from './bash-permission.mjs'
+import { codexShellText, bashPermission, bashRejection } from './bash-permission.mjs'
 import { deviceApproval, fitsDevice } from './device-approvals.mjs'
 import { approvalGit, approvalGitFailure } from './git.mjs'
 
@@ -125,18 +125,24 @@ test('Git approvals in a workspace with nested repositories', async t => {
 
     for (const suffix of ['&&X=example', '||X=example', '|X=example', ';X+=example', ' $(X=example)']) {
       const input = { command: 'H=' + head + ' && true' + suffix }
-      assert.equal(await bashRejection(input, repo), 'sensitive_assignment')
+      assert.equal(await bashRejection(input, repo), null)
     }
 
-    for (const input of [{ command: command.replace(head, '0'.repeat(head.length)) },
-      { command: command + '\nX=private-value' }, { command, description: 'token private-value' },
+    for (const input of [{ command: command + '\nX=private-value' }, { command, description: 'token private-value' },
       { command: command + '\nprintf ok -H "X-Custom: private-value"' }]) {
-      assert.equal(await bashPermission({ ...event, tool_input: input }, assert.fail, signal), undefined)
-      assert.equal((await queue.bash(source, input, signal)).status, 'fallback')
+      assert.equal(await bashRejection(input, repo), null)
     }
 
+    const stale = { command: command.replace(head, '0'.repeat(head.length)) }
+    ready = Promise.withResolvers()
+    const blocked = bashPermission({ ...event, tool_input: stale }, call, signal)
+    await Promise.race([ready.promise, blocked])
+    const [item] = queue.list(true)
+    assert.equal(item.blocked, 'revision_unverified')
+    const preview = await queue.preview(item.id, () => Buffer.from('test'))
+    assert.equal(await queue.answer(preview.ticket, 'bash'), 'stale')
+    assert.equal(await blocked, undefined)
     const logs = JSON.stringify(console.error.mock.calls.map(call => call.arguments))
-    assert.match(logs, /bash_hook.*revision_unverified/)
     assert.match(logs, /bash_route.*revision_unverified/)
     assert.doesNotMatch(logs, /private-value|Example change/)
     assert.equal(logs.includes(head), false)
@@ -288,7 +294,7 @@ test('Git approvals in a workspace with nested repositories', async t => {
     const source = { ...agent, cwd: repo }
     const event = { hook_event_name: 'PermissionRequest', tool_name: 'Bash', session_id: source.sessionId,
       cwd: repo, tool_input: { command } }
-    const signal = AbortSignal.timeout(30000)
+    const signal = AbortSignal.timeout(60000)
     let ready
     const queue = approvalQueue(async () => [source], {
       fitsDevice(view) {
@@ -298,17 +304,18 @@ test('Git approvals in a workspace with nested repositories', async t => {
       }
     })
 
-    async function start() {
+    async function start(candidate = command) {
       queue.summary(0x50000000)
       ready = Promise.withResolvers()
-      const job = bashPermission(event, request => queue.bash(source, request.input, signal), signal)
+      const current = { ...event, tool_input: { command: candidate } }
+      const job = bashPermission(current, request => queue.bash(source, request.input, signal), signal)
       await Promise.race([job, ready.promise])
       const [item] = queue.list(true)
       assert.ok(item)
       const id = Buffer.from(item.id.replaceAll('-', ''), 'hex')
       const frame = await deviceApproval(queue, Buffer.concat([Buffer.from([21]), id]))
       assert.equal(frame[3], 8)
-      assert.ok(frame.subarray(21).toString('latin1').includes('command ' + JSON.stringify(command)))
+      assert.ok(frame.subarray(21).toString('latin1').includes('command ' + JSON.stringify(candidate)))
       const reply = Buffer.alloc(24)
       reply[0] = 22
       frame.copy(reply, 1, 4, 20)
@@ -317,7 +324,21 @@ test('Git approvals in a workspace with nested repositories', async t => {
       return { job, reply, frame }
     }
 
-    return { queue, start, event, signal }
+    async function rejected(candidate, reason) {
+      const { job, reply, frame } = await start(candidate)
+      const [item] = queue.list(true)
+      assert.ok(item.blocked)
+
+      if (reason) {
+        assert.equal(item.blocked, reason)
+      }
+
+      assert.ok(frame.subarray(21).toString('latin1').includes('blocked ' + JSON.stringify(item.blocked)))
+      assert.equal((await deviceApproval(queue, reply))[3], 5)
+      assert.equal(await job, undefined)
+    }
+
+    return { queue, start, rejected }
   }
 
   await t.test('checked PR shell input stays intact and requires a separate live decision', async t => {
@@ -355,30 +376,22 @@ test('Git approvals in a workspace with nested repositories', async t => {
       "N=$(jq -r '.[0].number' $K/info.json); gh api repos/$G/pulls/$N > $K/result.json",
       "git status --short; stat -f 'size=%z links=%l' example.txt"
     ].join('\n')
-    const { queue, start, event, signal } = bashFixture(command)
-    const notices = []
+    const { queue, start, rejected } = bashFixture(command)
     const alternate = command.replace('H=' + head + '; M=' + head, 'BASE_SHA=' + head + ' && SOURCE_SHA=' + head)
       .replaceAll('$H', '$SOURCE_SHA').replaceAll('$M', '$BASE_SHA')
     assert.equal(await bashRejection({ command: alternate }, repo), null)
-    const report = reason => notices.push(bashNotice(reason))
-
-    async function rejected(candidate, reason) {
-      const tool_input = { command: candidate }
-      assert.equal(await bashPermission({ ...event, tool_input }, assert.fail, signal, report), undefined)
-      assert.deepEqual(notices.pop(), { op: 'bash_rejected', reason })
-    }
-
     await rejected(command.replace(linked, sibling), 'worktree_unverified')
     await rejected(command.replace('team/example', 'team/other'), 'remote_unverified')
     await rejected(command.replace('M=' + head, 'M=' + '0'.repeat(40)), 'revision_unverified')
     await rejected(command.replace(head, '0'.repeat(40)), 'revision_unverified')
     await rejected(command.replace(hash, '0'.repeat(64)), 'body_unverified')
-    await rejected(command.replace('Update demo', 'token hidden-value'), 'sensitive')
-    await rejected(command.replace('N=$(', 'X=$('), 'sensitive_assignment')
-    await rejected(command.replace('links=%l', 'links=hidden-value'), 'sensitive_assignment')
-    await rejected(command.replace('--body-file $K/body.md', '--body-file $K/other.md'), 'sensitive_assignment')
-    await rejected(command + '\nX=hidden-value', 'sensitive_assignment')
-    await rejected(command + '\necho ' + hash, 'sensitive_long_value')
+    await rejected(command.replace('--body-file $K/body.md', '--body-file $K/other.md'), 'revision_unverified')
+
+    for (const candidate of [command.replace('Update demo', 'token hidden-value'), command.replace('N=$(', 'X=$('),
+      command.replace('links=%l', 'links=hidden-value'), command + '\nX=hidden-value', command + '\necho ' + hash]) {
+      assert.equal(await bashRejection({ command: candidate }, repo), null)
+    }
+
     assert.equal(bashNotice('arbitrary text'), null)
     assert.equal(queue.summary().count, 0)
 
@@ -436,20 +449,20 @@ test('Git approvals in a workspace with nested repositories', async t => {
         '2>/dev/null)" = "OPEN|false|MERGEABLE|$S|fixture|$B|null|Demo" ]',
       'echo "Ready"', 'gh pr merge 7 -R team/example --merge --match-head-commit $S --subject "Example" --body "Demo"; echo "exit $?"'
     ].join(' && ')
-    const { queue, start, event, signal } = bashFixture(command)
+    const { queue, start, rejected } = bashFixture(command)
 
     for (const candidate of [
       command.replace(head, '1'.repeat(40)), command.replace(base, '2'.repeat(40)),
       command.replace('refs/heads/linked', 'refs/heads/other'), command.replace('= fixture', '= other'),
       command.replace('merge 7', 'merge 8'), command.replace('commit $S', 'commit $B'),
       command.replaceAll('team/example', 'other/example'), command.replace('merge 7 -R team', 'merge 7 -R other'),
-      command.replace(' && B=', ' && X=hidden-value && B='), command + '; X=hidden-value',
-      command.replaceAll('Demo', 'token hidden-value'), 'S=' + head + ' && B=' + base + ' && printf demo'
+      command.replace(' && B=', ' && X=hidden-value && B='), command + '; X=hidden-value'
     ]) {
-      assert.equal(await bashPermission({ ...event, tool_input: { command: candidate } }, assert.fail, signal), undefined)
+      await rejected(candidate)
     }
 
-    assert.equal(await bashRejection({ command, description: 'password hidden-value' }, repo), 'sensitive')
+    assert.equal(await bashRejection({ command, description: 'password hidden-value' }, repo), null)
+    assert.equal(await bashRejection({ command: command.replaceAll('Demo', 'token hidden-value') }, repo), null)
 
     for (const ref of [null, 'linked', 'fixture']) {
       const { job, reply } = await start()
@@ -496,13 +509,16 @@ test('Git approvals in a workspace with nested repositories', async t => {
       'echo "verified"',
       'gh pr merge 7 --repo team/example --rebase --match-head-commit ' + head + '; echo "merge exit $?"'
     ].join('\n')
-    const { queue, start, event, signal } = bashFixture(command)
-    assert.equal(bashInput({ command }, { allowJsonHeader: false }), false)
+    const { queue, start, rejected } = bashFixture(command)
+    assert.equal(codexShellText(command), false)
     assert.equal(await bashRejection({ command: command.replace(linked, sibling) }, repo), 'worktree_unverified')
     assert.equal(await bashRejection({ command: command.replace(origin, origin + '.git') }, repo), 'remote_unverified')
     assert.equal(await bashRejection({ command: command.replace('M=' + base, 'M=' + '0'.repeat(40)) }, repo), 'revision_unverified')
-    assert.equal(await bashRejection({ command: command.replace('verified', 'token example') }, repo), 'sensitive')
-    assert.equal(await bashRejection({ command: command.replace('verified', 'a'.repeat(48)) }, repo), 'sensitive_long_value')
+
+    for (const label of ['token example', 'token private-value', 'ghp_example', 'X=private-value', 'a'.repeat(48)]) {
+      assert.equal(await bashRejection({ command: command.replace('verified', label) }, repo), null)
+    }
+
     const alternate = command.replace('H=' + head + '; M=' + base, 'TARGET_SHA=' + base + '\nHEAD_SHA=' + head)
       .replace('commit ' + head, 'commit $H').replaceAll('$H', '$HEAD_SHA').replaceAll('$M', '$TARGET_SHA')
       .replaceAll('--repo', '-R').replaceAll(/ \|\| stop "[\w ]+"/g, ' || exit 1')
@@ -518,13 +534,10 @@ test('Git approvals in a workspace with nested repositories', async t => {
       command.replace('exit 1; }', 'exit 0; }'), command.replace(' || stop "checkout"', ''),
       command.replace('= $H ]', '= $M ]'), command.replace('origin refs/heads/fixture', 'origin refs/heads/other'),
       command.replace('|CLEAN|', '|DIRTY|'), command.replace('|linked|', '|other|'), command.replace('.headRefOid', '.baseRefOid'),
-      command.replace('verified', 'token private-value'), command.replace('verified', 'a'.repeat(48)),
-      command.replace('verified', 'ghp_example'), command.replace('verified', 'X=private-value'),
+      command.replace('verified', '$(printf example)'), command.replace('verified', '$X'),
       command + '; echo extra', command + '\nY=private-value'
     ]) {
-      const tool_input = { command: candidate }
-      assert.equal(await bashPermission({ ...event, tool_input }, assert.fail, signal), undefined)
-      assert.equal((await queue.bash({ ...agent, cwd: repo }, tool_input, signal)).status, 'fallback')
+      await rejected(candidate)
     }
 
     assert.equal(queue.summary().count, 0)
