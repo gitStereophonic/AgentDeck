@@ -13,6 +13,8 @@ Journal journal;
 bool resumeDue = true;
 uint32_t lastProof;
 Contents a, b;
+UtilityProof restoredUtility;
+constexpr char utilityReady[] = "B valid - utility ready";
 
 Status reload() {
   journal.error = storageReady ? nullptr : "NVS unavailable";
@@ -591,6 +593,12 @@ const char* resume(bool retry = false) {
 
   const bool restored = record.images.originalA == Image::Utility;
 
+  // Keep the verified result in RAM for the screen after the journal is cleared
+  if (restored && !rolledBack && (record.stage != Stage::Restoring || !a.erasedTail ||
+      !restoredUtility.capture(a, record.images.original, verifySignature))) {
+    return "Check restored utility";
+  }
+
   if (!clear()) {
     return journal.error;
   }
@@ -599,7 +607,7 @@ const char* resume(bool retry = false) {
     return rolledBack ? "Rolled back - cleanup pending" : "OTA done - cleanup pending";
   }
 
-  return rolledBack ? "Rolled back to B" : restored ? "B valid - utility ready" : "B valid - reserve in A";
+  return rolledBack ? "Rolled back to B" : restored ? utilityReady : "B valid - reserve in A";
 }
 
 void service() {

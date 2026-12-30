@@ -144,6 +144,30 @@ struct Contents {
   }
 };
 
+// A short fingerprint is for comparing screens only, never for authorizing a write
+struct UtilityProof {
+  char name[nameBytes] = {};
+  char prefix[13] = {};
+
+  bool capture(const Contents& slot, const Manifest& image, Verify verify) {
+    *this = {};
+
+    if (!slot.matches(image) || !image.valid(Kind::Utility, verify)) {
+      return false;
+    }
+
+    memcpy(name, image.name(), sizeof(name));
+    constexpr char digits[] = "0123456789abcdef";
+
+    for (size_t i = 0; i < 6; i++) {
+      prefix[2 * i] = digits[slot.hash[i] >> 4];
+      prefix[2 * i + 1] = digits[slot.hash[i] & 15];
+    }
+
+    return true;
+  }
+};
+
 // A missing or malformed image is not an empty slot unless every byte is erased
 template<class Reader, class Hash>
 bool inspectSlot(Reader read, uint32_t length, Hash& hash, uint8_t* block, size_t capacity, Contents& out) {

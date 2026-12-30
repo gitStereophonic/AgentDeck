@@ -150,7 +150,10 @@ void render() {
     const bool passed = health.phase == BootHealth::Passed;
     text(awaitingHealth && passed ? "Esc to continue" : message, 120, 63, TFT_WHITE);
 
-    if (awaitingHealth || !passed) {
+    if (message == Cycle::utilityReady) {
+      text(String("A  ") + Cycle::restoredUtility.name, 120, 80, 0x77d8);
+      text(String("SHA256  ") + Cycle::restoredUtility.prefix, 120, 96, 0x67df);
+    } else if (awaitingHealth || !passed) {
       text(healthLabel(), 120, 86, passed ? 0x77d8 : TFT_YELLOW);
     }
   } else {

@@ -461,7 +461,13 @@ const char* inspectChecks() {
 
   if (checks.slot == Image::Utility) {
     uint8_t card[cardBytes] = {};
-    memcpy(checks.name, image.name(), sizeof(checks.name));
+
+    if (!checks.utility.capture(slot, image, verifySignature)) {
+      checks.slot = Image::Unknown;
+
+      return "Cannot verify utility";
+    }
+
     checks.card = checkCardFile(image, card);
   }
 
@@ -649,15 +655,22 @@ void drawChecks() {
   if (checks.slot == Image::Reserve) {
     slot = String("AgentDeck ") + versionLabel(checks.build);
   } else if (checks.slot == Image::Utility) {
-    slot = checks.name;
+    slot = checks.utility.name;
   } else if (checks.slot == Image::Empty) {
     slot = "Empty";
   } else if (checks.build) {
     slot = versionLabel(checks.build) + " (unverified)";
   }
 
+  const bool stale = millis() - checkedAt >= 30000 || !linked;
+  String backup = checks.cardLabel();
+
+  if (checks.showFingerprint(stale)) {
+    backup += String("  SHA256 ") + checks.utility.prefix;
+  }
+
   text(String("A  ") + slot, 120, 36, TFT_WHITE);
-  text(checks.cardLabel(), 120, 49, 0xb59c);
+  text(backup, 120, 49, 0xb59c);
   text(String("Journal  ") + checks.journalLabel(), 120, 62, TFT_WHITE);
   const auto& space = checks.space;
   const bool enough = space.fits(sizeof(Binding));
@@ -670,7 +683,6 @@ void drawChecks() {
     margin = String(enough ? "New cycle margin +" : "New cycle short by ") + unsigned(delta);
   }
 
-  const bool stale = millis() - checkedAt >= 30000 || !linked;
   text(capacity, 120, 75, enough ? 0x67df : TFT_YELLOW);
   text(margin, 120, 88, enough ? 0x67df : TFT_YELLOW);
   text(checkIssue ? checkIssue : stale ? "R to recheck" : "Precheck passed", 120, 101,
