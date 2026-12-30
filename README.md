@@ -198,9 +198,13 @@ SlotCheck sets the four ADV microSD pins to inputs with internal pulls before st
 
 To test the handoff, open SD in M5Launcher, launch SlotCheck and record the pin levels. Keep power connected and use RST to reenter M5Launcher. Check that SD opens again before launching AgentDeck B. Repeat with the same power source and B in place of SlotCheck, waiting for transfers and any OTA cycle to finish before RST
 
-### Recover microSD after switching apps (v1.34)
+### Recover microSD after switching apps (v1.35)
 
-If SdFat times out on CMD0, the SD worker tries a separate reset before its next mount. It clocks the deselected card, waits for the card to release the bus and sends CMD0 at 400 kHz. If the card stays silent or rejects the command, the worker releases the bus and tries once at 100 kHz. A busy card waits for the next scheduled retry. Normal initialization at 200 kHz, card identity, filesystem and journal checks still apply
+After a CMD0 timeout, the SD worker allows a full block to clear and checks for eight consecutive idle bytes before sending CMD0 at 400 kHz. If the card stays silent or rejects the command, it retries at 100 kHz. A busy bus waits for the next scheduled attempt
+
+For **SD 01 / FF** only, if both probes return all ones, the worker detaches SPI and checks the idle pin levels. If the lines are clear, it clocks one CMD0 attempt directly through GPIO, then reconnects SPI. Normal initialization at 200 kHz, card identity, filesystem and journal checks still apply. A card that remains silent stays offline and retries continue in the background
+
+To verify unattended recovery, leave power and the card in place after **SD 01 / FF**. Do not press **R** or restart. Look for **Recovered** and **Auto** in **J → D**, then check that **Fn+M** can scan the card. **Requested** means a retry was requested during this outage, even if a later scheduled attempt succeeded
 
 To compare power sources, start with a readable card and no transfers or OTA in progress. Repeat the same switch from AgentDeck B to the installed SlotCheck app and back through M5Launcher on battery, with a USB charger and with a Mac. Keep the chosen source connected throughout each run. Open **J** and press **D** if the log appears. Record **Tries**, **Recoveries** and the last error before pressing **R** or restarting. **Ready** on the first try and **Recovered** after retries are distinct results. Check **Fn+M** and revalidate B as needed before the next update
 

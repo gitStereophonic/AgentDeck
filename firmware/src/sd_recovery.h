@@ -10,13 +10,19 @@ struct Recovery {
   uint32_t failedAt = 0, waitMs = 0;
   uint8_t mhz = 16, failedMHz = 0, code = 0, data = 0, streak = 0;
   Step problem = Init;
+  bool requested = false, lastRequested = false;
 
   bool needsReset(uint8_t cmd0Error) const {
     return streak && problem == Init && code == cmd0Error;
   }
 
-  void start() {
+  bool silentTimeout(uint8_t cmd0Error) const {
+    return problem == Init && code == cmd0Error && data == 0xff;
+  }
+
+  void start(bool fromRequest = false) {
     ++attempts;
+    requested |= fromRequest;
     waitMs = 0;
     mhz = streak ? 4 : 16;
   }
@@ -56,6 +62,9 @@ struct Recovery {
       ++recoveries;
     }
 
+    // A forced retry anywhere in this outage rules out unattended recovery
+    lastRequested = requested;
+    requested = false;
     streak = 0;
     waitMs = 0;
   }

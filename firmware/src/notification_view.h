@@ -243,14 +243,17 @@ void drawStorage(State status, const Recovery& info) {
     snprintf(line, sizeof(line), "Auto retry in %u s", seconds);
     text(line, 120, 91, colors[1]);
 
-    if (info.streak >= 3) {
+    if (info.silentTimeout(SD_CARD_ERROR_CMD0)) {
+      text("Waiting for CMD0 reply", 120, 103, muted);
+    } else if (info.streak >= 3) {
       text("If stuck: power off and unplug USB", 120, 103, muted);
     }
   } else if (waiting) {
     text(info.problem == Changed ? "Restore card or reboot to switch" : "Check card before retry",
          120, 96, TFT_YELLOW);
   } else if (ready && info.failures) {
-    snprintf(line, sizeof(line), "Errors %u   Last limit %u MHz", unsigned(info.failures), unsigned(info.failedMHz));
+    snprintf(line, sizeof(line), "%s  Errors %u  Last %u MHz",
+      info.lastRequested ? "Requested" : "Auto", unsigned(info.failures), unsigned(info.failedMHz));
     text(line, 120, 96, muted);
   }
 
