@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { test as nodeTest } from 'node:test'
 import { setImmediate as flush } from 'node:timers/promises'
 import { supportsReview, waitForClaudeApproval } from './approval-channel.mjs'
+import { matchesTurn } from './approval-origin.mjs'
 import { approvalQueue, codexInput } from './approvals.mjs'
 import { bashInput, bashPermission } from './bash-permission.mjs'
 import { deviceApproval, fitsDevice } from './device-approvals.mjs'
@@ -513,7 +514,8 @@ test('long Claude commands reach ADV in full or stay on Mac without granting per
   assert.equal(await bashPermission(escaped, call, signal), undefined)
   assert.equal(await bashPermission(permission(agent, { command: 'a '.repeat(6100) }), assert.fail, signal), undefined)
   assert.equal(queue.summary().count, 0)
-  assert.equal(notify.mock.callCount(), 0)
+  assert.equal(notify.mock.callCount(), 1)
+  assert.deepEqual(queue.list(), [])
   const logs = JSON.stringify(console.error.mock.calls.map(call => call.arguments))
   assert.match(logs, /route.*adv_preview_too_large/)
   assert.match(logs, /bash_hook.*command_too_large/)
@@ -616,11 +618,153 @@ test('an unverified H assignment never leaves the hook or opens a Bridge preview
   assert.doesNotMatch(logs, /aaaaaaa|private-value/)
 })
 
-test('Bash falls back to Claude without a decision on a missing or disconnected ADV', async t => {
+test('Bash follows only the exact active relay turn, including after a separate MCP decision', () => {
+  const source = { sessionId: randomUUID() }
+  const messageId = randomUUID()
+  const input = { command: 'printf ok', description: 'Example' }
+  const request = { source, proposal: { action: 'bash', input }, created: Date.now() }
+  const peer = { type: 'user', uuid: messageId, origin: { kind: 'peer' } }
+  const result = { type: 'user', uuid: randomUUID(), parentUuid: messageId,
+    message: { content: [{ type: 'tool_result' }] } }
+  const call = { type: 'tool_use', name: 'Bash', input }
+  const last = { type: 'assistant', parentUuid: result.uuid, uuid: randomUUID(),
+    timestamp: new Date(request.created).toISOString(), message: { content: [call] } }
+  const matches = (...rows) => matchesTurn(rows.map(row => JSON.stringify({ ...source, ...row })).join('\n'),
+    messageId, request)
+  assert.equal(matches(peer, result, last), true)
+  assert.equal(matches({ ...peer, origin: undefined }, result, last), false)
+  assert.equal(matches(peer, { ...result, message: { content: 'Another turn' } }, last), false)
+  assert.equal(matches(peer, result, { ...last, isSidechain: true }), false)
+  assert.equal(matches(peer, result, { ...last, timestamp: new Date(request.created - 31000).toISOString() }), false)
+
+  for (const change of [{ name: 'mcp__agentdeck_approvals__request' }, { input: { command: 'printf ok' } },
+    { input: { ...input, command: 'printf other' } }]) {
+    assert.equal(matches(peer, result, { ...last, message: { content: [{ ...call, ...change }] } }), false)
+  }
+})
+
+test('only the paired Desktop thread can see and decide a Bash request without ADV', async t => {
+  const thread = randomUUID()
+  const other = randomUUID()
+  const notify = t.mock.fn((available, request, setRoute) => setRoute(true, thread))
+  const verifyOrigin = t.mock.fn(async (request, id) => id === thread)
+  const { queue, agents: [agent], signal } = setup(t, { notify, verifyOrigin })
+  const input = { command: 'printf ok', timeout: 500, description: 'Check' }
+  assert.equal(supportsReview({ threadId: thread }, 'bash'), false)
+  assert.equal(supportsReview({ bashReview: true }, 'bash'), false)
+  assert.equal(supportsReview({ bashReview: true, threadId: thread }, 'bash'), true)
+  const job = bashPermission(permission(agent, input), r => queue.bash(agent, r.input, signal), signal)
+  await flush()
+  const [{ id, expires }] = queue.list(false, undefined, thread)
+  assert.equal(expires - Date.now(), 120000)
+  assert.deepEqual(queue.list(true), [])
+
+  for (const caller of [undefined, other]) {
+    assert.deepEqual(queue.list(false, undefined, caller), [])
+    assert.deepEqual(queue.list(false, id, caller), [])
+    assert.equal(await queue.review(id, assert.fail, signal, caller), 'unavailable')
+  }
+
+  assert.deepEqual(queue.list(false, id, thread)[0].input, input)
+  assert.equal(await queue.review(id, async view => {
+    assert.deepEqual(view.input, input)
+
+    return { action: 'accept', content: { confirmation: 'Bash' } }
+  }, signal, thread), 'approved')
+  assert.equal((await job).hookSpecificOutput.decision.behavior, 'allow')
+  assert.equal(verifyOrigin.mock.callCount(), 2)
+  assert.equal(notify.mock.callCount(), 1)
+  assert.equal(await queue.review(id, assert.fail, signal, thread), 'unavailable')
+})
+
+test('losing ADV hands Bash to its origin once and invalidates the device ticket', async t => {
+  const thread = randomUUID()
+  const notify = t.mock.fn((available, request, setRoute) => setRoute(true, thread))
+  const { queue, agents: [agent], signal } = setup(t, { notify, verifyOrigin: async () => true })
+  queue.summary(0x50000000)
+  const job = queue.bash(agent, { command: 'printf ok' }, signal)
+  await flush()
+  const [{ id }] = queue.list(true)
+  const { ticket } = await preview(queue, id)
+  assert.equal(notify.mock.callCount(), 0)
+  assert.deepEqual(queue.list(false, id, thread), [])
+  t.mock.timers.tick(10001)
+  await flush()
+  assert.equal(queue.summary(0x50000000).count, 0)
+  assert.equal(await answer(queue, ticket, 'bash'), resultCodes.expired)
+  assert.equal(notify.mock.callCount(), 1)
+  assert.equal(queue.list(false, id, thread)[0].expires - Date.now(), 109999)
+  assert.equal(await queue.review(id, async () => ({ action: 'decline' }), signal, thread), 'declined')
+  assert.equal((await job).status, 'declined')
+})
+
+test('a busy origin can claim Bash before notification completes without opening another prompt', async t => {
+  const thread = randomUUID()
+  const delayed = Promise.withResolvers()
+  let stillAvailable
+  const { queue, agents: [agent], signal } = setup(t, {
+    notify: async (available, request, setRoute) => {
+      setRoute(true, thread, true)
+      await delayed.promise
+      stillAvailable = available()
+    },
+    verifyOrigin: async () => true
+  })
+  const job = queue.bash(agent, { command: 'printf ok' }, signal)
+  await flush()
+  const [{ id }] = queue.list(false, undefined, thread)
+  queue.opened(id, thread)
+  delayed.resolve()
+  await flush()
+  assert.equal(stillAvailable, false)
+  assert.deepEqual(queue.list(), [])
+  assert.equal(await queue.review(id, async () => ({ action: 'decline' }), signal, thread), 'declined')
+  assert.equal((await job).status, 'declined')
+})
+
+test('an undelivered Bash notification cannot leave a shared or reusable request', async t => {
+  const thread = randomUUID()
+  let id
+  const { queue, agents: [agent], signal } = setup(t, {
+    notify: async (available, request, setRoute) => {
+      id = request.id
+      setRoute(true, thread, true)
+      throw new Error('Desktop unavailable')
+    },
+    verifyOrigin: async () => true
+  })
+  assert.equal((await queue.bash(agent, { command: 'printf ok' }, signal)).status, 'fallback')
+  assert.ok(id)
+  assert.deepEqual(queue.list(), [])
+  assert.deepEqual(queue.list(false, id, thread), [])
+  assert.equal(await queue.review(id, assert.fail, signal, thread), 'unavailable')
+  assert.equal(queue.noticeState(id, thread), 'already_closed')
+})
+
+test('a different Claude turn before the final Bash decision invalidates the form', async t => {
+  const thread = randomUUID()
+  let paired = true
+  const { queue, agents: [agent], signal } = setup(t, {
+    notify: (available, request, setRoute) => setRoute(true, thread),
+    verifyOrigin: async () => paired
+  })
+  const job = queue.bash(agent, { command: 'printf ok' }, signal)
+  await flush()
+  const [{ id }] = queue.list(false, undefined, thread)
+  assert.equal(await queue.review(id, async () => {
+    paired = false
+
+    return { action: 'accept', content: { confirmation: 'bash' } }
+  }, signal, thread), 'stale')
+  assert.equal((await job).status, 'stale')
+})
+
+test('unpaired Bash returns to Claude on a missing or disconnected ADV and never enters the shared inbox', async t => {
   const { queue, agents: [agent], signal } = setup(t)
   const event = permission(agent, { command: jsonCommand })
   const call = request => queue.bash(agent, request.input, signal)
   assert.equal(await bashPermission(event, call, signal), undefined)
+  assert.deepEqual(queue.list(), [])
   queue.summary(0x80000000)
   const job = bashPermission(event, call, signal)
   await flush()
@@ -628,6 +772,7 @@ test('Bash falls back to Claude without a decision on a missing or disconnected 
   const { ticket } = await preview(queue, id)
   t.mock.timers.tick(10_001)
   assert.equal(await job, undefined)
+  assert.deepEqual(queue.list(), [])
   assert.equal(await answer(queue, ticket, 'bash'), resultCodes.expired)
   assert.equal(queue.summary().count, 0)
   const logs = JSON.stringify(console.error.mock.calls.map(call => call.arguments))

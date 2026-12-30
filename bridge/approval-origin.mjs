@@ -10,7 +10,7 @@ const flags = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK
 
 // Follow only the active tool call's parents. A later user turn, even in the
 // same Claude process, must never inherit the preceding chat's destination
-function matchesTurn(data, messageId, { source, proposal, created }) {
+export function matchesTurn(data, messageId, { source, proposal, created }) {
   const rows = new Map()
   let last
 
@@ -37,11 +37,14 @@ function matchesTurn(data, messageId, { source, proposal, created }) {
   }
 
   const calls = last?.message?.content
+  const bash = proposal.action === 'bash'
+  const tool = bash ? 'Bash' : 'mcp__agentdeck_approvals__request'
+  const input = bash ? proposal.input : proposal
 
   if (last?.type !== 'assistant' || !Array.isArray(calls) ||
       !(Math.abs(Date.parse(last.timestamp) - created) <= 30_000) ||
-      !calls.some(block => block.type === 'tool_use' && block.name === 'mcp__agentdeck_approvals__request' &&
-        isDeepStrictEqual(block.input, proposal))) {
+      !calls.some(block => block.type === 'tool_use' && block.name === tool &&
+        isDeepStrictEqual(block.input, input))) {
     return false
   }
 

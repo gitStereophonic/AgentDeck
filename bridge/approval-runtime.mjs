@@ -25,7 +25,7 @@ function tool(name, description, properties, required, readOnlyHint = false) {
 }
 
 const idField = { id: { type: 'string', description: 'Exact pending request UUID' } }
-const reviewCapabilities = { actionsVersion: 2, focusedReview: true }
+const reviewCapabilities = { actionsVersion: 2, focusedReview: true, bashReview: true }
 export const tools = role === 'claude' ? [
   tool('request', 'Request one human decision in Codex Desktop or on the paired ADV when enabled by the user. ' +
     'Pass worktree to select a registered checkout of the session repository, or an explicit standalone ' +
@@ -135,6 +135,9 @@ function question(view) {
 
   if (action === 'test') {
     lines.push('Проверка связи. Выбор не даёт разрешений и ничего не запускает')
+  } else if (action === 'bash') {
+    lines.push('Однократный запуск Bash в Claude Code', 'Точные параметры в формате JSON',
+      JSON.stringify(view.input), 'Это отдельное решение о запуске команды')
   } else if (action === 'push') {
     lines.push('Обычный push текущей ветки в одноимённую ветку', JSON.stringify(target),
       JSON.stringify(checkout.remote))
@@ -375,13 +378,14 @@ async function call(name, args, signal, meta) {
     return { status: preview ? 'expired' : 'preview_required' }
   }
 
-  return await callApprovals({ op: 'review', id: args.id, ...reviewCapabilities }, signal, (view, formSignal) => {
-    if (JSON.stringify(view) !== preview.snapshot) {
-      throw diagnosticError('preview_mismatch')
-    }
+  return await callApprovals({ op: 'review', id: args.id, threadId: meta?.threadId, ...reviewCapabilities },
+    signal, (view, formSignal) => {
+      if (JSON.stringify(view) !== preview.snapshot) {
+        throw diagnosticError('preview_mismatch')
+      }
 
-    return prompt(view, formSignal)
-  })
+      return prompt(view, formSignal)
+    })
 }
 
 function validArgument(key, args) {

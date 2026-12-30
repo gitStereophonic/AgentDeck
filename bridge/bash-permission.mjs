@@ -188,7 +188,7 @@ export async function bashPermission(event, call, signal, report) {
   // No command rewriting or persistent permission updates
   const decision = result.status === 'approved'
     ? { behavior: 'allow' }
-    : { behavior: 'deny', message: 'User declined this Bash invocation on ADV' }
+    : { behavior: 'deny', message: 'User declined this Bash invocation through AgentDeck' }
 
   return { hookSpecificOutput: { hookEventName: 'PermissionRequest', decision } }
 }

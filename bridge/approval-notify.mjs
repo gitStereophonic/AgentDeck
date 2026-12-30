@@ -120,6 +120,14 @@ async function originTarget(folder, request, available) {
   return { threadId, cwd: thread.cwd }
 }
 
+export async function verifyBashOrigin(folder, request, threadId) {
+  const config = await destination(folder)
+  const thread = threadInfo(threadId)
+
+  return Boolean(config?.routeToOrigin && thread && await trustedProject(thread.cwd) &&
+    await approvalOrigin(folder, request) === threadId)
+}
+
 export async function notifyCodex(folder, available, request, setRoute) {
   const config = await destination(folder)
 
@@ -140,8 +148,17 @@ export async function notifyCodex(folder, available, request, setRoute) {
     return
   }
 
-  const direct = settings.routeToOrigin && origin && origin.threadId !== settings.threadId &&
+  const bash = request?.proposal?.action === 'bash'
+  const direct = settings.routeToOrigin && origin && (bash || origin.threadId !== settings.threadId) &&
     threadInfo(origin.threadId)?.cwd === origin.cwd
+
+  // A Bash permission is private to the initiating turn, even with a shared inbox configured
+  if (bash && !direct) {
+    record('bash_route', 'no_origin')
+
+    return
+  }
+
   const target = direct ? origin : settings
   let before = threadInfo(target.threadId)
 
