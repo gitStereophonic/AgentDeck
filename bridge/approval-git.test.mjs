@@ -7,7 +7,7 @@ import { dirname, join } from 'node:path'
 import { test } from 'node:test'
 import { approvalQueue } from './approvals.mjs'
 import { bashNotice } from './approval-diagnostics.mjs'
-import { bashPermission, bashRejection } from './bash-permission.mjs'
+import { bashInput, bashPermission, bashRejection } from './bash-permission.mjs'
 import { deviceApproval, fitsDevice } from './device-approvals.mjs'
 import { approvalGit, approvalGitFailure } from './git.mjs'
 
@@ -122,6 +122,11 @@ test('Git approvals in a workspace with nested repositories', async t => {
     })
     queue.summary(0x50000000)
     const call = request => queue.bash(source, request.input, signal)
+
+    for (const suffix of ['&&X=example', '||X=example', '|X=example', ';X+=example', ' $(X=example)']) {
+      const input = { command: 'H=' + head + ' && true' + suffix }
+      assert.equal(await bashRejection(input, repo), 'sensitive_assignment')
+    }
 
     for (const input of [{ command: command.replace(head, '0'.repeat(head.length)) },
       { command: command + '\nX=private-value' }, { command, description: 'token private-value' },
@@ -352,6 +357,9 @@ test('Git approvals in a workspace with nested repositories', async t => {
     ].join('\n')
     const { queue, start, event, signal } = bashFixture(command)
     const notices = []
+    const alternate = command.replace('H=' + head + '; M=' + head, 'BASE_SHA=' + head + ' && SOURCE_SHA=' + head)
+      .replaceAll('$H', '$SOURCE_SHA').replaceAll('$M', '$BASE_SHA')
+    assert.equal(await bashRejection({ command: alternate }, repo), null)
     const report = reason => notices.push(bashNotice(reason))
 
     async function rejected(candidate, reason) {
@@ -460,6 +468,86 @@ test('Git approvals in a workspace with nested repositories', async t => {
     }
 
     git(repo, 'update-ref', 'refs/heads/fixture', head)
+  })
+
+  await t.test('rebase binds literal revisions to the selected worktree and a separate Bash decision', async t => {
+    t.mock.method(console, 'error', () => {})
+    const linked = join(cwd, 'linked')
+    const head = git(repo, 'rev-parse', 'HEAD')
+    const base = git(repo, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.org',
+      'commit-tree', git(repo, 'write-tree'), '-m', 'Rebase fixture')
+    const origin = 'git@github.com:team/example.git'
+    git(repo, 'remote', 'set-url', 'origin', origin)
+    git(repo, 'update-ref', 'refs/heads/linked', base)
+    t.after(() => git(repo, 'update-ref', 'refs/heads/linked', head))
+    const fields = 'state,isDraft,mergeable,mergeStateStatus,headRefOid,baseRefName,baseRefOid,autoMergeRequest'
+    const command = [
+      'cd ' + linked + ' || exit 1',
+      'H=' + head + '; M=' + base,
+      'stop() { echo "STOP, NOT MERGED: $1"; exit 1; }',
+      '[ "$(git symbolic-ref --short HEAD)" = linked ] && [ "$(git rev-parse HEAD)" = $M ] || stop "checkout"',
+      '[ -z "$(git status --porcelain)" ] || stop "not clean"',
+      '[ "$(git rev-parse refs/heads/fixture)" = $H ] || stop "local source"',
+      '[ "$(git remote get-url origin)" = ' + origin + ' ] || stop "remote"',
+      '[ "$(git ls-remote origin refs/heads/linked | cut -f1)" = $M ] || stop "base"',
+      '[ "$(git ls-remote origin refs/heads/fixture | cut -f1)" = $H ] || stop "source"',
+      '[ "$(gh pr view 7 --repo team/example --json ' + fields + " --jq '[." + fields.split(',').join(',.') +
+        "]|map(tostring)|join(\"|\")' 2>/dev/null)\" = \"OPEN|false|MERGEABLE|CLEAN|$H|linked|$M|null\" ] || stop \"state\"",
+      'echo "verified"',
+      'gh pr merge 7 --repo team/example --rebase --match-head-commit ' + head + '; echo "merge exit $?"'
+    ].join('\n')
+    const { queue, start, event, signal } = bashFixture(command)
+    assert.equal(bashInput({ command }, { allowJsonHeader: false }), false)
+    assert.equal(await bashRejection({ command: command.replace(linked, sibling) }, repo), 'worktree_unverified')
+    assert.equal(await bashRejection({ command: command.replace(origin, origin + '.git') }, repo), 'remote_unverified')
+    assert.equal(await bashRejection({ command: command.replace('M=' + base, 'M=' + '0'.repeat(40)) }, repo), 'revision_unverified')
+    assert.equal(await bashRejection({ command: command.replace('verified', 'token example') }, repo), 'sensitive')
+    assert.equal(await bashRejection({ command: command.replace('verified', 'a'.repeat(48)) }, repo), 'sensitive_long_value')
+    const alternate = command.replace('H=' + head + '; M=' + base, 'TARGET_SHA=' + base + '\nHEAD_SHA=' + head)
+      .replace('commit ' + head, 'commit $H').replaceAll('$H', '$HEAD_SHA').replaceAll('$M', '$TARGET_SHA')
+      .replaceAll('--repo', '-R').replaceAll(/ \|\| stop "[\w ]+"/g, ' || exit 1')
+    assert.equal(await bashRejection({ command: alternate }, repo), null)
+
+    for (const candidate of [
+      command.replace(linked, sibling), command.replace(linked, repo), command.replace(linked, linked + '/../linked'),
+      command.replace(origin, origin + '.git'), command.replace('merge 7', 'merge 8'),
+      command.replace('merge 7 --repo team', 'merge 7 --repo other'), command.replace('commit ' + head, 'commit ' + base),
+      command.replace('H=' + head, 'H=' + 'f'.repeat(40)), command.replace('M=' + base, 'M=' + head),
+      command.replace('H=', 'X='), command.replace('; M=', '; S=' + head + '; M='),
+      command.replace('; M=', '; X=private-value; M='), command.replace('M=' + base, 'M=$(printf example)'),
+      command.replace('exit 1; }', 'exit 0; }'), command.replace(' || stop "checkout"', ''),
+      command.replace('= $H ]', '= $M ]'), command.replace('origin refs/heads/fixture', 'origin refs/heads/other'),
+      command.replace('|CLEAN|', '|DIRTY|'), command.replace('|linked|', '|other|'), command.replace('.headRefOid', '.baseRefOid'),
+      command.replace('verified', 'token private-value'), command.replace('verified', 'a'.repeat(48)),
+      command.replace('verified', 'ghp_example'), command.replace('verified', 'X=private-value'),
+      command + '; echo extra', command + '\nY=private-value'
+    ]) {
+      const tool_input = { command: candidate }
+      assert.equal(await bashPermission({ ...event, tool_input }, assert.fail, signal), undefined)
+      assert.equal((await queue.bash({ ...agent, cwd: repo }, tool_input, signal)).status, 'fallback')
+    }
+
+    assert.equal(queue.summary().count, 0)
+    const denied = await start()
+    denied.reply.write('decline', 17)
+    assert.equal((await deviceApproval(queue, denied.reply))[3], 2)
+    assert.equal((await denied.job).hookSpecificOutput.decision.behavior, 'deny')
+    const accepted = await start()
+    assert.equal((await deviceApproval(queue, accepted.reply))[3], 1)
+    assert.deepEqual((await accepted.job).hookSpecificOutput.decision, { behavior: 'allow' })
+    assert.equal((await deviceApproval(queue, accepted.reply))[3], 4)
+    const changed = await start()
+    git(repo, 'remote', 'set-url', 'origin', 'https://github.com/team/example')
+    assert.equal((await deviceApproval(queue, changed.reply))[3], 5)
+    assert.equal(await changed.job, undefined)
+    git(repo, 'remote', 'set-url', 'origin', origin)
+    const stale = await start()
+    git(repo, 'update-ref', 'refs/heads/linked', head)
+    assert.equal((await deviceApproval(queue, stale.reply))[3], 5)
+    assert.equal(await stale.job, undefined)
+    const logs = JSON.stringify(console.error.mock.calls.map(call => call.arguments))
+    assert.doesNotMatch(logs, /private-value|ghp_example|gh pr merge/)
+    assert.equal(logs.includes(head) || logs.includes(base) || logs.includes(linked), false)
   })
 
   await t.test('replacing .git with identical contents invalidates a post during review', async () => {

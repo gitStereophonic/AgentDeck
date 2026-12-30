@@ -37,19 +37,19 @@ export async function matchesCheckoutHead(cwd, revision) {
 }
 
 // Verify literal PR pins locally without contacting the remote or running the proposed shell
-export async function checkedPullRequest(cwd, { root, repo, branch, base, head, target, merge }) {
+export async function checkedPullRequest(cwd, { root, repo, origin, branch, base, head, target, merge }) {
   const session = await locate(cwd)
 
   if (!session) {
     return { reason: 'worktree_unverified' }
   }
 
-  const tree = await requestedTree(cwd, session, merge ? session.root : root)
+  const tree = await requestedTree(cwd, session, root ?? session.root)
   const read = async (...args) => (await git(tree.root, ...args)).trimEnd()
   const remote = await read('remote', 'get-url', '--all', 'origin').catch(() => '')
   const slug = remote.replace(/^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)/i, '')
 
-  if (slug === remote || slug.replace(/\.git$/, '').toLowerCase() !== repo.toLowerCase()) {
+  if ((origin && origin !== remote) || slug === remote || slug.replace(/\.git$/, '').toLowerCase() !== repo.toLowerCase()) {
     return { reason: 'remote_unverified' }
   }
 

@@ -1,21 +1,19 @@
 import { record } from './approval-diagnostics.mjs'
 import { redactCacheText } from './cache-redaction.mjs'
 import { matchesCheckoutHead } from './git.mjs'
-import { parsePullRequest, verifyPullRequest } from './bash-pr.mjs'
+import { parseBashRevisions, verifyPullRequest } from './bash-pr.mjs'
 
 // Reject the whole prompt when hiding part of the command would change its meaning
 const sensitiveWord = /(?:password|passwd|secret|token|authorization|api[-_]?key|private[-_]?key|access[-_]?key|bearer|cookie|credential|\.env\b|\.ssh\/|\.pem\b)/i
 const sensitiveOption = /(?:^|\s)(?:-p|--(?:user|auth|data|key|password))(?:\s|=|$)/
 const credential = /(?:[a-z]+:\/\/[^\s/]*@|-----BEGIN |\b(?:gh[pousr]_|github_pat_|sk-|xox[baprs]-|AKIA)[\w-]+)/i
-const assignment = /(?:^|[\s;])(?:env\s+)?[A-Za-z_]\w*=[^\s]+/
+const assignment = /(?:^|[\s;|&()])(?:env\s+)?[A-Za-z_]\w*\+?=[^\s]+/
 const longValue = /[A-Za-z0-9_+\/-]{48,}/
 
 // Ignore at most one literal argument for the header check only
 const jsonHeader = /(?:^|\s)(?:-H +|--header(?: +|=))(["'])(?:Content-Type|content-type): *application\/json\1(?=\s|$)/
 const headerFlag = /(?:^|[\s;|&()])["']?(?:-H|--header(?=[\s"'=]|$))/
 const codexHeader = /(?:^|\s)(?:-H|--header)(?:\s|=|$)/
-
-const pinnedHead = /^H=([a-f0-9]{40}(?:[a-f0-9]{24})?) +&&[ \n]+(?=\S)/
 
 // Only relax the keyword check inside a single, closed, non-expanding PR body
 function literalPrBody(command) {
@@ -57,7 +55,7 @@ function literalPrBody(command) {
   return !sensitiveWord.test(prose)
 }
 
-function rejection(input, claude, pin, pr) {
+function rejection(input, claude, pins) {
   if (!input || typeof input !== 'object' || Array.isArray(input) ||
       Object.keys(input).some(key => !['command', 'description', 'timeout', 'run_in_background'].includes(key))) {
     return 'invalid_input'
@@ -93,7 +91,7 @@ function rejection(input, claude, pin, pr) {
     return 'header'
   }
 
-  const checked = pr ? pr.scan + '\n' + (description ?? '') : pin ? text.slice(pin[0].length) : text
+  const checked = pins ? pins.scan + '\n' + (description ?? '') : text
 
   if (sensitiveOption.test(text) || sensitiveOption.test(checked) || credential.test(text) ||
       sensitiveWord.test(description ?? '')) {
@@ -122,19 +120,18 @@ export function bashInput(input, { allowJsonHeader = true } = {}) {
 // Check the literal revision locally before sending and again on each Bridge snapshot
 export async function inspectBash(input, cwd) {
   const command = typeof input?.command === 'string' && input.command.length <= 12032 ? input.command : ''
-  const pin = pinnedHead.exec(command)
-  const pr = parsePullRequest(command)
-  const reason = rejection(input, true, pin, pr)
+  const pins = parseBashRevisions(command)
+  const reason = rejection(input, true, pins)
 
   if (reason) {
     return { reason }
   }
 
-  if (pr) {
-    return verifyPullRequest(cwd, pr)
+  if (pins && !pins.single) {
+    return verifyPullRequest(cwd, pins)
   }
 
-  if (pin && !await matchesCheckoutHead(cwd, pin[1]).catch(() => false)) {
+  if (pins && !await matchesCheckoutHead(cwd, pins.head).catch(() => false)) {
     return { reason: 'revision_unverified' }
   }
 
