@@ -74,6 +74,7 @@ function isLiveClaudeAgent({ kind, pid, status }) {
 }
 
 async function listAgents() {
+  const reconcile = approvals?.prompts.beginRead()
   const { stdout } = await run('claude', ['agents', '--json'], { timeout: 4000 })
 
   const agents = JSON.parse(stdout)
@@ -82,7 +83,10 @@ async function listAgents() {
     throw diagnosticError('invalid_list')
   }
 
-  return agents.filter(isLiveClaudeAgent)
+  const live = agents.filter(isLiveClaudeAgent)
+  reconcile?.(live)
+
+  return live
 }
 
 async function claude(lookup = false) {
