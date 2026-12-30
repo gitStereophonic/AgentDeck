@@ -40,6 +40,28 @@ struct Decision {
   Stage intent;
 };
 
+// Only offer Enter for a specific operation that can be checked again after review
+struct ResumePreview {
+  uint32_t generation;
+  Action action;
+
+  const char* operation() const {
+    switch (action) {
+      case Action::BootA: return "Start verified A, then replace B";
+      case Action::BootB: return "Start verified B";
+      case Action::CopyToB: return "Copy verified A over B";
+      case Action::RestoreUtility: return "Restore utility to A";
+      case Action::Complete:
+      case Action::RolledBack: return "Finish recovery record";
+      default: return nullptr;
+    }
+  }
+
+  bool matches(uint32_t revision, Action nextAction) const {
+    return generation && generation == revision && action == nextAction && operation();
+  }
+};
+
 inline Action checkHealth(const Snapshot& now, bool testing) {
   if (now.health == BootHealth::Blocked || now.health == BootHealth::Failed) {
     return Action::Block;

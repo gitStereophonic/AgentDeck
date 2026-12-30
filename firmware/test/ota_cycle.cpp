@@ -1,5 +1,6 @@
 #include <cassert>
 #include <initializer_list>
+#include <cstring>
 #include "../src/ota_cycle.h"
 
 using namespace Ota::Cycle;
@@ -305,7 +306,28 @@ void invariantChecks(Stage stage) {
   }
 }
 
+void resumePreview() {
+  for (auto action : {Action::BootA, Action::CopyToB, Action::BootB, Action::RestoreUtility,
+                      Action::Complete, Action::RolledBack}) {
+    const ResumePreview choice = {3, action};
+    assert(choice.operation() && std::strlen(choice.operation()) <= 38);
+    assert(choice.matches(3, action));
+    assert(!choice.matches(4, action));
+    assert(!choice.matches(3, action == Action::BootB ? Action::BootA : Action::BootB));
+  }
+
+  for (auto action : {Action::Block, Action::WaitHealth, Action::ConfirmRunning, Action::WaitCard,
+                      Action::WriteA, Action::KeepA}) {
+    const ResumePreview blocked = {3, action};
+    assert(!blocked.operation() && !blocked.matches(3, action));
+  }
+
+  const ResumePreview missing = {0, Action::CopyToB};
+  assert(!missing.matches(0, Action::CopyToB));
+}
+
 int main() {
+  resumePreview();
   preflight();
   bootstrap();
   update();

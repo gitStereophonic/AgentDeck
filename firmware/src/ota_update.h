@@ -4,6 +4,7 @@ namespace Ota {
 namespace Cycle {
 enum class Mode { Update, Bootstrap, Resume, ValidateB };
 Mode mode = Mode::Update;
+ResumePreview preview = {};
 Record record;
 Journal journal;
 bool resumeDue = true;
@@ -367,7 +368,9 @@ const char* copyToB() {
   const Manifest& candidate = record.images.candidate;
   writer.prepare(candidate);
   writer.flash.dest = report.b;
-  show(Checking);
+  progress = 0;
+  show(CopyingB);
+  uint32_t last = millis();
 
   for (uint32_t pos = 0; pos < candidate.size(); pos += blockSize) {
     const size_t n = min(size_t(candidate.size() - pos), blockSize);
@@ -376,6 +379,13 @@ const char* copyToB() {
       writer.cancel();
 
       return "B write failed - keep A";
+    }
+
+    progress = writer.offset * 100 / candidate.size();
+
+    if (millis() - last >= 120) {
+      last = millis();
+      ::draw();
     }
 
     delay(1);
@@ -390,6 +400,10 @@ const char* resume(bool retry = false) {
   }
 
   auto decision = decide(true, retry);
+
+  if (retry && !preview.matches(record.generation, decision.action)) {
+    return "Recovery changed - reopen OTA";
+  }
 
   if (decision.action == Action::BootA || decision.action == Action::BootB) {
     return retry ? selectBoot(decision.action, true) : "Verified - U to resume";
@@ -414,7 +428,7 @@ const char* resume(bool retry = false) {
 
     writer.prepare(record.images.original);
     writer.flash.dest = report.a;
-    show(Checking);
+    show(ReturningUtility);
 
     if (cardCopy(writeChunk) != Copy::Verified || !writer.finish()) {
       writer.cancel();
@@ -456,6 +470,9 @@ void service() {
     return;
   }
 
+  archiveAllowed = awaitingHealth = false;
+  mode = Mode::Resume;
+
   if (status == Status::Damaged) {
     message = "OTA journal damaged";
   } else {
@@ -489,11 +506,30 @@ bool reviewing() {
   const Status status = reload();
 
   if (status == Status::Damaged || health.phase != BootHealth::Passed) {
+    awaitingHealth = status != Status::Damaged;
     message = status == Status::Damaged ? "OTA journal damaged" : "Finish self-test first";
   } else if (status == Status::Active) {
     mode = Mode::Resume;
+    resumeDue = false;
     wanted = record.images.candidate.version();
-    page = Review;
+    show(Checking);
+    preview = {record.generation, scan() ? decide(true, true).action : Action::Block};
+
+    if (preview.action == Action::WaitCard) {
+      message = "Insert same card - reopen OTA";
+    } else if (preview.action == Action::KeepA) {
+      message = "B failed - keep A";
+    } else if (!preview.operation()) {
+      message = "Check slots and original card";
+    } else {
+      page = Review;
+
+      return true;
+    }
+
+    page = Result;
+  } else if (!report.recorded) {
+    message = "No boot record - D for details";
   } else if (!fromA && report.imageState == ESP_OTA_IMG_UNDEFINED) {
     mode = Mode::ValidateB;
     wanted = otaVersion;
@@ -502,10 +538,16 @@ bool reviewing() {
     mode = Mode::Bootstrap;
     wanted = otaVersion;
     review(nullptr);
-  } else if (available()) {
-    review(nullptr);
+  } else if (report.imageState != ESP_OTA_IMG_VALID) {
+    message = "Check boot state - D for details";
   } else {
-    return false;
+    archiveAllowed = true;
+
+    if (!available()) {
+      return false;
+    }
+
+    review(nullptr);
   }
 
   return true;
@@ -521,7 +563,7 @@ const char* start(const RestoreBuild* restore) {
   if (mode == Mode::ValidateB) {
     Manifest running;
 
-    if (reload() != Status::Idle || !scan() || report.running != report.b ||
+    if (reload() != Status::Idle || !scan() || !report.recorded || report.running != report.b ||
         report.imageState != ESP_OTA_IMG_UNDEFINED || !describe(running, otaVersion) ||
         !b.matches(running) || esp_ota_mark_app_valid_cancel_rollback() != ESP_OK ||
         stateOf(report.b) != State::Valid) {

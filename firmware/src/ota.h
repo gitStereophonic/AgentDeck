@@ -15,11 +15,14 @@ extern "C" bool verifyRollbackLater() {
 }
 
 namespace Ota {
-enum Page { Closed, Review, LoadingArchive, Archive, ConfirmRestore, Connecting, Writing, Checking, Reboot, Result };
+enum Page {
+  Closed, Review, LoadingArchive, Archive, ConfirmRestore, Connecting, Writing, Checking,
+  CopyingB, ReturningUtility, Reboot, Result
+};
 Page page = Closed;
 uint32_t wanted, progress;
 const char* message = "";
-bool fromA, details;
+bool fromA, details, archiveAllowed, awaitingHealth;
 constexpr size_t slotSize = 0x180000;
 constexpr size_t blockSize = 4096;
 uint8_t frame[blockSize + 28], block[blockSize];
@@ -51,6 +54,7 @@ constexpr Expected expected[] = {
 struct Report {
   const esp_partition_t *a, *b, *running, *boot, *dest;
   uint8_t slots;
+  bool recorded;
   const char *issue, *state;
   esp_ota_img_states_t imageState;
   char reason[32];
@@ -155,6 +159,7 @@ const char* stateName() {
     return "Read error";
   }
 
+  report.recorded = true;
   report.imageState = state;
 
   switch (state) {
@@ -292,6 +297,7 @@ bool available() {
 void open() {
   page = Result;
   details = false;
+  archiveAllowed = awaitingHealth = false;
   wanted = offeredVersion;
   inspect();
 
@@ -416,7 +422,7 @@ void key(bool back, bool enter) {
     return;
   }
 
-  if (refresh && Cycle::mode == Cycle::Mode::Update && (page == Review || page == Result || page == Archive)) {
+  if (refresh && archiveAllowed && (page == Review || page == Result || page == Archive)) {
     loadArchive(0);
 
     return;
@@ -485,6 +491,7 @@ void key(bool back, bool enter) {
   }
 
   show(Connecting);
+  archiveAllowed = false;
   message = Cycle::start(restoring ? &catalog.current() : nullptr);
   page = Result;
 }
@@ -537,84 +544,6 @@ void drawReport() {
   text("R refresh   D / Esc back", 120, 121, 0xb59c);
 }
 
-void drawArchive() {
-  const bool confirm = page == ConfirmRestore;
-  const RestoreBuild& row = catalog.current();
-  const uint16_t panel = confirm ? 0x8800 : 0x2148;
-  char hash[13];
-
-  for (int i = 0; i < 6; i++) {
-    snprintf(hash + 2 * i, 3, "%02x", unsigned(row.hash[i]));
-  }
-
-  box(0, 16, 240, 16, panel);
-  text(confirm ? String("RESTORE OLDER FIRMWARE?") :
-       String("OTA ARCHIVE   ") + (catalog.selected + 1) + "/" + catalog.total, 120, 20, TFT_WHITE);
-  text(versionLabel(otaVersion) + (fromA ? " A  ->  " : " B  ->  ") +
-       versionLabel(row.version) + (fromA ? " B" : " A"), 120, 39, TFT_WHITE);
-  text(String("Tested   ") + row.date + "   " + ((row.size + 1023) / 1024) + " KiB", 120, 55, 0x77d8);
-  text(String("SHA256   ") + hash, 120, 70, 0xb59c);
-
-  if (confirm) {
-    const uint32_t elapsed = millis() - catalog.opened;
-    const uint32_t seconds = elapsed >= RestoreCatalog::confirmMs ? 0 : (RestoreCatalog::confirmMs - elapsed + 999) / 1000;
-    text(String("Overwrite slot ") + (fromA ? "B" : "A") + "   " + seconds + " s", 120, 92, TFT_YELLOW);
-  } else {
-    text("Up/Down select    R reload", 120, 92, 0x67df);
-  }
-
-  box(0, 115, 240, 20, panel);
-  text(confirm ? "Y restore    Esc cancel" : "Enter review    Esc back", 120, 121, TFT_WHITE);
 }
 
-void render() {
-  if (details) {
-    drawReport();
-    return;
-  }
-
-  if (page == Archive || page == ConfirmRestore) {
-    drawArchive();
-
-    return;
-  }
-
-  if (page == LoadingArchive) {
-    text("Checking OTA archive...", 120, 63, 0x67df);
-
-    return;
-  }
-
-  const uint16_t accent = page == Result ? TFT_WHITE : TFT_YELLOW;
-  text("AGENTDECK  OTA", 120, 24, 0x67df);
-  String versions = versionLabel(otaVersion);
-
-  if (page != Result) {
-    versions += fromA ? " A  ->  " : " B  ->  ";
-    versions += versionLabel(wanted) + (fromA ? " B" : " A");
-  }
-
-  text(versions, 120, 42, TFT_WHITE);
-  const char* label = page == Review ? "UPDATE AVAILABLE" : page == Connecting ? "Connecting..." :
-                      page == Checking ? "Verifying flash..." : page == Reboot ? "Verified - rebooting" :
-                      page == Writing ? "Downloading" : message;
-  text(label, 120, 63, accent);
-
-  const bool ready = health.phase == BootHealth::Passed;
-
-  if (page == Writing) {
-    box(20, 80, 200, 6, 0x31cb);
-    box(20, 80, 2 * progress, 6, 0x67df);
-    text(String(progress) + "%", 120, 93, TFT_WHITE);
-  } else if (!ready && (page == Review || page == Result)) {
-    text(healthLabel(), 120, 85, TFT_YELLOW);
-  } else if (page == Review) {
-    text("Keep power on", 120, 85, TFT_WHITE);
-  }
-
-  const char* hint = page == Review && ready ? "Enter install  R archive  D info  Esc" :
-                     page == Result || page == Review ? "R archive   D details   Esc back" :
-                     page == Writing ? "Esc cancel" : "Keep power on";
-  text(hint, 120, 119, 0xb59c);
-}
-}
+#include "ota_view.h"
