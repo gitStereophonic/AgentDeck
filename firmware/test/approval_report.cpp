@@ -47,7 +47,10 @@ int main() {
   item[0] = scratchAction;
   assert(Report::valid(data, size, true));
   assert(Report::read(item).action == scratchAction);
-  invalid(4, scratchAction + 1);
+  item[0] = toolAction;
+  assert(Report::valid(data, size, true));
+  assert(Report::read(item).action == toolAction);
+  invalid(4, toolAction + 1);
   invalid(5, 11);
   invalid(5, 3);
   invalid(7, 8);

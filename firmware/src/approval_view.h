@@ -7,9 +7,9 @@ namespace Reviews {
 enum Page { Closed, Loading, List, Reading, Confirm, Result, Outcome, History, Detail };
 Page page = Closed;
 Inbox::Transfer job;
-constexpr uint8_t testAction = 5, deleteAction = 6, fullAction = 7, bashAction = 8, codexAction = 9;
+constexpr uint8_t testAction = 5, deleteAction = 6, fullAction = 7, codexAction = 9;
 const char* actions[] = {"", "commit", "push", "merge", "post", "test", "delete", "approve full",
-                         "bash", "codex", "approve focused", "scratch"};
+                         "bash", "codex", "approve focused", "scratch", "tool"};
 const char* results[] = {"Unknown", "Approved", "Declined", "Test only", "Expired", "Stale", "Cancelled",
                          "Waiting", "Checking", "Mac route", "Back to app"};
 const char* notice;
@@ -24,7 +24,7 @@ int historyCursor;
 char label[33];
 bool displayed;
 bool readFull, canApprove;
-BashPart chunk;
+PreviewPart chunk;
 enum Arrival { Brief, FirstLine, LastLine };
 Arrival arrival;
 bool blocked;
@@ -40,8 +40,8 @@ struct LastDecision {
   Report report;
 } last;
 
-bool isCommand() {
-  return action == bashAction || action == codexAction;
+bool isInvocation(uint8_t code) {
+  return code == bashAction || code == codexAction || code == toolAction;
 }
 
 bool online() {
@@ -85,7 +85,7 @@ void fetch(uint8_t op, const uint8_t* id = nullptr, const char* decision = nullp
   job.historyList = op == Inbox::reportOp && !id;
 
   if (job.historyList) {
-    job.request[1] = 2;
+    job.request[1] = 3;
   } else if (op == Inbox::reviewsOp) {
     job.request[1] = Inbox::reviewsVersion;
     listRevision = Alerts::approvals.revision;
@@ -100,7 +100,7 @@ void fetch(uint8_t op, const uint8_t* id = nullptr, const char* decision = nullp
       previewRef = Report::reference(id);
       chunk = {};
       arrival = Brief;
-    } else if (op == Inbox::bashPageOp) {
+    } else if (op == Inbox::previewPageOp) {
       job.request[17] = index & 255;
       job.request[18] = index >> 8;
     }
@@ -166,9 +166,9 @@ void lowercase(uint8_t c, int x, int y, uint16_t color) {
 }
 
 // Values are JSON strings. Only a physical line boundary starts a new field
-bool findCommand(const uint8_t* body) {
-  constexpr char prefix[] = "command \"";
-  const int width = sizeof(prefix) - 1;
+bool findInvocation(const uint8_t* body) {
+  const char* prefix = action == toolAction ? "tool \"" : "command \"";
+  const int width = strlen(prefix);
   commandStart = commandEnd = -1;
 
   for (int pos = 0; pos + width < length; pos++) {
@@ -253,7 +253,8 @@ struct Summary {
     const int size = clipped ? limit - 3 : end - start;
     const int offset = clipped && tail ? end - size : start;
     const int chars = clipped ? limit : size;
-    const uint16_t ink = !strcmp(name, "command") || action == deleteAction ? TFT_YELLOW : TFT_WHITE;
+    const uint16_t ink = !strcmp(name, "command") || !strcmp(name, "tool") || action == deleteAction ?
+      TFT_YELLOW : TFT_WHITE;
 
     for (int i = 0; i < width; i++) {
       glyph(name[i], 6 + i * 6, 36 + line * 10, accent);
@@ -273,6 +274,19 @@ struct Summary {
   }
 
   void draw() {
+    if (action == toolAction) {
+      const bool named = field("tool", 2);
+      field("agentId");
+      field("mcpServer", 2);
+      const bool identified = named && !shortened;
+      field("session");
+      field("cwd", 1, true);
+      const bool input = field("input", 8);
+      canApprove = readFull || (identified && input);
+
+      return;
+    }
+
     field("session");
 
     if (action == scratchAction) {
@@ -327,7 +341,7 @@ int layout(int pos, bool draw) {
   for (int line = 0; line < 8 && pos < length; line++) {
     const int y = 36 + line * 10;
     const bool field = pos ? body[pos - 1] == '\n' : !chunk.index;
-    const bool command = isCommand() && pos >= commandStart && pos < commandEnd;
+    const bool command = isInvocation(action) && pos >= commandStart && pos < commandEnd;
     bool key = field;
 
     if (draw && (field || command)) {
@@ -465,7 +479,7 @@ void update() {
     for (int i = 0; i < nextCount; i++) {
       const int code = data[20 + 49 * i];
 
-      if (code < 1 || code > scratchAction) {
+      if (code < 1 || code > toolAction) {
         listFailure("Invalid action");
 
         return;
@@ -487,19 +501,19 @@ void update() {
     return;
   }
 
-  const bool next = op == Inbox::bashPageOp;
-  const bool paged = action == bashAction && data[3] == 0x88;
+  const bool next = op == Inbox::previewPageOp;
+  const bool paged = (action == bashAction || action == toolAction) && data[3] == (0x80 | action);
   length = job.size - (paged ? 29 : 21);
 
   if (length <= 0 || (!paged && (next || data[3] != action)) || !data[20]) {
-    finish(action == bashAction ? "Unavailable - check Mac" : "Unavailable - check Desktop");
+    finish(action == bashAction || action == toolAction ? "Unavailable - check Mac" : "Unavailable - check Desktop");
 
     return;
   }
 
   if (paged) {
-    if (!chunk.accept(data, job.size, job.request, next)) {
-      finish("Invalid Bash part");
+    if (!chunk.accept(data, job.size, job.request, next, action)) {
+      finish("Invalid preview part");
 
       return;
     }
@@ -507,8 +521,8 @@ void update() {
     commandStart = chunk.first;
     commandEnd = chunk.end;
     memmove(job.data.get() + 21, data + 29, length);
-  } else if (isCommand() && !findCommand(data + 21)) {
-    finish("Invalid command preview");
+  } else if (isInvocation(action) && !findInvocation(data + 21)) {
+    finish("Invalid preview");
 
     return;
   }
@@ -529,7 +543,7 @@ void update() {
 
   for (int pos = 0; pos < length; pos = layout(pos, false)) {
     if (pages >= int(sizeof(offsets) / sizeof(offsets[0]))) {
-      finish(action == bashAction ? "Too long - check Claude" : "Too long - use Desktop");
+      finish(action == bashAction || action == toolAction ? "Too long - check Claude" : "Too long - use Desktop");
 
       return;
     }
@@ -540,7 +554,7 @@ void update() {
   part = arrival == LastLine ? pages - 1 : 0;
   page = arrival == Brief ? Confirm : Reading;
   blocked = false;
-  canApprove = action != codexAction && action != focusedAction && action != scratchAction;
+  canApprove = action != codexAction && action != focusedAction && action != scratchAction && action != toolAction;
 
   if (!next) {
     readFull = false;
@@ -552,7 +566,7 @@ void update() {
 void loadPart(int index, Arrival target) {
   if (online() && index >= 0 && index < chunk.count) {
     arrival = target;
-    fetch(Inbox::bashPageOp, job.data.get() + 4, nullptr, index);
+    fetch(Inbox::previewPageOp, job.data.get() + 4, nullptr, index);
   }
 }
 
@@ -715,7 +729,7 @@ const char* resultName(uint8_t code, uint8_t status) {
     return "Approved - verify before use";
   }
 
-  if (status == 1 && (code == bashAction || code == codexAction)) {
+  if (status == 1 && isInvocation(code)) {
     return "Allowed once";
   }
 
@@ -799,7 +813,7 @@ void draw() {
   if (page == Reading || page == Confirm) {
     const bool connected = online();
     const int seconds = max(0, int32_t(deadline - millis()) / 1000);
-    text(chunk.count > 1 ? String("Bash ") + (chunk.index + 1) + "/" + chunk.count :
+    text(chunk.count > 1 ? String(action == toolAction ? "Tool " : "Bash ") + (chunk.index + 1) + "/" + chunk.count :
          action == scratchAction ? String("Delete scratch") :
          action == codexAction ? String("Codex / run") : action == focusedAction ?
          String("approve focused") : String("Claude / ") + actions[action], 65, 20, TFT_WHITE);
@@ -809,7 +823,9 @@ void draw() {
       text(String(part + 1) + "/" + pages, 161, 20, TFT_WHITE);
       layout(offsets[part], true);
 
-      if (part + 1 == pages && chunk.index + 1 == chunk.count) {
+      if (action == toolAction) {
+        readFull = chunk.seen(part, pages);
+      } else if (part + 1 == pages && chunk.index + 1 == chunk.count) {
         readFull = true;
       }
 
@@ -831,7 +847,7 @@ void draw() {
       if (canApprove) {
         const bool deleting = action == deleteAction || action == scratchAction;
         box(0, 117, 80, 18, deleting ? 0x98c0 : 0x036b);
-        text(isCommand() ? "Y run once" : deleting ? "Y delete" :
+        text(isInvocation(action) ? "Y run once" : deleting ? "Y delete" :
              action == testAction ? "Y test" : action == focusedAction ? "Y focused" : "Y approve", 40, 122, TFT_WHITE);
       } else {
         text(blocked ? "Blocked" : "Read first", 40, 122, TFT_YELLOW);
@@ -895,9 +911,9 @@ void draw() {
       box(2, y - 3, 236, 14, 0x21ec);
     }
 
-    const bool wide = row[16] == fullAction || row[16] == focusedAction || row[16] == scratchAction;
+    const bool wide = row[16] == fullAction || row[16] == focusedAction || row[16] == scratchAction || row[16] == toolAction;
     const bool codex = row[16] == codexAction;
-    text(codex ? "Codex" : row[16] == scratchAction ? "Delete scratch" : actions[row[16]],
+    text(codex ? "Codex" : row[16] == toolAction ? "Claude tool" : row[16] == scratchAction ? "Delete scratch" : actions[row[16]],
          wide ? 50 : 29, y, codex ? accent : TFT_YELLOW);
     caption(name, wide ? 168 : 146, y, wide ? 22 : 29, i == cursor ? tick / 2 : 0, TFT_WHITE);
   }

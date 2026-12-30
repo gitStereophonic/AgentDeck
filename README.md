@@ -80,14 +80,14 @@ With a microSD card, you can record while offline. After reconnection, review th
 
 These features need explicit integration with each client. The full configuration examples below are in the Russian guide
 
-- **Claude Code** — configure the [question hook](README.ru.md#вопросы-с-вариантами-ответа) and [approval MCP server](README.ru.md#подтверждения-claude-code-в-codex-desktop). [Bash permissions](README.ru.md#разовые-разрешения-bash) are a separate decision
+- **Claude Code** — configure the [question hook](README.ru.md#вопросы-с-вариантами-ответа) and [approval MCP server](README.ru.md#подтверждения-claude-code-в-codex-desktop). [Native tool permissions](README.ru.md#разовые-разрешения-инструментов-claude-code) require a separate decision
 - **Codex Desktop** — configure the MCP server for a trusted project. Use `ask` for choices and [`confirm_command`](README.ru.md#разовый-запуск-команды-codex-через-fna) for one exact command. Existing native prompts stay in the client
 
 Check the session, working directory and proposed action before answering. A choice in **Fn+Q** never approves an action. For Claude MCP approvals, the bridge routes a request to one screen at a time. If the ADV disconnects before you answer, check the Mac for the same request. The original four-minute deadline still applies
 
-Claude Bash permission prompts have a separate two-minute deadline. They go to **Fn+A** first. Without a compatible ADV, only the verified originating Codex chat can review the request. Otherwise Claude Code handles it locally. The human review form and device can display sensitive arguments in full. Keep secrets out of commands and descriptions. For Bash only, show the session, directory and action in chat before opening the form
+Claude Code sends native Bash, file, web and MCP tool prompts through the `PermissionRequest` hook. Each prompt has a two-minute deadline. They go to **Fn+A** first. Without a compatible ADV, only the verified originating Codex chat can review the request. Otherwise Claude Code handles it locally. The human review form and device can display sensitive arguments in full. Keep secrets out of tool inputs. For native permissions, show only the session, directory and tool in chat before opening the form. Explicit Git and publication requests still require a full preview
 
-Update both Mac services before installing v1.23 and reconnect the Codex MCP server. Large Bash previews load one part at a time. Try **Fn+A Bash · демо** in the offline simulator. Press **Enter** to read, **← / →** for pages, **↑ / ↓** for parts and **Del** to return to the summary
+Update both Mac services, install v1.24 and reconnect the Codex MCP server. To opt in, change the existing AgentDeck `PermissionRequest` matcher from `Bash` to `*` and keep your `PreToolUse` hooks. The same hook handles Bash and other tools. Large previews load one part at a time. Try **Fn+A Claude tool · демо** or **Fn+A Bash · демо** in the offline simulator. Press **Enter** to read, **← / →** for pages, **↑ / ↓** for parts and **Del** to return to the summary
 
 For `approve focused`, read through the last page and return to **Brief** to allow one additional focused review of the displayed changes
 

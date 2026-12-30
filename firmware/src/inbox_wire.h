@@ -7,8 +7,8 @@ namespace Inbox {
 constexpr uint8_t listOp = 16, bodyOp = 10, cacheOp = 18;
 constexpr uint8_t reviewsOp = 20, previewOp = 21, answerOp = 22;
 constexpr uint8_t questionOp = 23, choicesOp = 24, handoffOp = 25;
-constexpr uint8_t questionCheckOp = 28, reportOp = 31, bashPageOp = 35;
-constexpr uint8_t reviewsVersion = 7;
+constexpr uint8_t questionCheckOp = 28, reportOp = 31, previewPageOp = 35;
+constexpr uint8_t reviewsVersion = 8;
 constexpr int cacheBytes = 4096;
 constexpr int maxRows = 20, maxBody = 12032;
 
@@ -45,7 +45,7 @@ struct Transfer {
     const uint8_t op = request[0];
     const bool ticketOnly = op == previewOp || op == handoffOp || op == reportOp || op == questionCheckOp;
     const int requestSize = op == reviewsOp || (op == reportOp && historyList) ? 2 : ticketOnly ? 17 :
-                            op == bashPageOp ? 19 : op == choicesOp ? 21 : op == answerOp ? 24 :
+                            op == previewPageOp ? 19 : op == choicesOp ? 21 : op == answerOp ? 24 :
                             cache ? 11 : list || op == questionOp ? 10 : 13;
 
     if (!DeckWire::challenge(client, aad, 5000) ||
@@ -211,7 +211,7 @@ struct Transfer {
     const uint8_t op = request[0];
 
     if (op == reviewsOp || op == previewOp || op == questionOp || op == questionCheckOp ||
-        op == reportOp || op == bashPageOp || op == listOp || op == bodyOp) {
+        op == reportOp || op == previewPageOp || op == listOp || op == bodyOp) {
       waitingRead = this;
       waitStarted = millis();
       nextTry = waitStarted + 150;
