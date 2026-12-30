@@ -1,6 +1,14 @@
 import { callApprovals } from './approval-channel.mjs'
-import { diagnostic, record } from './approval-diagnostics.mjs'
+import { bashNotice, diagnostic, record } from './approval-diagnostics.mjs'
 import { bashPermission } from './bash-permission.mjs'
+
+async function report(reason) {
+  const notice = bashNotice(reason)
+
+  if (notice) {
+    await callApprovals(notice, AbortSignal.timeout(1000)).catch(() => record('bash_notice', 'unavailable'))
+  }
+}
 
 async function run() {
   let data = ''
@@ -9,11 +17,13 @@ async function run() {
     data += chunk
 
     if (data.length > 128 * 1024) {
-      return record('bash_hook', 'input_too_large')
+      record('bash_hook', 'input_too_large')
+
+      return report('input_too_large')
     }
   }
 
-  const output = await bashPermission(JSON.parse(data), callApprovals, AbortSignal.timeout(135_000))
+  const output = await bashPermission(JSON.parse(data), callApprovals, AbortSignal.timeout(135_000), report)
 
   if (output) {
     process.stdout.write(JSON.stringify(output) + '\n')

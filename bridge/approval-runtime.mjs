@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { parentPort, workerData } from 'node:worker_threads'
 import { callApprovals } from './approval-channel.mjs'
 import { codexInput } from './approvals.mjs'
+import { validFocus } from './git.mjs'
 import { projectTrust } from './approval-trust.mjs'
 import { validQuestions } from './questions.mjs'
 import { diagnostic, diagnosticError, record, step, traceApproval } from './approval-diagnostics.mjs'
@@ -24,6 +25,7 @@ function tool(name, description, properties, required, readOnlyHint = false) {
 }
 
 const idField = { id: { type: 'string', description: 'Exact pending request UUID' } }
+const reviewCapabilities = { actionsVersion: 2, focusedReview: true }
 export const tools = role === 'claude' ? [
   tool('request', 'Request one human decision in Codex Desktop or on the paired ADV when enabled by the user. ' +
     'Pass worktree to select a registered checkout of the session repository, or an explicit standalone ' +
@@ -36,19 +38,26 @@ export const tools = role === 'claude' ? [
     'For delete, show the exact inventory first. No wildcards, no bypassing cleanup or project rules. ' +
     'Use approve full only after the review helper returned BLOCKED for a full review of this task and base. ' +
     'One extra full run only, never a focused or architecture review. Recheck scope before acting. ' +
+    'For one additional blocked focused code check use approve focused, even if charged to the full budget. ' +
+    'Supply the exact ancestor commit ID or origin/<branch> with explicit changed files in paths. ' +
+    'Use only that base, task, HEAD and those --path arguments. This never counts as a full review. ' +
     'On failure report status and reason. Never retry automatically. ' +
     'Wait for approved. All other results grant nothing. Never override local instructions or a tool prompt. ' +
     'Show the user the exact proposal first. For a channel test send exactly {"action":"test"}. ' +
     'Omit text, target and worktree entirely for test. Test never grants approval.', {
-    action: { type: 'string', enum: ['test', 'commit', 'push', 'merge', 'post', 'delete', 'approve full'] },
+    action: { type: 'string', enum: ['test', 'commit', 'push', 'merge', 'post', 'delete', 'approve full', 'approve focused'] },
+    paths: { type: 'array', minItems: 1, maxItems: 64, uniqueItems: true,
+      items: { type: 'string', maxLength: 512 },
+      description: 'Only for approve focused. Exact changed files relative to checkout root, no directories or patterns' },
     worktree: { type: 'string', description: 'Canonical absolute checkout root for Git actions, post and deletion. ' +
       'Inside Git use only a registered worktree of that repository. Outside Git specify the exact root ' +
       'of a descendant checkout with its own .git directory. No symlinks or intervening repositories' },
     target: { type: 'string', description: 'Push remote name, full merge source ref, exact post destination and operation, ' +
-      'delete kind (paths, branch, remote-branch), or origin/<branch> for approve full' },
+      'delete kind (paths, branch, remote-branch), origin/<branch> for approve full, ' +
+      'or full commit ID or origin/<branch> with paths for approve focused' },
     text: { type: 'string', description: 'Exact commit or merge message, complete verbatim post, newline-separated ' +
       'absolute paths under the selected root, one refs/heads/name or refs/remotes/remote/name for deletion, ' +
-      'or STATUS: BLOCKED followed by a newline and only the first complete full review budget sentence' }
+      'or STATUS: BLOCKED followed by a newline and only the first complete review budget sentence, including any focused qualifier' }
   }, ['action'])
 ] : [
   tool('confirm_command', 'Ask the human on ADV (Fn+A) about one exact Codex shell command in this turn. ' +
@@ -136,6 +145,11 @@ function question(view) {
           'Сверь HEAD на сервере перед удалением. Bridge проверил локальную копию ссылки')
       }
     }
+  } else if (action === 'approve focused') {
+    lines.push('Одна дополнительная точечная проверка Codex. Полное ревью не разрешено',
+      'Задача ' + JSON.stringify(checkout.task), 'Цель ' + JSON.stringify(target) + ' · ' + checkout.base,
+      'Общая база ' + checkout.mergeBase, view.paths ? 'Файлы для --path ' + JSON.stringify(view.paths) :
+        'Все изменения после указанного коммита', 'Причина ограничения со слов Claude')
   } else if (action === 'approve full') {
     lines.push('Одно дополнительное полное ревью Codex', 'Задача ' + JSON.stringify(checkout.task),
       'Цель ' + JSON.stringify(target) + ' · ' + checkout.base, 'Причина ограничения со слов Claude')
@@ -275,7 +289,7 @@ async function call(name, args, signal, meta) {
 
   if (name === 'pending') {
     const threadId = typeof meta?.threadId === 'string' ? meta.threadId : undefined
-    const list = await callApprovals({ op: 'list', id: args.id, threadId, actionsVersion: 2, noticeStatus: true }, signal)
+    const list = await callApprovals({ op: 'list', id: args.id, threadId, ...reviewCapabilities, noticeStatus: true }, signal)
 
     // A list without an ID omits full proposals, even while previews are valid
     for (const [key, preview] of previews) {
@@ -320,13 +334,25 @@ async function call(name, args, signal, meta) {
     return { status: preview ? 'expired' : 'preview_required' }
   }
 
-  return await callApprovals({ op: 'review', id: args.id, actionsVersion: 2 }, signal, (view, formSignal) => {
+  return await callApprovals({ op: 'review', id: args.id, ...reviewCapabilities }, signal, (view, formSignal) => {
     if (JSON.stringify(view) !== preview.snapshot) {
       throw diagnosticError('preview_mismatch')
     }
 
     return prompt(view, formSignal)
   })
+}
+
+function validArgument(key, args) {
+  if (key === 'questions') {
+    return validQuestions(args.questions)
+  }
+
+  if (key === 'paths') {
+    return args.action === 'approve focused' && Array.isArray(args.paths) && validFocus(args.target, args.paths)
+  }
+
+  return typeof args[key] === 'string'
 }
 
 async function handle({ id, method, params, result, error }) {
@@ -370,8 +396,7 @@ async function handle({ id, method, params, result, error }) {
 
   if (!ready || method !== 'tools/call' || !schema || calls.has(id) ||
       !schema.required.every(key => Object.hasOwn(args, key)) ||
-      !Object.keys(args).every(key => Object.hasOwn(schema.properties, key) &&
-        (key === 'questions' ? validQuestions(args[key]) : typeof args[key] === 'string'))) {
+      !Object.keys(args).every(key => Object.hasOwn(schema.properties, key) && validArgument(key, args))) {
     if (method === 'tools/call' && params?.name === 'ask') {
       record('question_rejected', 'invalid_call')
     }

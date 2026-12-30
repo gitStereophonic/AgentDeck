@@ -1,14 +1,16 @@
 #pragma once
 
+#include "approval_report.h"
+
 namespace Reviews {
-enum Page { Closed, Loading, List, Reading, Confirm, Result, Outcome };
+enum Page { Closed, Loading, List, Reading, Confirm, Result, Outcome, History, Detail };
 Page page = Closed;
 Inbox::Transfer job;
 constexpr uint8_t testAction = 5, deleteAction = 6, fullAction = 7, bashAction = 8, codexAction = 9;
-const char* actions[] = {"", "commit", "push", "merge", "post", "test", "delete", "approve full", "bash", "codex"};
-const char* results[] = {"Unknown - check Mac", "Approved", "Declined", "Test only",
-                         "Expired or already answered", "Scope changed", "Cancelled",
-                         "Still waiting for a decision", "Checking scope..."};
+const char* actions[] = {"", "commit", "push", "merge", "post", "test", "delete", "approve full",
+                         "bash", "codex", "approve focused"};
+const char* results[] = {"Unknown", "Approved", "Declined", "Test only", "Expired", "Stale", "Cancelled",
+                         "Waiting", "Checking", "Mac route", "Back to app"};
 const char* notice;
 constexpr uint16_t accent = 0x67df, muted = 0xb59c;
 uint32_t started, deadline;
@@ -16,6 +18,8 @@ int count, cursor, length, part, pages;
 int commandStart, commandEnd;
 uint16_t offsets[96];
 uint8_t action;
+uint32_t previewRef;
+int historyCursor;
 char label[33];
 bool displayed;
 bool readFull, canApprove;
@@ -24,10 +28,11 @@ std::unique_ptr<uint8_t[]> previousList;
 bool refreshFailed;
 
 struct LastDecision {
-  uint32_t started;
-  uint8_t ticket[16], action;
+  uint32_t started, ref;
+  uint8_t ticket[16], action, reply;
   char label[33];
-  bool checkOnce;
+  bool yes, checkOnce;
+  Report report;
 } last;
 
 bool isCommand() {
@@ -72,8 +77,11 @@ void fetch(uint8_t op, const uint8_t* id = nullptr, const char* decision = nullp
 
   memset(job.request, 0, sizeof(job.request));
   job.request[0] = op;
+  job.historyList = op == Inbox::reportOp && !id;
 
-  if (op == Inbox::reviewsOp) {
+  if (job.historyList) {
+    job.request[1] = 1;
+  } else if (op == Inbox::reviewsOp) {
     job.request[1] = Inbox::reviewsVersion;
     listRevision = Alerts::approvals.revision;
 
@@ -82,6 +90,10 @@ void fetch(uint8_t op, const uint8_t* id = nullptr, const char* decision = nullp
     }
   } else if (id) {
     memcpy(job.request + 1, id, 16);
+
+    if (op == Inbox::previewOp) {
+      previewRef = Report::reference(id);
+    }
   }
 
   if (decision) {
@@ -98,13 +110,19 @@ void fetch(uint8_t op, const uint8_t* id = nullptr, const char* decision = nullp
   page = Loading;
 
   if (!job.launch()) {
-    listFailure("Cannot start transfer");
+    if (op == Inbox::answerOp) {
+      finish("Not sent - open request again");
+    } else {
+      listFailure("Cannot start transfer");
+    }
   } else if (op == Inbox::answerOp) {
+    last = {};
     last.started = started;
+    last.ref = previewRef;
     last.action = action;
+    last.yes = strcmp(decision, "decline") != 0;
     memcpy(last.label, label, sizeof(label));
     memcpy(last.ticket, job.request + 1, sizeof(last.ticket));
-    last.checkOnce = false;
   }
 }
 
@@ -262,6 +280,12 @@ struct Summary {
 
     if (action == bashAction) {
       field("command", 6);
+    } else if (action == focusedAction) {
+      field("task");
+      field("target", 2);
+      field("paths", 1);
+      field("stat", 2, true);
+      canApprove = readFull;
     } else if (action == testAction) {
       text("Test only - no approval", 120, 83, TFT_YELLOW);
     } else {
@@ -327,7 +351,7 @@ void update() {
   // Read the outcome once after a lost reply, never send the decision again
   if (page == Outcome && last.checkOnce && online()) {
     last.checkOnce = false;
-    fetch(Inbox::outcomeOp, last.ticket);
+    fetch(Inbox::reportOp, last.ticket);
   }
 
   if ((page == Reading || page == Confirm) && expired()) {
@@ -354,15 +378,46 @@ void update() {
   const uint8_t op = job.request[0];
   const auto* data = job.data.get();
 
-  if (op == Inbox::answerOp || op == Inbox::outcomeOp) {
-    const int limit = op == Inbox::answerOp ? 6 : 8;
-    const int status = data && job.size == 4 && data[3] <= limit ? data[3] : 0;
-    finish(last.action == codexAction && status == 1 ? "Codex allowed once" :
-           last.action == bashAction && status == 1 ? "Bash allowed once" : results[status]);
+  if (op == Inbox::answerOp && !last.action) {
+    finish("Check Mac for result");
 
-    if (last.action && (op == Inbox::outcomeOp || !status)) {
+    return;
+  }
+
+  if (op == Inbox::answerOp) {
+    // A late or reused ticket also returns 4. Only a ticket report can explain it
+    last.reply = data && job.size == 4 && data[3] <= 7 ? data[3] : 0;
+    last.checkOnce = !last.reply || last.reply == 4 || last.reply == 7;
+    finish(nullptr);
+    page = Outcome;
+
+    return;
+  }
+
+  if (op == Inbox::reportOp) {
+    const bool valid = Report::valid(data, job.size, job.historyList);
+
+    if (job.historyList) {
+      if (!valid) {
+        finish("History unavailable");
+
+        return;
+      }
+
+      historyCursor = 0;
+      page = History;
+    } else if (last.action) {
+      const Report row = valid && data[3] == 1 ? Report::read(data + 4) : Report{};
+      const bool matches = row.action == last.action && row.ref == last.ref;
+
+      if (matches) {
+        last.report = row;
+      }
+
+      finish(matches ? nullptr : "No update - check Mac");
       page = Outcome;
-      last.checkOnce = op == Inbox::answerOp;
+    } else {
+      finish("Check Mac for result");
     }
 
     return;
@@ -387,7 +442,7 @@ void update() {
     for (int i = 0; i < nextCount; i++) {
       const int code = data[20 + 49 * i];
 
-      if (code < 1 || code > codexAction) {
+      if (code < 1 || code > focusedAction) {
         listFailure("Invalid action");
 
         return;
@@ -444,7 +499,7 @@ void update() {
   }
 
   page = Confirm;
-  canApprove = action != codexAction;
+  canApprove = action != codexAction && action != focusedAction;
   readFull = false;
   displayed = false;
 }
@@ -457,7 +512,33 @@ void key(Keyboard_Class& keys, const Keyboard_Class::KeysState& state) {
   const char c = state.word.empty() ? 0 : state.word.back();
 
   if (keys.isKeyPressed('`')) {
-    finish(nullptr);
+    if (page == Detail) {
+      page = History;
+    } else if (page == History && online()) {
+      open();
+    } else {
+      finish(nullptr);
+    }
+
+    return;
+  }
+
+  if (page == History || page == Detail) {
+    const int rows = job.data[3];
+
+    if (c == 'r') {
+      fetch(Inbox::reportOp);
+    } else if (rows && (c == '.' || c == ';')) {
+      historyCursor = (historyCursor + rows + (c == '.' ? 1 : -1)) % rows;
+    } else if (rows && state.enter) {
+      page = page == History ? Detail : History;
+    }
+
+    return;
+  }
+
+  if (c == 'h' && (page == List || page == Result || page == Outcome)) {
+    fetch(Inbox::reportOp);
 
     return;
   }
@@ -465,7 +546,7 @@ void key(Keyboard_Class& keys, const Keyboard_Class::KeysState& state) {
   if (page == Outcome) {
     if (c == 'r' && last.action && online()) {
       last.checkOnce = false;
-      fetch(Inbox::outcomeOp, last.ticket);
+      fetch(Inbox::reportOp, last.ticket);
     } else if (state.enter) {
       open();
     }
@@ -477,7 +558,12 @@ void key(Keyboard_Class& keys, const Keyboard_Class::KeysState& state) {
     if (c == 'r') {
       open();
     } else if (c == 't' && last.action) {
-      fetch(Inbox::outcomeOp, last.ticket);
+      if (online()) {
+        fetch(Inbox::reportOp, last.ticket);
+      } else {
+        finish("Offline - last known status");
+        page = Outcome;
+      }
     } else if (page == List && count) {
       if (c == '.' || c == ';') {
         cursor = (cursor + count + (c == '.' ? 1 : -1)) % count;
@@ -529,11 +615,114 @@ void key(Keyboard_Class& keys, const Keyboard_Class::KeysState& state) {
       return;
     } else if (canApprove && (c == 'y' || c == 'Y')) {
       // Keep the full action visible and use the short name only on the wire
-      fetch(Inbox::answerOp, job.data.get() + 4, action == fullAction ? "full" : actions[action]);
+      const char* word = action == fullAction ? "full" : action == focusedAction ? "focused" : actions[action];
+      fetch(Inbox::answerOp, job.data.get() + 4, word);
     } else if (c == 'n' || c == 'N') {
       fetch(Inbox::answerOp, job.data.get() + 4, "decline");
     }
   }
+}
+
+String stamp(uint32_t when, int16_t offset, bool date = false) {
+  const time_t local = int64_t(when) + offset * 60;
+  struct tm parts = {};
+  char value[16] = {};
+
+  if (!when || !gmtime_r(&local, &parts)) {
+    return "--:--:--";
+  }
+
+  strftime(value, sizeof(value), date ? "%d.%m %H:%M:%S" : "%H:%M:%S", &parts);
+
+  return value;
+}
+
+String reference(uint32_t ref) {
+  char value[10];
+  snprintf(value, sizeof(value), "#%08lx", (unsigned long)ref);
+
+  return value;
+}
+
+uint16_t resultColor(uint8_t status) {
+  return status == 1 || status == 3 ? 0x77ee : status == 2 || status == 5 ? 0xfb4c : TFT_YELLOW;
+}
+
+const char* resultName(uint8_t code, uint8_t status) {
+  if (status == 1 && (code == bashAction || code == codexAction)) {
+    return "Allowed once";
+  }
+
+  return results[status];
+}
+
+void drawOutcome() {
+  const auto& row = last.report;
+  const bool reported = row.action != 0;
+  const uint8_t status = reported ? row.status : last.reply;
+  const bool received = reported ? row.acknowledged() : status && status != 4;
+  text("LAST ANSWER", 53, 20, TFT_WHITE);
+  text(reference(last.ref), 196, 20, TFT_WHITE);
+  caption(last.label, 120, 36, 32, 0, TFT_WHITE);
+  text(String(actions[last.action]) + (last.yes ? "   Y pressed" : "   N pressed"), 120, 49, accent);
+  const String delivery = received ? "Bridge received" : reported ? "No receipt recorded" : "Receipt unknown";
+  text(received && reported ? delivery + " " + stamp(row.received, row.offset) : delivery,
+       120, 64, received ? muted : TFT_YELLOW);
+  const char* result = !reported && status == 4 ? "Expired or already answered" :
+                       status == 7 && received ? "Reopen for a new decision" : resultName(last.action, status);
+  text(result, 120, 79, resultColor(status));
+  const char* hint = status == 7 || status == 8 ? "R checks status only" :
+                     !status || status == 4 || status >= 9 ? "Check Mac" : "Decision only - check app for run";
+  text(last.checkOnce ? "Waiting for Mac..." : notice ? notice : row.reason ? reportReason(row.reason) : hint,
+       120, 98, muted);
+  text(online() ? "R check  H history  Enter list  Esc" : "Offline    Esc exit", 120, 122, muted);
+}
+
+Report historyRow(int index) {
+  return Report::read(job.data.get() + 4 + index * reportSize);
+}
+
+void drawHistory() {
+  const int rows = job.data[3];
+  text("ADV HISTORY", 53, 20, TFT_WHITE);
+  text(String(rows ? historyCursor + 1 : 0) + "/" + rows, 202, 20, TFT_WHITE);
+
+  if (page == Detail) {
+    const auto row = historyRow(historyCursor);
+    caption(row.session, 120, 35, 32, 0, TFT_WHITE);
+    text(String(actions[row.action]) + "   " + reference(row.ref), 120, 46, accent);
+    text(String("Start ") + stamp(row.created, row.offset, true) + "   End " + stamp(row.updated, row.offset),
+         120, 57, muted);
+    text(String("Alert ack ") + (row.alerted() ? "yes" : "no") +
+         "   Preview " + (row.previewed() ? "issued" : "none"), 120, 68, muted);
+    text(row.acknowledged() ? String("Bridge received ") + stamp(row.received, row.offset) :
+         String("No answer receipt recorded"), 120, 79, TFT_WHITE);
+    text(resultName(row.action, row.status), 120, 91, resultColor(row.status));
+    text(row.reason ? reportReason(row.reason) : row.status == 4 ? "Time ran out" : "ADV stage only", 120, 104, muted);
+    text("Up/Down browse    Esc history", 120, 122, muted);
+
+    return;
+  }
+
+  if (!rows) {
+    text("No history since Bridge start", 120, 67, muted);
+  }
+
+  for (int i = historyCursor / 3 * 3; i < rows && i <= historyCursor / 3 * 3 + 2; i++) {
+    const auto row = historyRow(i);
+    const int y = 36 + (i % 3) * 28;
+
+    if (historyCursor == i) {
+      box(2, y - 3, 236, 26, 0x21ec);
+    }
+
+    text(stamp(row.updated, row.offset), 30, y, muted);
+    text(actions[row.action], 108, y, TFT_WHITE);
+    text(results[row.status], 199, y, resultColor(row.status));
+    caption(row.session, 120, y + 12, 32, 0, accent);
+  }
+
+  text(rows ? "Up/Down  Enter details  R reload  Esc" : "R reload    Esc back", 120, 122, muted);
 }
 
 void draw() {
@@ -544,11 +733,12 @@ void draw() {
   if (page == Reading || page == Confirm) {
     const bool connected = online();
     const int seconds = max(0, int32_t(deadline - millis()) / 1000);
-    text(action == codexAction ? String("Codex / run") : String("Claude / ") + actions[action], 68, 20, TFT_WHITE);
+    text(action == codexAction ? String("Codex / run") : action == focusedAction ?
+         String("approve focused") : String("Claude / ") + actions[action], 65, 20, TFT_WHITE);
     text(String(seconds) + "s", 218, 20, TFT_YELLOW);
 
     if (page == Reading) {
-      text(String(part + 1) + "/" + pages, 154, 20, TFT_WHITE);
+      text(String(part + 1) + "/" + pages, 161, 20, TFT_WHITE);
       layout(offsets[part], true);
 
       if (part + 1 == pages) {
@@ -572,13 +762,13 @@ void draw() {
       if (canApprove) {
         box(0, 117, 80, 18, action == deleteAction ? 0x98c0 : 0x036b);
         text(isCommand() ? "Y run once" : action == deleteAction ? "Y delete" :
-             action == testAction ? "Y test" : "Y approve", 40, 122, TFT_WHITE);
+             action == testAction ? "Y test" : action == focusedAction ? "Y focused" : "Y approve", 40, 122, TFT_WHITE);
       } else {
         text("Read first", 40, 122, TFT_YELLOW);
       }
 
       text("N deny", 106, 122, TFT_WHITE);
-      text("Enter full   Esc", 183, 122, muted);
+      text("Enter details Esc", 183, 122, muted);
     }
 
     displayed = true;
@@ -586,21 +776,25 @@ void draw() {
     return;
   }
 
-  text("APPROVALS", 120, 20, TFT_WHITE);
-
-  if (page == Loading) {
-    text(job.request[0] == Inbox::answerOp ? "Sending decision..." :
-         job.request[0] == Inbox::outcomeOp ? "Checking result..." : "Loading...", 120, 68, accent);
+  if (page == History || page == Detail) {
+    drawHistory();
 
     return;
   }
 
   if (page == Outcome) {
-    text(String("Last request / ") + actions[last.action], 120, 42, accent);
-    caption(last.label, 120, 58, 32, 0, TFT_WHITE);
-    text(last.checkOnce ? "Waiting for Mac..." : notice, 120, 78, TFT_YELLOW);
-    text("Status only - no resend", 120, 96, muted);
-    text(online() ? "R check   Enter list   Esc exit" : "Offline    Esc exit", 120, 122, muted);
+    drawOutcome();
+
+    return;
+  }
+
+  text("APPROVALS", 120, 20, TFT_WHITE);
+
+  if (page == Loading) {
+    const bool sending = job.request[0] == Inbox::answerOp;
+    text(sending ? (last.yes ? "Y pressed - sending..." : "N pressed - sending...") :
+         job.request[0] == Inbox::reportOp ? (job.historyList ? "Loading history..." : "Checking result...") :
+         "Loading...", 120, 68, accent);
 
     return;
   }
@@ -614,7 +808,7 @@ void draw() {
 
   if (page == Result || !count) {
     text(page == Result ? notice : "No pending requests", 120, 67, TFT_YELLOW);
-    text(last.action ? "T last result   R refresh   Esc" : "R refresh    Esc exit", 120, 122, muted);
+    text(last.action ? "T last   H history   R refresh   Esc" : "H history    R refresh    Esc exit", 120, 122, muted);
 
     return;
   }
@@ -631,15 +825,15 @@ void draw() {
       box(2, y - 3, 236, 14, 0x21ec);
     }
 
-    const bool wide = row[16] == fullAction;
+    const bool wide = row[16] == fullAction || row[16] == focusedAction;
     const bool codex = row[16] == codexAction;
-    text(codex ? "Codex" : actions[row[16]], wide ? 42 : 29, y, codex ? accent : TFT_YELLOW);
-    caption(name, wide ? 159 : 146, y, wide ? 25 : 29, i == cursor ? tick / 2 : 0, TFT_WHITE);
+    text(codex ? "Codex" : actions[row[16]], wide ? 50 : 29, y, codex ? accent : TFT_YELLOW);
+    caption(name, wide ? 168 : 146, y, wide ? 22 : 29, i == cursor ? tick / 2 : 0, TFT_WHITE);
   }
 
   if (online()) {
-    text(last.action ? "Enter read  T last result  R list  Esc" :
-         "Up/Down  Enter read  R refresh  Esc", 120, 122, muted);
+    text(last.action ? "Enter read T last H history R list Esc" :
+         "Up/Down Enter read H history R list Esc", 120, 122, muted);
   } else {
     text("Reconnecting to Mac...   Esc exit", 120, 122, TFT_YELLOW);
   }

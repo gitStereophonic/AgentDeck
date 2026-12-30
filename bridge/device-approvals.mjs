@@ -1,8 +1,17 @@
 import { recheckUnavailable } from './approvals.mjs'
 
 // This codec is used only by the verified Cardputer peer on the private socket
-const actions = ['', 'commit', 'push', 'merge', 'post', 'test', 'delete', 'approve full', 'bash', 'codex']
+const actions = ['', 'commit', 'push', 'merge', 'post', 'test', 'delete', 'approve full', 'bash', 'codex', 'approve focused']
 const outcomes = ['unknown', 'approved', 'declined', 'test-only', 'expired', 'stale', 'cancelled', 'waiting', 'checking']
+const reportStates = [...outcomes, 'handoff', 'fallback']
+const reportReasons = [
+  undefined, 'adv_lost', 'adv_preview_too_large', 'sessions_unavailable', 'git_unavailable',
+  'session_changed', 'session_missing', 'scope_changed', 'device_unavailable', 'untrusted_project',
+  'invalid_workdir', 'preview_replaced', 'checkout_missing', 'invalid_worktree', 'git_busy',
+  'dirty_worktree', 'empty_index', 'diff_changed', 'invalid_preview', 'preview_too_large',
+  'detached_head', 'invalid_remote', 'already_merged', 'empty_diff', 'unreadable_diff',
+  'invalid_deletion', 'branch_in_use', 'invalid_review', 'invalid_branch', 'merge_mismatch', 'unresolved_merge'
+]
 const uuid = bytes => bytes.toString('hex').replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/, '$1-$2-$3-$4-$5')
 const bytes = id => Buffer.from(id.replaceAll('-', ''), 'hex')
 
@@ -17,10 +26,29 @@ export function fitsDevice(view) {
   return render(view) !== null
 }
 
+// V1 reports carry a display reference only, never a request ID or preview ticket
+function encodeReport(row) {
+  const item = Buffer.alloc(54)
+  item[0] = actions.indexOf(row.action)
+  item[1] = Math.max(0, reportStates.indexOf(row.status))
+  item[2] = reportReasons.indexOf(row.reason)
+  item[3] = Number(row.alerted) | (Number(row.previewed) << 1) | (Number(row.receivedAt !== undefined) << 2)
+  item.write(row.ref, 4, 4, 'hex')
+  item.writeUInt32LE(Math.floor(row.created / 1000), 8)
+  item.writeUInt32LE(Math.floor((row.receivedAt ?? 0) / 1000), 12)
+  item.writeUInt32LE(Math.floor(row.at / 1000), 16)
+  item.writeInt16LE(-new Date(row.at).getTimezoneOffset(), 20)
+  const name = row.session.replace(/[^ -~А-Яа-яЁё]/gu, '?').replace(/[А-Яа-яЁё]/g, c =>
+    String.fromCharCode(c === 'Ё' ? 192 : c === 'ё' ? 193 : c.charCodeAt(0) - 1040 + 128))
+  item.write(name, 22, 32, 'latin1')
+
+  return item
+}
+
 // Quote every value separately so a proposed message cannot add a field
 function render(view) {
   const { session, sessionId, cwd, action, target, text, checkout } = view
-  const fields = { action, session, sessionId, cwd, target, ...checkout, text, ...view.input }
+  const fields = { action, session, sessionId, cwd, target, paths: view.paths, ...checkout, text, ...view.input }
   const lines = Object.entries(fields).filter(([, value]) => value !== undefined)
     .map(([name, value]) => name + ' ' + JSON.stringify(value))
   const escaped = lines.join('\n').replace(/[^\x20-\x7e\nА-Яа-яЁё]/g, c =>
@@ -36,13 +64,13 @@ export async function deviceApproval(queue, data) {
   const op = data[0]
 
   // A legacy ADV rejects the entire list if it sees an unfamiliar action
-  const version = data.length === 1 ? 1 : data.length === 2 && [2, 3, 4].includes(data[1]) ? data[1] : 0
+  const version = data.length === 1 ? 1 : data.length === 2 && [2, 3, 4, 5].includes(data[1]) ? data[1] : 0
 
   if (op === 20 && version) {
     const visible = queue.list(true).filter(item => {
       const code = actions.indexOf(item.action)
 
-      return code > 0 && code <= [0, 5, 7, 8, 9][version]
+      return code > 0 && code <= [0, 5, 7, 8, 9, 10][version]
     })
     const items = visible.map(({ id, session, action }) => {
       const item = Buffer.alloc(49)
@@ -78,7 +106,7 @@ export async function deviceApproval(queue, data) {
     const word = data.toString('latin1', 17).replace(/\0+$/, '').toLowerCase()
 
     // The fixed seven-byte answer slot carries the short wire name only
-    const decision = word === 'full' ? 'approve full' : word
+    const decision = word === 'full' || word === 'focused' ? 'approve ' + word : word
 
     if (decision && (actions.includes(decision) || decision === 'decline')) {
       const status = await queue.answer(uuid(data.subarray(1, 17)), decision)
@@ -91,6 +119,12 @@ export async function deviceApproval(queue, data) {
     const status = queue.outcome(uuid(data.subarray(1)))
 
     return frame(op, Math.max(0, outcomes.indexOf(status)))
+  }
+
+  if (op === 31 && ((data.length === 2 && data[1] === 1) || data.length === 17)) {
+    const rows = queue.reports(data.length === 17 ? uuid(data.subarray(1)) : undefined)
+
+    return frame(op, rows.length, Buffer.concat(rows.map(encodeReport)))
   }
 
   throw new Error('Invalid device review')

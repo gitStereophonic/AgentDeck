@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { test as nodeTest } from 'node:test'
 import { setImmediate as flush } from 'node:timers/promises'
-import { waitForClaudeApproval } from './approval-channel.mjs'
+import { supportsReview, waitForClaudeApproval } from './approval-channel.mjs'
 import { approvalQueue, codexInput } from './approvals.mjs'
 import { bashInput, bashPermission } from './bash-permission.mjs'
 import { deviceApproval, fitsDevice } from './device-approvals.mjs'
@@ -14,6 +14,10 @@ const resultCodes = { approved: 1, declined: 2, expired: 4, stale: 5 }
 const full = {
   action: 'approve full', target: 'origin/main',
   text: "STATUS: BLOCKED\n2 full reviews of task 'DEMO-1' already ran in cycle 1: the review and its one automatic follow-up."
+}
+const focused = {
+  action: 'approve focused', target: 'd'.repeat(40),
+  text: full.text.replace('full reviews', 'focused reviews')
 }
 
 function setup(t, options = {}) {
@@ -260,6 +264,130 @@ test('only a literal JSON type is eligible for the Claude header exception', asy
   assert.equal(queue.summary().count, 0)
 })
 
+test('long Claude commands reach ADV in full or stay on Mac without granting permission', async t => {
+  const { queue, agents: [agent], signal, notify } = setup(t)
+  queue.summary(0x50000000)
+  const call = request => queue.bash(agent, request.input, signal)
+  const command = 'printf "sample line"\n'.repeat(400)
+  const event = permission(agent, { command })
+  assert.equal(codexInput({ command, workdir: '/demo', description: 'Example' }), false)
+  const job = bashPermission(event, call, signal)
+  await flush()
+  const [item] = queue.list(true)
+  assert.ok(item)
+  const { body, ticket } = await preview(queue, item.id)
+  assert.ok(body.split('\n').includes('command ' + JSON.stringify(command)))
+  assert.equal(await answer(queue, ticket, 'bash'), resultCodes.approved)
+  assert.deepEqual((await job).hookSpecificOutput.decision, { behavior: 'allow' })
+  assert.equal(await answer(queue, ticket, 'bash'), resultCodes.expired)
+
+  const escaped = permission(agent, { command: '"'.repeat(6500) })
+  assert.equal(await bashPermission(escaped, call, signal), undefined)
+  assert.equal(await bashPermission(permission(agent, { command: 'a '.repeat(6100) }), assert.fail, signal), undefined)
+  assert.equal(queue.summary().count, 0)
+  assert.equal(notify.mock.callCount(), 0)
+  const logs = JSON.stringify(console.error.mock.calls.map(call => call.arguments))
+  assert.match(logs, /route.*adv_preview_too_large/)
+  assert.match(logs, /bash_hook.*command_too_large/)
+  assert.doesNotMatch(logs, /sample line/)
+})
+
+test('only literal PR body documentation can mention credential labels', async t => {
+  const { queue, agents: [agent], signal } = setup(t)
+  queue.summary(0x50000000)
+  const prefix = 'gh pr create --title "Demo" --body-file - '
+  const body = '## Passwords\n- Tokens through CLI\nUse \x60APP_PASSWORD_FILE\x60.'
+  const command = prefix + "<<'BODY'\n" + body + '\nBODY'
+  assert.equal(bashInput({ command }), true)
+  assert.equal(codexInput({ command, workdir: '/demo', description: 'Demo' }), false)
+
+  for (const input of [{ command: command.replace("'BODY'", 'BODY') },
+    { command: command.replace(prefix, 'cat ') }, { command: command.slice(0, -5) },
+    { command: command.replace('## Passwords', 'BODY\n## Passwords') },
+    { command: command + '\ncat <<\'EOF\'\nHello\nEOF' },
+    { command: command + '\n## Passwords' }, { command, description: '## Passwords' },
+    { command: command.replace('Demo', 'token') }, { command: command + '\ncat .env' },
+    ...['## Passwords: private-value', 'password private-value', '- Tokens: private-value',
+      'APP_PASSWORD_FILE=private-value', 'APP_PASSWORD_FILE : private-value', 'X=private-value',
+      'Bearer private-value', 'ghp_example', 'A'.repeat(48), 'https://user:pass@example.org']
+      .map(line => ({ command: command.replace('\nBODY', '\n' + line + '\nBODY') }))]) {
+    assert.equal(await bashPermission(permission(agent, input), assert.fail, signal), undefined)
+    assert.equal((await queue.bash(agent, input, signal)).status, 'fallback')
+  }
+
+  assert.equal(queue.summary().count, 0)
+})
+
+test('literal PR prose reaches the device unchanged and still needs a Bash decision', async t => {
+  const { queue, agents: [agent], signal } = setup(t)
+  queue.summary(0x50000000)
+  const lines = [
+    '- **Accounts**: each service uses its password and only its own data',
+    '- **Passwords**: the files have a new owner. The setting \x60APP_PASSWORD_FILE\x60 gives the worker its password from a file',
+    'There is no new password and no configuration change',
+    '- Update permissions on the two password files',
+    '- Tokens through \x60cli\x60 and support for new clients'
+  ]
+  const prefix = 'gh pr create --title "Demo" --body-file - '
+  const wrap = body => prefix + "<<'BODY'\n" + body + '\nBODY\necho done'
+
+  for (const line of lines) {
+    assert.equal(bashInput({ command: wrap(line) }), true)
+  }
+
+  const command = wrap(lines.join('\n\n'))
+  const call = request => queue.bash(agent, request.input, signal)
+  const job = bashPermission(permission(agent, { command }), call, signal)
+  await flush()
+  const [item] = queue.list(true)
+  assert.ok(item)
+  const { ticket, body } = await preview(queue, item.id)
+  assert.ok(body.split('\n').includes('command ' + JSON.stringify(command)))
+  assert.equal(await answer(queue, ticket, 'decline'), resultCodes.declined)
+  assert.equal((await job).hookSpecificOutput.decision.behavior, 'deny')
+  assert.equal(queue.summary().count, 0)
+})
+
+test('PR prose exceptions do not apply to values, other fields or shell commands', async t => {
+  const { queue, agents: [agent], signal } = setup(t)
+  queue.summary(0x50000000)
+  const prose = '- Update the password files'
+  const command = 'gh pr create --title "Demo" --body-file - <<\'EOF\'\n' + prose + '\nEOF'
+  const values = ['- **Passwords**: private-value', 'The password is private-value',
+    'password files: private-value', 'password files = private-value', 'password private-value',
+    '- Tokens through \x60cli\x60: private-value', '\x60APP_PASSWORD_FILE\x60 = private-value',
+    'The new password and token: private-value', 'Authorization: private-value', 'API_KEY=private-value']
+
+  for (const input of [{ command: command.replace('Demo', prose) }, { command, description: prose },
+    { command: command.replace("'EOF'", 'EOF') }, { command: command + '\necho ' + prose },
+    ...values.map(value => ({ command: command.replace('\nEOF', '\n' + value + '\nEOF') }))]) {
+    assert.equal(await bashPermission(permission(agent, input), assert.fail, signal), undefined)
+    assert.equal((await queue.bash(agent, input, signal)).status, 'fallback')
+  }
+
+  assert.equal(codexInput({ command, workdir: '/demo', description: 'Demo' }), false)
+  assert.doesNotMatch(JSON.stringify(console.error.mock.calls.map(call => call.arguments)), /private-value|password files/)
+  assert.equal(queue.summary().count, 0)
+})
+
+test('an unverified H assignment never leaves the hook or opens a Bridge preview', async t => {
+  const { queue, agents: [agent], signal } = setup(t)
+  queue.summary(0x50000000)
+  const sha = 'a'.repeat(40)
+
+  for (const prefix of ['H=' + sha.slice(1), 'H=' + sha + 'a', 'H=$(example)',
+    'OTHER=' + sha, 'env H=' + sha, 'H=' + sha + ' && X=private-value']) {
+    const input = { command: prefix + ' && printf ok' }
+    assert.equal(await bashPermission(permission(agent, input), assert.fail, signal), undefined)
+    assert.equal((await queue.bash(agent, input, signal)).status, 'fallback')
+  }
+
+  assert.equal(queue.summary().count, 0)
+  const logs = JSON.stringify(console.error.mock.calls.map(call => call.arguments))
+  assert.match(logs, /bash_hook.*sensitive/)
+  assert.doesNotMatch(logs, /aaaaaaa|private-value/)
+})
+
 test('Bash falls back to Claude without a decision on a missing or disconnected ADV', async t => {
   const { queue, agents: [agent], signal } = setup(t)
   const event = permission(agent, { command: jsonCommand })
@@ -299,6 +427,31 @@ test('a merge above 8000 characters reaches ADV intact and a changed digest inva
   assert.equal(notify.mock.callCount(), 0)
 })
 
+test('approve full keeps 55 long paths and rejects a changed diff after the ADV preview', async t => {
+  const { agents: [agent], checkout, queue, notify, submit } = setup(t)
+  checkout.task = 'DEMO-1'
+  checkout.base = 'd'.repeat(40)
+  checkout.runs = 1
+  checkout.files = Array.from({ length: 55 }, (_, i) => 'src/features/reviews/components/long-example-' + i + '.js')
+  checkout.stat = checkout.files.map(file => file + ' | 50 ' + '+'.repeat(50)).join('\n')
+  assert.ok(JSON.stringify(checkout).length > 8000)
+  const job = submit(agent, full)
+  await flush()
+  const [item] = queue.list(true)
+  assert.ok(item)
+  const { action, body, ticket } = await preview(queue, item.id)
+  assert.equal(action, 7)
+
+  for (const [field, value] of Object.entries({ ...full, ...checkout })) {
+    assert.ok(body.split('\n').includes(field + ' ' + JSON.stringify(value)))
+  }
+
+  checkout.digest = 'c'.repeat(64)
+  assert.equal(await answer(queue, ticket, 'full'), resultCodes.stale)
+  assert.deepEqual(await job, { id: item.id, action: full.action, status: 'stale', reason: 'scope_changed' })
+  assert.equal(notify.mock.callCount(), 0)
+})
+
 test('ADV takes exactly 12032 bytes and routes one extra byte to Mac without truncation', async t => {
   const { agents: [agent], checkout, queue, notify, submit } = setup(t)
   const probe = submit(agent, merge)
@@ -329,20 +482,22 @@ test('ADV takes exactly 12032 bytes and routes one extra byte to Mac without tru
   assert.equal(notify.mock.callCount(), 1)
 })
 
-test('oversized ADV previews move to Mac intact up to the 64 KiB UTF-8 limit', async t => {
+async function checkLargePreview(t, proposal) {
   const { agents: [agent], checkout, queue, notify, submit, signal } = setup(t)
   const { name: session, sessionId, cwd } = agent
-  const view = { ...merge, session, sessionId, cwd, checkout }
+  const view = { ...proposal, session, sessionId, cwd, checkout }
   const room = 65536 - Buffer.byteLength(JSON.stringify(view))
   checkout.stat += 'я'.repeat(Math.floor(room / 2)) + ' '.repeat(room % 2)
   assert.equal(Buffer.byteLength(JSON.stringify(view)), 65536)
-  const job = submit(agent, merge)
+  const job = submit(agent, proposal)
   await flush()
   assert.deepEqual(queue.list(true), [])
   const [{ id }] = queue.list()
   assert.deepEqual(queue.list(false, id)[0].checkout, checkout)
   assert.equal(await queue.review(id, async form => {
-    assert.equal(form.text, merge.text)
+    assert.equal(form.action, proposal.action)
+    assert.equal(form.target, proposal.target)
+    assert.equal(form.text, proposal.text)
     assert.deepEqual(form.checkout, checkout)
 
     return { action: 'decline' }
@@ -350,11 +505,94 @@ test('oversized ADV previews move to Mac intact up to the 64 KiB UTF-8 limit', a
   assert.equal((await job).status, 'declined')
 
   checkout.stat += 'x'
-  const rejected = submit(agent, merge)
+  const rejected = submit(agent, proposal)
   await flush()
   assert.equal(queue.summary().count, 0)
   assert.deepEqual(await rejected, { status: 'preview_too_large' })
   assert.equal(notify.mock.callCount(), 1)
+}
+
+for (const proposal of [merge, full, focused]) {
+  test(proposal.action + ' reaches Mac intact up to the 64 KiB UTF-8 limit', t => checkLargePreview(t, proposal))
+}
+
+test('only Desktop forms that understand focused scope can offer it', () => {
+  assert.equal(supportsReview({}, focused.action), false)
+  assert.equal(supportsReview({ actionsVersion: 2 }, focused.action), false)
+  assert.equal(supportsReview({ actionsVersion: 2 }, full.action), true)
+  assert.equal(supportsReview({ actionsVersion: 2, focusedReview: true }, focused.action), true)
+})
+
+test('focused checks use their own ADV action and ticket, never a full decision', async t => {
+  const { queue, submit, agents: [agent], checkout } = setup(t)
+  queue.summary(0x50000000, true)
+  const paths = [checkout.files[0]]
+  const proposal = { ...focused, target: 'origin/main', paths }
+
+  for (const word of ['full', 'focused']) {
+    const job = submit(agent, proposal)
+    await flush()
+    const [item] = queue.list(true)
+    assert.ok(item)
+    assert.equal((await deviceApproval(queue, Buffer.from([20, 4])))[3], 0)
+    assert.equal((await deviceApproval(queue, Buffer.from([20, 5])))[20], 10)
+    const { action, body, ticket } = await preview(queue, item.id)
+    assert.equal(action, 10)
+    assert.ok(body.includes('paths ' + JSON.stringify(paths)))
+    assert.equal(await answer(queue, ticket, word), word === 'focused' ? 1 : 6)
+    assert.equal((await job).status, word === 'focused' ? 'approved' : 'cancelled')
+    assert.equal(await answer(queue, ticket, 'focused'), resultCodes.expired)
+  }
+})
+
+test('focused checks become stale when the selected changes differ before the answer', async t => {
+  const { queue, submit, agents: [agent], checkout } = setup(t)
+  queue.summary(0x50000000, true)
+  const job = submit(agent, focused)
+  await flush()
+  const { ticket } = await preview(queue, queue.list(true)[0].id)
+  checkout.digest = 'e'.repeat(64)
+  assert.equal(await answer(queue, ticket, 'focused'), resultCodes.stale)
+  assert.equal((await job).reason, 'scope_changed')
+})
+
+test('legacy and downgraded ADV hand focused checks to Mac without broadening scope', async t => {
+  const { queue, submit, agents: [agent], notify, signal } = setup(t)
+
+  for (const downgrade of [false, true]) {
+    queue.summary(0x50000000, downgrade)
+    const job = submit(agent, focused)
+    await flush()
+
+    if (downgrade) {
+      const { ticket } = await preview(queue, queue.list(true)[0].id)
+      queue.summary(0x50000000)
+      await flush()
+      assert.equal(await answer(queue, ticket, 'focused'), resultCodes.expired)
+    }
+
+    assert.deepEqual(queue.list(true), [])
+    const [{ id }] = queue.list()
+    const reply = confirmation => async () => ({ action: 'accept', content: { confirmation } })
+    assert.equal(await queue.review(id, reply('approve full'), signal), 'invalid_reply')
+    assert.equal(await queue.review(id, reply('Approve Focused'), signal), 'approved')
+    assert.equal((await job).status, 'approved')
+  }
+
+  assert.equal(notify.mock.callCount(), 2)
+})
+
+test('focused checks reject ambiguous bases and unsafe or empty file lists before Git', async t => {
+  const { submit, agents: [agent], queue } = setup(t, { git: assert.fail })
+
+  for (const invalid of [{ ...full, paths: ['demo'] }, { ...focused, target: 'origin/main' },
+    { ...focused, target: 'HEAD~1' }, { ...focused, target: 'abcd' },
+    ...[[], ['a', 'a'], ['.'], ['../a'], ['/a'], ['a//b'], ['a/'], ['*.js'], [':!a'], ['a\nb'], [5]]
+      .map(paths => ({ ...focused, paths }))]) {
+    assert.equal((await submit(agent, invalid)).status, 'invalid')
+  }
+
+  assert.equal(queue.summary().count, 0)
 })
 
 function advance(t, queue, ms) {
@@ -443,6 +681,161 @@ test('concurrent sessions in one checkout resolve out of order without duplicate
   assert.equal(await answer(queue, right.ticket, 'full'), resultCodes.expired)
   assert.equal(await answer(queue, left.ticket, 'decline'), resultCodes.declined)
   assert.deepEqual(await first, { id: alpha.id, action: 'merge', status: 'declined' })
+  assert.deepEqual(queue.reports().map(r => [r.session, r.action, r.status]), [
+    ['Alpha', 'merge', 'declined'], ['Beta', 'approve full', 'approved']
+  ])
   assert.equal(queue.summary().count, 0)
   assert.equal(notify.mock.callCount(), 0)
+})
+
+function reports(queue, ticket) {
+  return deviceApproval(queue, ticket ? Buffer.concat([Buffer.from([31]), ticket]) : Buffer.from([31, 1]))
+}
+
+test('reports separate alert, preview, answer receipt and final scope check without exposing payloads', async t => {
+  const { queue, agents: [agent], submit, checkout } = setup(t)
+  const job = submit(agent, merge)
+  await flush()
+  const [{ id }] = queue.list(true)
+  const { alert } = queue.summary(0)
+  queue.summary(alert | 0x20000000)
+  const { ticket } = await preview(queue, id)
+  const waiting = await reports(queue, ticket)
+  assert.deepEqual([...waiting.subarray(4, 8)], [3, 7, 0, 3])
+  advance(t, queue, 3000)
+  checkout.head = 'f'.repeat(40)
+  const result = answer(queue, ticket, 'merge')
+  const checking = await reports(queue, ticket)
+  assert.deepEqual([...checking.subarray(4, 8)], [3, 8, 0, 7])
+  assert.equal(await result, resultCodes.stale)
+  assert.equal((await job).reason, 'scope_changed')
+  const frame = await reports(queue)
+  assert.deepEqual([...frame.subarray(0, 8)], [31, 58, 0, 1, 3, 5, 7, 7])
+  assert.equal(frame.subarray(8, 12).toString('hex'), id.slice(0, 8))
+  assert.equal(frame.readUInt32LE(12), 1)
+  assert.equal(frame.readUInt32LE(16), 4)
+  assert.equal(frame.readUInt32LE(20), 4)
+  assert.equal(frame.toString('ascii', 26, 31), agent.name)
+
+  for (const value of [ticket, agent.sessionId, agent.cwd, merge.text, merge.target, checkout.head]) {
+    assert.equal(frame.includes(value), false)
+  }
+
+  assert.deepEqual(await reports(queue, ticket), frame)
+  assert.equal(await answer(queue, ticket, 'merge'), resultCodes.expired)
+  assert.deepEqual(await reports(queue), frame)
+  t.mock.timers.tick(300001)
+  assert.equal((await reports(queue, ticket))[3], 0)
+  assert.deepEqual(await reports(queue), frame)
+})
+
+test('history ends at handoff and cannot reveal a later Mac decision', async t => {
+  const { queue, agents: [agent], submit, signal } = setup(t)
+  const job = submit(agent, merge)
+  await flush()
+  const [{ id }] = queue.list(true)
+  const { ticket } = await preview(queue, id)
+  t.mock.timers.tick(10001)
+  await flush()
+  const frame = await reports(queue)
+  assert.deepEqual([...frame.subarray(4, 8)], [3, 9, 1, 2])
+  assert.equal((await deviceApproval(queue, Buffer.concat([Buffer.from([27]), ticket])))[3], 5)
+  assert.equal(await answer(queue, ticket, 'merge'), resultCodes.expired)
+  assert.equal(await queue.review(id, async () => ({ action: 'decline' }), signal), 'declined')
+  assert.equal((await job).status, 'declined')
+  assert.deepEqual(await reports(queue), frame)
+  const mac = submit(agent, merge)
+  await flush()
+  t.mock.timers.tick(240001)
+  assert.equal((await mac).status, 'expired')
+  assert.deepEqual(await reports(queue), frame)
+})
+
+test('receipt of an answer during a Git outage never grants a new preview', async t => {
+  let unavailable = false
+  const { queue, agents: [agent], submit } = setup(t, {
+    git: async () => {
+      if (unavailable) {
+        throw new Error('offline')
+      }
+
+      return { head: 'a'.repeat(40) }
+    }
+  })
+  const job = submit(agent, merge)
+  await flush()
+  const [{ id }] = queue.list(true)
+  const { ticket } = await preview(queue, id)
+  unavailable = true
+  assert.equal(await answer(queue, ticket, 'merge'), 7)
+  assert.deepEqual([...(await reports(queue, ticket)).subarray(4, 8)], [3, 7, 4, 6])
+  unavailable = false
+  const next = await preview(queue, id)
+  assert.equal(await answer(queue, ticket, 'merge'), resultCodes.expired)
+  assert.deepEqual([...(await reports(queue, ticket)).subarray(4, 8)], [3, 5, 4, 6])
+  assert.deepEqual([...(await reports(queue, next.ticket)).subarray(4, 8)], [3, 7, 0, 2])
+  assert.equal(await answer(queue, next.ticket, 'decline'), resultCodes.declined)
+  assert.equal((await job).status, 'declined')
+})
+
+test('history is bounded, newest first and read-only even for unanswered alerts', async t => {
+  const { queue, agents: [agent], submit } = setup(t, { lifetime: 100 })
+  await assert.rejects(reports(queue, Buffer.alloc(8)))
+  await assert.rejects(deviceApproval(queue, Buffer.from([31, 2])))
+
+  for (let i = 0; i < 33; ++i) {
+    agent.name = 'Session ' + i
+    const job = submit(agent, { action: 'test' })
+    await flush()
+    const { alert } = queue.summary(0)
+    queue.summary(alert | 0x20000000)
+    t.mock.timers.tick(101)
+    assert.equal((await job).status, 'expired')
+  }
+
+  const rows = queue.reports()
+  assert.equal(rows.length, 32)
+  assert.equal(rows[0].session, 'Session 32')
+  assert.equal(rows.at(-1).session, 'Session 1')
+  rows[0].status = 'approved'
+  const frame = await reports(queue)
+  assert.equal(frame.length, 4 + 32 * 54)
+  assert.equal(frame.readUInt16LE(1), frame.length)
+  assert.deepEqual([...frame.subarray(3, 8)], [32, 5, 4, 0, 1])
+})
+
+test('a lost reply can be checked by ticket without repeating the approval', async t => {
+  const { queue, agents: [agent], submit } = setup(t)
+  const job = submit(agent, merge)
+  await flush()
+  const { ticket } = await preview(queue, queue.list(true)[0].id)
+  await answer(queue, ticket, 'merge')
+  assert.equal((await job).status, 'approved')
+  t.mock.timers.tick(20000)
+  queue.summary(0)
+  assert.deepEqual([...(await reports(queue, ticket)).subarray(4, 8)], [3, 1, 0, 6])
+  assert.equal((await reports(queue, Buffer.alloc(16)))[3], 0)
+  assert.equal((await deviceApproval(queue, Buffer.concat([Buffer.from([27]), ticket])))[3], 1)
+  assert.equal(queue.summary().count, 0)
+  assert.equal(queue.reports().length, 1)
+})
+
+test('expiry during the final Git check records receipt but never approval', async t => {
+  const gate = Promise.withResolvers()
+  let blocked = false
+  const { queue, agents: [agent], submit } = setup(t, {
+    lifetime: 3000, git: async () => blocked ? gate.promise : {}
+  })
+  const job = submit(agent, merge)
+  await flush()
+  const { ticket } = await preview(queue, queue.list(true)[0].id)
+  blocked = true
+  const reply = answer(queue, ticket, 'merge')
+  await flush()
+  t.mock.timers.tick(3001)
+  assert.equal((await job).status, 'expired')
+  gate.resolve({})
+  assert.equal(await reply, resultCodes.expired)
+  assert.deepEqual([...(await reports(queue, ticket)).subarray(4, 8)], [3, 4, 0, 6])
+  assert.equal(queue.reports().length, 1)
 })

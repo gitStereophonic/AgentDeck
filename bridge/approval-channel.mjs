@@ -10,7 +10,7 @@ import { approvalLifetime, approvalQueue } from './approvals.mjs'
 import { notifyCodex } from './approval-notify.mjs'
 import { deviceApproval, fitsDevice } from './device-approvals.mjs'
 import { verifyDevice } from './paired.mjs'
-import { diagnosticError, record, step, traceApproval } from './approval-diagnostics.mjs'
+import { bashNotice, diagnosticError, record, step, traceApproval } from './approval-diagnostics.mjs'
 
 const folder = join(homedir(), '.local', 'share', 'agentdeck', 'approvals')
 const helper = fileURLToPath(new URL('./approval-peer.py', import.meta.url))
@@ -132,6 +132,14 @@ export async function waitForClaudeApproval(socket, queue, source, proposal, sig
   }
 }
 
+export function supportsReview(request, action) {
+  if (action === 'approve focused') {
+    return request.actionsVersion === 2 && request.focusedReview === true
+  }
+
+  return request.actionsVersion === 2 || !['delete', 'approve full'].includes(action)
+}
+
 async function serve(socket, queue, questions) {
   const { read, send, signal } = channel(socket)
   const peer = await step('verify_client', () => identify(socket))
@@ -144,7 +152,11 @@ async function serve(socket, queue, questions) {
 
   const request = await step('read_request', read)
 
-  if (peer.role === 'bash-hook' && request.op === 'bash') {
+  if (peer.role === 'bash-hook' && request.op === 'bash_rejected') {
+    const notice = bashNotice(request.reason)
+    record('bash_hook', notice?.reason ?? 'invalid_notice')
+    send({ result: { status: 'recorded' } })
+  } else if (peer.role === 'bash-hook' && request.op === 'bash') {
     const source = { sessionId: request.sessionId, cwd: request.cwd, pid: peer.pid }
     const result = await step('bash_permission', () => queue.bash(source, request.input, signal), r => r.status)
     send({ result })
@@ -162,7 +174,8 @@ async function serve(socket, queue, questions) {
       typeof request.body === 'string' && /^[a-f0-9]{2,48}$/.test(request.body) &&
       await verifyDevice('/approval', request.body, request.proof)) {
     const data = Buffer.from(request.body, 'hex')
-    const op = ['list', 'preview', 'decision', 'question', 'choices', 'handoff', null, 'outcome', 'question_check'][data[0] - 20]
+    const op = ['list', 'preview', 'decision', 'question', 'choices', 'handoff', null, 'outcome',
+      'question_check', null, null, 'history'][data[0] - 20]
     const question = [23, 24, 25, 28].includes(data[0])
     const reply = await step('device_' + (op ?? 'other'), () =>
       question ? questions.device(data) : deviceApproval(queue, data))
@@ -172,9 +185,9 @@ async function serve(socket, queue, questions) {
     const result = await waitForClaudeApproval(socket, queue, source, request.proposal, signal)
     send({ result })
   } else if (peer.role === 'codex' && request.op === 'list') {
-    // Older forms cannot show deletion inventories or the full review scope
+    // Advertise each new scope only to forms that can explain it
     const items = queue.list(false, request.id, request.threadId).filter(item =>
-      request.actionsVersion === 2 || !['delete', 'approve full'].includes(item.action))
+      supportsReview(request, item.action))
 
     if (typeof request.id === 'string' && request.noticeStatus === true) {
       if (!items.length) {
@@ -196,8 +209,8 @@ async function serve(socket, queue, questions) {
     record('list', items.length ? 'available' : 'empty')
     send({ result: items })
   } else if (peer.role === 'codex' && request.op === 'review') {
-    if (request.actionsVersion !== 2 && queue.list(false, request.id).some(item =>
-      item.id === request.id && ['delete', 'approve full'].includes(item.action))) {
+    if (queue.list(false, request.id).some(item =>
+      item.id === request.id && !supportsReview(request, item.action))) {
       return send({ result: { status: 'client_update_required' } })
     }
 

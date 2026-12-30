@@ -1,9 +1,9 @@
 import { randomUUID } from 'node:crypto'
 import { realpath, stat } from 'node:fs/promises'
 import { isDeepStrictEqual } from 'node:util'
-import { acceptsWorktree, approvalGit, approvalGitFailure } from './git.mjs'
+import { acceptsWorktree, approvalGit, approvalGitFailure, validFocus } from './git.mjs'
 import { alertToken, approvalAlert } from './approval-alerts.mjs'
-import { bashInput } from './bash-permission.mjs'
+import { bashInput, inspectBash } from './bash-permission.mjs'
 import { projectTrust } from './approval-trust.mjs'
 import { diagnostic, diagnosticError, record, step } from './approval-diagnostics.mjs'
 
@@ -14,6 +14,7 @@ const fields = new Map([
   ['post', ['target', 'text']],
   ['delete', ['target', 'text']],
   ['approve full', ['target', 'text']],
+  ['approve focused', ['target', 'text']],
   ['test', []]
 ])
 
@@ -22,7 +23,7 @@ function printable(value, limit, multiline = false) {
     !/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u.test(multiline ? value.replaceAll('\n', '') : value)
 }
 
-function valid({ action, target, text, worktree, ...other }) {
+function valid({ action, target, text, worktree, paths, ...other }) {
   const required = fields.get(action)
 
   if (worktree !== undefined && (!acceptsWorktree(action) ||
@@ -30,7 +31,7 @@ function valid({ action, target, text, worktree, ...other }) {
     return false
   }
 
-  if (!required || Object.keys(other).length ||
+  if (!required || Object.keys(other).length || (paths !== undefined && action !== 'approve focused') ||
       (required.includes('text') ? !printable(text, 4000, true) : text !== undefined) ||
       (required.includes('target') ? !printable(target, 512) : target !== undefined)) {
     return false
@@ -54,6 +55,10 @@ function valid({ action, target, text, worktree, ...other }) {
     }
 
     return target === 'remote-branch' && /^refs\/remotes\/[a-zA-Z0-9][\w.-]{0,63}\/[^\n]+$/.test(text)
+  }
+
+  if (action === 'approve focused') {
+    return validFocus(target, paths) && text.startsWith('STATUS: BLOCKED\n')
   }
 
   if (action === 'approve full') {
@@ -103,15 +108,27 @@ export function approvalQueue(listAgents, {
 } = {}) {
   const pending = new Map()
   const receipts = new Map()
+  const history = []
   const closed = new Map()
   let generation = 0
   let token = 0
   let deviceUntil = 0
   let bashUntil = 0
   let codexUntil = 0
+  let focusedUntil = 0
 
-  // Store only the last preview ticket and its outcome, never a proposal or a grant
-  function remember(ticket, status) {
+  // Keep device metadata in memory only, separate from proposals and Mac reviews
+  function report(entry, status, reason = entry.retryReason) {
+    const { session, action } = entry.view
+
+    return {
+      ref: entry.id.slice(0, 8), session, action, status, reason,
+      created: entry.created, at: Date.now(), receivedAt: entry.receivedAt,
+      alerted: entry.alert.received(), previewed: Boolean(entry.ticket)
+    }
+  }
+
+  function remember(ticket, row) {
     if (receipts.size >= 64) {
       const oldest = receipts.keys().next().value
       clearTimeout(receipts.get(oldest).timer)
@@ -120,7 +137,24 @@ export function approvalQueue(listAgents, {
 
     const timer = setTimeout(() => receipts.delete(ticket), 300_000)
     timer.unref()
-    receipts.set(ticket, { status, timer })
+    receipts.set(ticket, { row, timer })
+  }
+
+  function endDevice(entry, status, reason) {
+    const row = report(entry, status, reason)
+    history.unshift(row)
+
+    if (history.length > 32) {
+      history.pop()
+    }
+
+    if (entry.ticket) {
+      remember(entry.ticket, row)
+      delete entry.ticket
+    }
+
+    entry.alert.close()
+    entry.alert = null
   }
 
   async function snapshot(owner, proposal, rechecking = false) {
@@ -179,7 +213,19 @@ export function approvalQueue(listAgents, {
 
     let checkout = null
 
-    if (proposal.action !== 'test' && proposal.action !== 'bash') {
+    if (proposal.action === 'bash') {
+      const { reason, registration } = await inspectBash(proposal.input, cwd)
+
+      if (reason) {
+        record('bash_route', reason)
+
+        return { error: rechecking ? 'scope_changed' : 'fallback' }
+      }
+
+      if (registration) {
+        source.registration = registration
+      }
+    } else if (proposal.action !== 'test') {
       try {
         const { registration, ...scope } = await step('git_scope', () => git(cwd, proposal))
         checkout = scope
@@ -195,12 +241,14 @@ export function approvalQueue(listAgents, {
     const view = { ...proposal, session: name || 'Claude', sessionId, cwd, checkout }
 
     const serialized = JSON.stringify(view)
+    const largeDiff = ['merge', 'approve full', 'approve focused'].includes(proposal.action)
 
-    if (!printable(view.session, 256) || (proposal.action !== 'merge' && serialized.length > 8000)) {
+    // Bash is device-only and must fit the complete encoded preview in fitsDevice
+    if (!printable(view.session, 256) || (!largeDiff && proposal.action !== 'bash' && serialized.length > 8000)) {
       return { error: 'invalid_preview' }
     }
 
-    if (proposal.action === 'merge' && Buffer.byteLength(serialized) > 64 * 1024) {
+    if (largeDiff && Buffer.byteLength(serialized) > 64 * 1024) {
       return { error: 'preview_too_large' }
     }
 
@@ -214,7 +262,6 @@ export function approvalQueue(listAgents, {
 
     clearTimeout(entry.timer)
     clearTimeout(entry.connectionTimer)
-    entry.alert?.close()
     entry.signal.removeEventListener('abort', entry.cancel)
 
     // A slow Git check can cross the deadline before the timer callback runs
@@ -223,8 +270,8 @@ export function approvalQueue(listAgents, {
       reason = undefined
     }
 
-    if (entry.ticket) {
-      remember(entry.ticket, status)
+    if (entry.alert) {
+      endDevice(entry, status, reason)
     }
 
     // Remember delivery only, never the decision or the contents of a closed form
@@ -255,12 +302,6 @@ export function approvalQueue(listAgents, {
 
   // Only the authenticated PermissionRequest hook can enter this path
   function bash(source, input, signal) {
-    if (!bashInput(input)) {
-      record('bash_route', 'invalid_input')
-
-      return { status: 'fallback' }
-    }
-
     if (performance.now() >= bashUntil) {
       record('bash_route', 'adv_unavailable')
 
@@ -312,20 +353,21 @@ export function approvalQueue(listAgents, {
   }
 
   function handoff(entry, reason) {
+    if (Date.now() >= entry.expires) {
+      finish(entry, 'expired')
+
+      return
+    }
+
     if (entry.deviceOnly) {
       record('route', reason)
+      entry.retryReason = reason
       finish(entry, 'fallback')
 
       return
     }
 
-    if (entry.ticket) {
-      remember(entry.ticket, 'stale')
-      delete entry.ticket
-    }
-
-    entry.alert.close()
-    entry.alert = null
+    endDevice(entry, 'handoff', reason)
     clearTimeout(entry.connectionTimer)
     generation = (generation + 1) & 255
     record('route', reason)
@@ -333,6 +375,10 @@ export function approvalQueue(listAgents, {
   }
 
   function remainingConnection(entry) {
+    if (entry.proposal.action === 'approve focused') {
+      return focusedUntil - performance.now()
+    }
+
     if (entry.proposal.action === 'codex') {
       return codexUntil - performance.now()
     }
@@ -471,7 +517,7 @@ export function approvalQueue(listAgents, {
     }
   }
 
-  function summary(receipt) {
+  function summary(receipt, supportsFocused = false) {
     // A final recheck still needs the Bridge even after the buttons disappear
     const active = [...pending.values()].filter(e => e.expires > Date.now())
 
@@ -489,6 +535,7 @@ export function approvalQueue(listAgents, {
     const state = codexReceipts.indexOf(receipt >>> 28)
     deviceUntil = performance.now() + 10_000
     codexUntil = state >= 0 ? deviceUntil : 0
+    focusedUntil = supportsFocused ? deviceUntil : 0
     bashUntil = state >= 0 || receipt >>> 31 ? deviceUntil : 0
 
     if (state >= 0) {
@@ -505,7 +552,7 @@ export function approvalQueue(listAgents, {
         continue
       }
 
-      if (entry.deviceOnly && remainingConnection(entry) <= 0) {
+      if (remainingConnection(entry) <= 0) {
         watchConnection(entry)
         continue
       }
@@ -553,6 +600,12 @@ export function approvalQueue(listAgents, {
 
     entry.deciding = true
 
+    if (entry.alert) {
+      entry.receivedAt = Date.now()
+      entry.retryReason = undefined
+      record('device_answer', 'received')
+    }
+
     if (word !== entry.proposal.action) {
       return finish(entry, word === 'decline' ? 'declined' : 'cancelled')
     }
@@ -565,6 +618,7 @@ export function approvalQueue(listAgents, {
       entry.round = Promise.withResolvers()
       entry.deciding = false
       entry.needsPreview = true
+      entry.retryReason = reason
       record('decision', 'preview_required')
 
       if (entry.alert) {
@@ -593,7 +647,13 @@ export function approvalQueue(listAgents, {
     const reason = await recheck(entry)
 
     if (!entry.alert || entry.deciding || entry.round !== round || pending.get(id) !== entry ||
-        remainingConnection(entry) <= 0 || recheckUnavailable(reason)) {
+        remainingConnection(entry) <= 0) {
+      return null
+    }
+
+    if (recheckUnavailable(reason)) {
+      entry.retryReason = reason
+
       return null
     }
 
@@ -611,7 +671,13 @@ export function approvalQueue(listAgents, {
       return null
     }
 
+    if (entry.ticket) {
+      remember(entry.ticket, report(entry, 'stale', entry.retryReason ?? 'preview_replaced'))
+    }
+
     entry.ticket = randomUUID()
+    entry.receivedAt = undefined
+    entry.retryReason = undefined
     entry.needsPreview = false
 
     return { ticket: entry.ticket, action: entry.proposal.action, expires: entry.expires, body }
@@ -624,18 +690,32 @@ export function approvalQueue(listAgents, {
     return decide(entry, word)
   }
 
-  function outcome(ticket) {
+  function deviceReport(ticket) {
     const entry = ticket && [...pending.values()].find(item => item.ticket === ticket)
 
     if (!entry) {
-      return receipts.get(ticket)?.status ?? 'unknown'
+      return receipts.get(ticket)?.row
     }
 
-    if (Date.now() >= entry.expires) {
-      return 'expired'
+    const status = Date.now() >= entry.expires ? 'expired' : entry.deciding ? 'checking' : 'waiting'
+
+    return report(entry, status)
+  }
+
+  function outcome(ticket) {
+    const status = deviceReport(ticket)?.status
+
+    return status === 'handoff' ? 'stale' : status === 'fallback' ? 'unknown' : status ?? 'unknown'
+  }
+
+  function reports(ticket) {
+    if (ticket === undefined) {
+      return structuredClone(history)
     }
 
-    return entry.deciding ? 'checking' : 'waiting'
+    const row = deviceReport(ticket)
+
+    return row ? [{ ...row }] : []
   }
 
   // Only the original request may act on the decision made on ADV
@@ -727,5 +807,5 @@ export function approvalQueue(listAgents, {
     }
   }
 
-  return { request, bash, codex, list, noticeState, opened, review, summary, preview, answer, outcome }
+  return { request, bash, codex, list, noticeState, opened, review, summary, preview, answer, outcome, reports }
 }
