@@ -4,6 +4,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { claudeFile } from './activity.mjs'
+import { isClaudePermission } from './tool-permission.mjs'
 
 const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/
 const flags = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK
@@ -37,11 +38,11 @@ export function matchesTurn(data, messageId, { source, proposal, created }) {
   }
 
   const calls = last?.message?.content
-  const bash = proposal.action === 'bash'
-  const tool = bash ? 'Bash' : 'mcp__agentdeck_approvals__request'
-  const input = bash ? proposal.input : proposal
+  const permission = isClaudePermission(proposal.action)
+  const tool = permission ? (proposal.action === 'bash' ? 'Bash' : proposal.toolName) : 'mcp__agentdeck_approvals__request'
+  const input = permission ? proposal.input : proposal
 
-  if ((bash && proposal.agentId) || last?.type !== 'assistant' || !Array.isArray(calls) ||
+  if ((permission && proposal.agentId) || last?.type !== 'assistant' || !Array.isArray(calls) ||
       !(Math.abs(Date.parse(last.timestamp) - created) <= 30_000) ||
       !calls.some(block => block.type === 'tool_use' && block.name === tool &&
         isDeepStrictEqual(block.input, input))) {

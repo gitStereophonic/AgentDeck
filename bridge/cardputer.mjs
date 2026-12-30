@@ -121,7 +121,7 @@ function localPeer(ip) {
 
 async function sessions(version = 'ADQ4', receipt) {
   const headers = { 'X-AgentDeck': '1' }
-  const capability = version === 'ADQE' ? 'v7:' : version === 'ADQD' ? 'v6:' : version === 'ADQC' ? 'v5:' : ''
+  const capability = { ADQC: 'v5:', ADQD: 'v6:', ADQE: 'v7:', ADQF: 'v8:' }[version] ?? ''
   const extra = capability || version === 'ADQB' ? 4 : 0
   const choices = version === 'ADQA' || extra !== 0
 
@@ -183,9 +183,9 @@ async function sessions(version = 'ADQ4', receipt) {
 socket.on('message', async (request, peer) => {
   const version = request.toString('latin1', 0, 4)
 
-  const extended = ['ADQB', 'ADQC', 'ADQD', 'ADQE'].includes(version)
+  const extended = ['ADQB', 'ADQC', 'ADQD', 'ADQE', 'ADQF'].includes(version)
 
-  if (request.length !== (extended ? 36 : 32) || !/^ADQ[2-9ABCDE]$/.test(version) ||
+  if (request.length !== (extended ? 36 : 32) || !/^ADQ[2-9ABCDEF]$/.test(version) ||
       performance.now() - last < 500 || !localPeer(peer.address)) {
     return
   }
