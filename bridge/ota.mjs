@@ -1,15 +1,18 @@
-import { createHash, verify } from 'node:crypto'
 import { lstatSync, readFileSync, readdirSync } from 'node:fs'
+import {
+  authentic, cycleProfile, digest, firstCycleBuild, header, headerSize,
+  maxCycleManifest, maxManifest, slotSize
+} from '../firmware/ota-manifest.mjs'
+
+export { digest, slotSize }
 
 export const folder = new URL('../firmware/.agentdeck/', import.meta.url)
 export const releases = new URL('ota/', folder)
-export const slotSize = 0x180000
-export const digest = bytes => createHash('sha256').update(bytes).digest()
 let cached
 
 // Both publication and recovery must preserve the ability to pair and update again
 export function compatibleImage(image, tag, host, publicKey, pair) {
-  return Boolean(host && publicKey && pair.length === 32 &&
+  return Boolean(host && publicKey && pair.length === 32 && pair.some(Boolean) &&
     image.length >= 65536 && image.length <= slotSize && image.length % 16 === 0 &&
     image[0] === 0xe9 && image.readUInt16LE(12) === 9 && image[23] === 1 &&
     image.readUInt32LE(32) === 0xabcd5432 && image.includes(tag + '\0') &&
@@ -32,8 +35,8 @@ export function versions(directory = releases) {
   return builds.sort((a, b) => b - a)
 }
 
-export function latest() {
-  return versions()[0] ?? 0
+export function latest(directory = releases) {
+  return versions(directory)[0] ?? 0
 }
 
 export function readPackage(version, directory = releases) {
@@ -44,23 +47,35 @@ export function readPackage(version, directory = releases) {
   const file = new URL(version + '.adv', directory)
   const stats = lstatSync(file)
 
-  if (!stats.isFile() || stats.size < 54 || stats.size > slotSize + 117) {
+  if (!stats.isFile() || stats.size < 54 || stats.size > slotSize + maxManifest + maxCycleManifest) {
     throw new Error('Invalid OTA package size or type')
   }
 
   const bytes = readFileSync(file)
-  const manifest = bytes.subarray(0, 45 + bytes[44])
-  const image = bytes.subarray(manifest.length)
+  const manifest = bytes.subarray(0, headerSize + 1 + bytes[headerSize])
+  const size = manifest.readUInt32LE(8)
+  const image = bytes.subarray(manifest.length, manifest.length + size)
+  const hash = digest(image)
   const publicKey = readFileSync(new URL('../ota-public.pem', directory))
 
-  if (manifest.toString('ascii', 0, 4) !== 'ADV1' || manifest.readUInt32LE(4) !== version ||
-      manifest.readUInt32LE(8) !== image.length || !image.length || image.length > slotSize ||
-      !digest(image).equals(manifest.subarray(12, 44)) || manifest.length > 117 ||
-      !verify('sha256', manifest.subarray(0, 44), publicKey, manifest.subarray(45))) {
+  if (!size || size > slotSize || image.length !== size ||
+      !authentic(manifest, header('ADV1', version, size, hash), publicKey)) {
     throw new Error('Invalid OTA package')
   }
 
-  return { version, manifest, image, modified: stats.mtime }
+  // Older clients receive only ADV1 and the image, never the appended profile
+  const tail = bytes.subarray(manifest.length + size)
+
+  if (version >= firstCycleBuild) {
+    if (size < 65536 || size % 16 || !image.includes(cycleProfile + '\0') ||
+        !authentic(tail, header('ACY1', version, size, hash), publicKey)) {
+      throw new Error('Invalid OTA cycle profile')
+    }
+  } else if (tail.length) {
+    throw new Error('Unexpected OTA package trailer')
+  }
+
+  return { version, manifest, cycle: tail.length ? tail : null, image, modified: stats.mtime }
 }
 
 // Only complete, signed packages are visible to paired devices

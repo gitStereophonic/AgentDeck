@@ -1,7 +1,8 @@
-import { createPublicKey, generateKeyPairSync, sign } from 'node:crypto'
+import { createPublicKey, generateKeyPairSync } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { compatibleImage, digest, folder, latest, releases } from '../bridge/ota.mjs'
 import { labelFor, releaseNotes, releaseTag, series } from './archive.mjs'
+import { cycleProfile, firstCycleBuild, header, signed } from './ota-manifest.mjs'
 
 const privateFile = new URL('ota-signing.pem', folder)
 const publicFile = new URL('ota-public.pem', folder)
@@ -16,8 +17,7 @@ if (!['prepare', 'publish'].includes(action) || process.argv.length > (action ==
 mkdirSync(releases, { recursive: true, mode: 0o700 })
 // The signed OTA counter must stay ahead of all previously installed builds
 const previous = latest()
-// Partition diagnostics ship with v1.14
-const version = Math.max(series.first + 14, previous + 1)
+const version = Math.max(firstCycleBuild, previous + 1)
 const label = labelFor(version)
 const tag = releaseTag(version)
 
@@ -51,13 +51,13 @@ if (action === 'prepare') {
     throw new Error('Rebuild AgentDeck ADV with the current host, version and keys before publishing')
   }
 
-  const header = Buffer.alloc(44)
-  header.write('ADV1')
-  header.writeUInt32LE(version, 4)
-  header.writeUInt32LE(image.length, 8)
+  if (!image.includes(cycleProfile + '\0')) {
+    throw new Error('Rebuild with utility cycle support before publishing')
+  }
+
   const hash = digest(image)
-  hash.copy(header, 12)
-  const signature = sign('sha256', header, privateKey)
+  const legacy = signed(header('ADV1', version, image.length, hash), privateKey)
+  const cycle = signed(header('ACY1', version, image.length, hash), privateKey)
   const notes = releaseNotes(version, hash, builtAt, process.argv[3] ?? '', privateKey)
   const staging = new URL(version + '-' + process.pid + '.tmp', releases)
   const metadata = new URL(version + '-' + process.pid + '.json.tmp', releases)
@@ -68,7 +68,7 @@ if (action === 'prepare') {
   }
 
   // The Bridge discovers the release only when the package becomes visible
-  writeFileSync(staging, Buffer.concat([header, Buffer.from([signature.length]), signature, image]), fresh)
+  writeFileSync(staging, Buffer.concat([legacy, image, cycle]), fresh)
   writeFileSync(metadata, notes, fresh)
   renameSync(metadata, new URL(version + '.json', releases))
   renameSync(staging, target)
