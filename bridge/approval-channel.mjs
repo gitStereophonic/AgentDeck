@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { approvalLifetime, approvalQueue } from './approvals.mjs'
 import { notifyCodex, verifyPermissionOrigin } from './approval-notify.mjs'
+import { permissionSource } from './approval-origin.mjs'
 import { isClaudePermission } from './tool-permission.mjs'
 import { localPrompts } from './local-prompts.mjs'
 import { deviceApproval, fitsDevice } from './device-approvals.mjs'
@@ -169,12 +170,12 @@ async function serve(socket, queue, questions, prompts) {
     send({ result: { status: 'recorded' } })
   } else if (peer.role === 'bash-hook' && (request.op === 'bash' ||
       (request.op === 'bash_agent' && request.agentId !== undefined))) {
-    const source = { sessionId: request.sessionId, cwd: request.cwd, pid: peer.pid }
+    const source = permissionSource(peer.pid, request, signal)
     const result = await step('bash_permission', () => queue.bash(source, request.input, signal, request.agentId),
       r => r.status)
     send({ result })
   } else if (peer.role === 'bash-hook' && request.op === 'tool') {
-    const source = { sessionId: request.sessionId, cwd: request.cwd, pid: peer.pid }
+    const source = permissionSource(peer.pid, request, signal)
     const result = await step('tool_permission', () => queue.tool(source, request, signal), r => r.status)
     send({ result })
   } else if (request.op === 'scratch' && ['claude', 'codex'].includes(peer.role)) {

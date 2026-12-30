@@ -51,7 +51,9 @@ export async function toolPermission(event, call, signal) {
   }
 
   const { action, ...fields } = proposal
-  const result = await call({ op: action, sessionId: event.session_id, cwd: event.cwd, ...fields }, signal)
+  const result = await call({
+    op: action, sessionId: event.session_id, cwd: event.cwd, promptId: event.prompt_id, ...fields
+  }, signal)
 
   if (signal.aborted || result?.action !== action || typeof result.id !== 'string' ||
       !requestId.test(result.id) || !['approved', 'declined'].includes(result.status)) {

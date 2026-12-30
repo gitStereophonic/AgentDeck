@@ -77,7 +77,7 @@ export async function bashPermission(event, call, signal, report) {
 
   // Older bridges must never mistake a subagent for the parent session
   const op = event.agent_id === undefined ? 'bash' : 'bash_agent'
-  const result = await call({ op, sessionId, cwd, input, agentId: event.agent_id }, signal)
+  const result = await call({ op, sessionId, cwd, input, agentId: event.agent_id, promptId: event.prompt_id }, signal)
 
   if (signal.aborted || result?.action !== 'bash' || !['approved', 'declined'].includes(result.status)) {
     return record('bash_hook', signal.aborted ? 'cancelled' : 'bridge_fallback')
