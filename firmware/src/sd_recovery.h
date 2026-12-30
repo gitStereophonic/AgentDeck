@@ -11,6 +11,10 @@ struct Recovery {
   uint8_t mhz = 16, failedMHz = 0, code = 0, data = 0, streak = 0;
   Step problem = Init;
 
+  bool needsReset(uint8_t cmd0Error) const {
+    return streak && problem == Init && code == cmd0Error;
+  }
+
   void start() {
     ++attempts;
     waitMs = 0;

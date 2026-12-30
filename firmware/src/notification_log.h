@@ -5,6 +5,7 @@
 #include <esp_crc.h>
 #include <esp_timer.h>
 #include "sd_recovery.h"
+#include "sd_reset.h"
 
 namespace Offline {
 void serviceCard();
@@ -157,18 +158,44 @@ bool sameCard() {
   return false;
 }
 
+constexpr uint8_t cardSelect = 12;
+
+struct ResetBus {
+  void begin(uint32_t hz) { SPI.beginTransaction(SPISettings(hz, MSBFIRST, SPI_MODE0)); }
+  void select(bool active) { digitalWrite(cardSelect, active ? LOW : HIGH); }
+  uint8_t transfer(uint8_t byte) { return SPI.transfer(byte); }
+  void end() { SPI.endTransaction(); }
+  void pause() { delay(100); }
+};
+
 bool mountCard() {
   linkFailed = false;
   recovery.start();
   publish(Loading);
   // SdFat ends the bus even with USER_SPI_BEGIN, including after a failed probe
-  pinMode(12, OUTPUT);
-  digitalWrite(12, HIGH);
-  SPI.begin(40, 39, 14, 12);
+  pinMode(cardSelect, OUTPUT);
+  digitalWrite(cardSelect, HIGH);
+  SPI.begin(40, 39, 14, cardSelect);
   delay(100);
+
+  if (recovery.needsReset(SD_CARD_ERROR_CMD0)) {
+    ResetBus bus;
+    const auto result = resetCard(bus);
+    Serial.printf("DECK sd=reset try=%u result=%u\n", unsigned(recovery.attempts), unsigned(result));
+
+    if (result == ResetResult::Busy) {
+      SPI.end();
+      recovery.fail(Init, SD_CARD_ERROR_CMD0, 0, millis());
+
+      return false;
+    }
+
+    delay(10);
+  }
+
   cid_t id;
 
-  if (!card.cardBegin(SdSpiConfig(12, USER_SPI_BEGIN | SHARED_SPI, SD_SCK_MHZ(recovery.mhz), &SPI))) {
+  if (!card.cardBegin(SdSpiConfig(cardSelect, USER_SPI_BEGIN | SHARED_SPI, SD_SCK_MHZ(recovery.mhz), &SPI))) {
     report(Init);
   } else if (!card.card()->readCID(&id)) {
     report(Identity);

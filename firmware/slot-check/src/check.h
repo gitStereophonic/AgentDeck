@@ -1,11 +1,44 @@
 #pragma once
 
+#include <stdio.h>
 #include <stddef.h>
 #include <stdint.h>
 
 namespace SlotCheck {
 constexpr size_t limit = 0x180000;
 enum class Result { WrongSlot, Failed, Ready };
+
+constexpr uint8_t sdSelect = 12, sdClock = 40, sdMosi = 14, sdMiso = 39;
+
+// Bias inputs only and deselect the card before changing the clock pin
+template<class Pins>
+bool parkSd(Pins& pins) {
+  if (!pins.input(sdSelect, true)) {
+    return false;
+  }
+
+  pins.settle();
+
+  return pins.high(sdSelect) && pins.input(sdMosi, true) &&
+    pins.input(sdMiso, true) && pins.input(sdClock, false);
+}
+
+struct SdLevels {
+  bool configured, selectedHigh, clockHigh, mosiHigh, misoHigh;
+
+  bool idle() const {
+    return configured && selectedHigh && !clockHigh && mosiHigh && misoHigh;
+  }
+};
+
+template<class Pins>
+SdLevels sampleSd(Pins& pins, bool configured) {
+  if (!configured) {
+    return {};
+  }
+
+  return {true, pins.high(sdSelect), pins.high(sdClock), pins.high(sdMosi), pins.high(sdMiso)};
+}
 
 // Hash the complete standalone binary, including its appended image digest
 template<class Read, class Hash>
@@ -44,7 +77,7 @@ Result fingerprint(size_t length, Read read, Hash& hash, char* prefix) {
 }
 
 template<class Display>
-void draw(Display& lcd, Result result, const char* prefix) {
+void draw(Display& lcd, Result result, const char* prefix, const SdLevels& sd) {
   const bool ready = result == Result::Ready;
   const uint16_t color = ready ? 0x77d8 : 0xfcc5;
   lcd.fillScreen(0x0863);
@@ -65,8 +98,17 @@ void draw(Display& lcd, Result result, const char* prefix) {
     lcd.drawString(prefix, 120, 89);
   }
 
-  lcd.fillRect(0, 113, 240, 22, 0x2148);
+  char line[40] = "SD pin setup failed";
+
+  if (sd.configured) {
+    snprintf(line, sizeof(line), "SD  CS%d  CLK%d  MOSI%d  MISO%d",
+      sd.selectedHigh, sd.clockHigh, sd.mosiHigh, sd.misoHigh);
+  }
+
   lcd.setTextSize(1);
+  lcd.setTextColor(sd.idle() ? 0x77d8 : 0xfcc5);
+  lcd.drawString(line, 120, 105);
+  lcd.fillRect(0, 113, 240, 22, 0x2148);
   lcd.setTextColor(0x67df);
   lcd.drawString(ready ? "M5Launcher  >  AgentDeck B" : "Check the layout on the Mac", 120, 124);
 }
