@@ -1,4 +1,5 @@
 #include <cassert>
+#include <cstring>
 #include <vector>
 #include "../src/sd_recovery.h"
 #include "../src/sd_reset.h"
@@ -13,6 +14,7 @@ struct Bus {
   bool active = false, selected = false, held = false, allLow = false;
   uint32_t time = 0, tick = 1, releaseAfter = 0;
   ResetTrace trace;
+  std::vector<uint8_t> stream;
   std::vector<uint8_t> bytes;
 
   uint32_t now() { return time; }
@@ -63,6 +65,10 @@ struct Bus {
 
     if (pos < fill) {
       assert(byte == 0xff);
+
+      if (!stream.empty()) {
+        return stream[pos % stream.size()];
+      }
 
       return allLow || (pos < busy && pos != 2) ? 0 : 0xff;
     }
@@ -240,6 +246,81 @@ void zeroChecks() {
   assert(!card.lastRequested && card.recoveries == 1 && card.attempts == 3 && !card.waitMs);
 }
 
+void probeChecks() {
+  Bus mixed;
+  mixed.stream = {0, 0xff, 0xff, 0xfe};
+  mixed.fill = 8192;
+  mixed.time = UINT32_MAX - 20;
+  mixed.tick = 60;
+  assert(mixed.reset(0) == ResetResult::Busy);
+  const auto& fast = mixed.trace.fast;
+  assert(fast.zeros == 131 && fast.ones == 262 && fast.other() == 130);
+  assert(fast.maxFF == 2 && fast.eligibleFF == 2 && fast.stop == DrainStop::Bytes);
+
+  for (auto p : {mixed.trace.slow, mixed.trace.gpio}) {
+    assert(p.bytes == 640 && p.zeros == 160 && p.ones == 320 && p.other() == 160);
+    assert(!p.sent && p.elapsed == 600 && p.stop == DrainStop::Time);
+  }
+
+  Bus early;
+  early.fill = 8192;
+  early.stream.assign(8192, 0);
+  early.stream[520] = 0xff;
+
+  for (unsigned i = 0; i < 514; ++i) {
+    early.stream[i] = 0xff;
+  }
+
+  assert(early.reset(0) == ResetResult::Busy);
+  assert(early.trace.fast.maxFF == 514 && early.trace.fast.eligibleFF == 1);
+  assert(early.trace.gpio.stop == DrainStop::Bytes && early.trace.gpio.bytes == 8192);
+  assert(early.trace.gpio.elapsed == 128 && !early.trace.gpio.sent);
+
+  struct AtLimit : Bus {
+    void relax() { time += bytes.size() == 64 ? 92 : 4; }
+  } limit;
+  limit.active = limit.selected = true;
+  limit.fill = 8192;
+  limit.allLow = true;
+  Probe final;
+  assert(!drain(limit, final, true) && final.stop == DrainStop::Both);
+  assert(final.elapsed == 600 && final.bytes == 8192 && final.zeros == final.bytes);
+  assert(final.result == ResetResult::Low && !final.maxFF && !final.other());
+
+  Bus free;
+  assert(free.reset(0) == ResetResult::Idle);
+  assert(free.trace.fast.ones == 515 && free.trace.fast.maxFF == 515);
+  assert(free.trace.fast.eligibleFF == 515 && free.trace.fast.stop == DrainStop::Free);
+  assert(free.trace.slow.stop == DrainStop::None && !free.trace.slow.bytes);
+  Bus held;
+  held.held = true;
+  assert(held.reset(0) == ResetResult::Held);
+  assert(held.trace.gpio.stop == DrainStop::None && !held.trace.gpio.bytes);
+
+  char line[256];
+  const size_t size = mixed.trace.format(line, sizeof(line), UINT32_MAX, 1, 0, false);
+  assert(size == strlen(line) && size < 256 && line[size - 1] == '\n');
+  assert(strchr(line, '\n') == line + size - 1);
+  assert(strstr(line, "DECK sd=probe try=4294967295 sd=0100 auto=1 "));
+  assert(strstr(line, "400=Busy/Bytes,523,131,262,130,2,2,0,B3B,-"));
+  assert(strstr(line, "100=Busy/Time,640,160,320,160,2,2,600,B3B,-"));
+  assert(strstr(line, "gpio=Busy/Time,640,160,320,160,2,2,600,B3B,-"));
+  assert(!mixed.trace.format(line, 40, 7, 1, 0, false));
+  assert(free.trace.format(line, sizeof(line), 9, 1, 255, true));
+  assert(strstr(line, "sd=01FF auto=0 400=Idle/Free,515,0,515,0,515,515,0,B3B,01 100=- gpio=-"));
+  Probe largest;
+  largest.result = ResetResult::Rejected;
+  largest.stop = DrainStop::Bytes;
+  largest.elapsed = UINT32_MAX;
+  largest.bytes = largest.maxFF = largest.eligibleFF = 8192;
+  largest.zeros = largest.ones = 3000;
+  largest.sent = true;
+  ResetTrace worst{largest, largest, largest};
+  assert(worst.format(line, sizeof(line), UINT32_MAX, 1, 255, false) > 0);
+  assert(strlen(line) < sizeof(line) && strstr(line, "gpio=Reject/Bytes"));
+  assert(!worst.format(line, strlen(line), UINT32_MAX, 1, 255, false));
+}
+
 void automaticChecks() {
   Recovery card;
   card.start();
@@ -270,6 +351,7 @@ void automaticChecks() {
 int main() {
   resetChecks();
   zeroChecks();
+  probeChecks();
   automaticChecks();
   Recovery card;
   card.start();

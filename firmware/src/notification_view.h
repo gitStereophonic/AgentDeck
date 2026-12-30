@@ -4,7 +4,7 @@ namespace NoticeView {
 using namespace NoticeLog;
 constexpr uint16_t muted = 0xb59c;
 const char* kinds[] = {"Input", "Done", "Error"};
-bool active, editing, failed, diagnostics;
+bool active, editing, failed, diagnostics, probePage;
 int field, position, agent = -1, kind = -1;
 char project[18];
 char previousProject[18];
@@ -18,7 +18,7 @@ bool confirming, promptShown;
 void open() {
   checkCard.store(true);
   active = true;
-  editing = failed = pinned = diagnostics = false;
+  editing = failed = pinned = diagnostics = probePage = false;
   confirming = promptShown = false;
   highlighted = {};
   position = 0;
@@ -67,6 +67,20 @@ void key(Keyboard_Class& keys, const Keyboard_Class::KeysState& input) {
 
   const char c = input.word.empty() ? 0 : input.word.back();
   const bool back = keys.isKeyPressed('`') || input.del;
+
+  if (probePage) {
+    if (back || c == ',' || c == '/' || c == 'd' || c == 'j') {
+      probePage = false;
+    }
+
+    return;
+  }
+
+  if (!editing && !confirming && (diagnostics || state.load() != Ready) && (c == ',' || c == '/')) {
+    diagnostics = probePage = true;
+
+    return;
+  }
 
   if (diagnostics) {
     if (c == 'r') {
@@ -212,7 +226,48 @@ void filters() {
     "Up/Down  < > change  Enter save  Esc", 120, 121, failed || shorter ? TFT_YELLOW : muted);
 }
 
+void drawProbes(State status, const Recovery& info) {
+  char line[48];
+  const bool requested = status == Ready ? info.lastRequested : info.requested;
+  snprintf(line, sizeof(line), "microSD  %s  Try %u", requested ? "Requested" : "Auto", unsigned(info.attempts));
+  text(line, 120, 20, TFT_WHITE);
+  text("< > / Esc back", 120, 121, muted);
+
+  if (info.trace.fast.result == ResetResult::Skipped) {
+    text("No probe data for this try", 120, 68, muted);
+
+    return;
+  }
+
+  text("Bus    00   FF  Oth  Max  Win Stop ", 120, 36, muted);
+  const Probe* probes[] = {&info.trace.fast, &info.trace.slow, &info.trace.gpio};
+  const char* buses[] = {"400", "100", "GPIO"};
+
+  for (unsigned i = 0; i < 3; ++i) {
+    const Probe& p = *probes[i];
+
+    if (p.bytes) {
+      snprintf(line, sizeof(line), "%-4s %4u %4u %4u %4u %4u %-5s", buses[i], unsigned(p.zeros),
+               unsigned(p.ones), p.other(), unsigned(p.maxFF), unsigned(p.eligibleFF), p.reason());
+    } else {
+      snprintf(line, sizeof(line), "%-4s %4s %4s %4s %4s %4s %-5s", buses[i], "-", "-", "-", "-", "-", p.label());
+    }
+
+    text(line, 120, 51 + i * 16, blocked(p.result) ? TFT_YELLOW : TFT_WHITE);
+  }
+
+  snprintf(line, sizeof(line), "ms  %u / %u / %u", unsigned(info.trace.fast.elapsed),
+           unsigned(info.trace.slow.elapsed), unsigned(info.trace.gpio.elapsed));
+  text(line, 120, 101, muted);
+}
+
 void drawStorage(State status, const Recovery& info) {
+  if (probePage) {
+    drawProbes(status, info);
+
+    return;
+  }
+
   const char* messages[] = {"Card init failed", "Cannot read card ID", "Cannot mount FAT/exFAT",
                             "Cannot read or write log", "Card link lost", "Different card detected"};
   const bool ready = status == Ready;
@@ -262,7 +317,8 @@ void drawStorage(State status, const Recovery& info) {
     text(line, 120, 103, ready ? muted : TFT_YELLOW);
   }
 
-  text(waiting ? "R retry now    Esc back" : ready ? "M storage   Esc back" : "Esc back", 120, 121, muted);
+  text(waiting ? "<> stats   R retry   Esc back" : ready ? "<> stats   M storage   Esc back" :
+       "<> stats   Esc back", 120, 121, muted);
 }
 
 void draw() {

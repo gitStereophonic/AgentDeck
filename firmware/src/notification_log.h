@@ -220,20 +220,8 @@ struct ResetBus : CardLines {
 
     parkCard();
     attachCard();
-    Serial.printf("DECK sd=gpio result=%u\n", unsigned(probe.result));
   }
 };
-
-void logProbe(const char* bus, const Probe& probe) {
-  if (probe.result == ResetResult::Skipped) {
-    return;
-  }
-
-  Serial.printf("DECK sd=probe try=%u bus=%s result=%s bytes=%u pins=%X/%X/%X sent=%u response=%02X\n",
-                unsigned(recovery.attempts), bus, probe.label(), unsigned(probe.bytes),
-                unsigned(probe.before), unsigned(probe.selected), unsigned(probe.released),
-                unsigned(probe.sent), unsigned(probe.response));
-}
 
 bool mountCard() {
   linkFailed = false;
@@ -247,10 +235,13 @@ bool mountCard() {
   if (recovery.needsReset(SD_CARD_ERROR_CMD0)) {
     ResetBus bus;
     const auto result = resetCard(bus, recovery.data, recovery.trace);
-    logProbe("400", recovery.trace.fast);
-    logProbe("100", recovery.trace.slow);
-    logProbe("gpio", recovery.trace.gpio);
-    Serial.printf("DECK sd=reset try=%u result=%u\n", unsigned(recovery.attempts), unsigned(result));
+    char line[256];
+    const size_t length = recovery.trace.format(line, sizeof(line), recovery.attempts, recovery.code,
+                                                recovery.data, recovery.requested);
+
+    if (length) {
+      Serial.write(reinterpret_cast<const uint8_t*>(line), length);
+    }
 
     if (blocked(result) || (recovery.data == 0 && result != ResetResult::Idle)) {
       SPI.end();

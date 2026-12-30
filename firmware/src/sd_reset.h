@@ -1,16 +1,32 @@
 #pragma once
 
 #include <stdint.h>
+#include <stdio.h>
 
 namespace NoticeLog {
 enum class ResetResult : uint8_t { Busy, NoReply, Rejected, Idle, Low, Held, Skipped };
+enum class DrainStop : uint8_t { None, Free, Bytes, Time, Both };
 
 struct Probe {
   ResetResult result = ResetResult::Skipped;
-  uint16_t bytes = 0;
+  DrainStop stop = DrainStop::None;
+  uint16_t bytes = 0, zeros = 0, ones = 0, maxFF = 0, eligibleFF = 0;
+  uint32_t elapsed = 0;
   uint8_t before = 0, selected = 0, released = 0;
   uint8_t response = 0xff;
   bool sent = false;
+
+  unsigned other() const { return bytes - zeros - ones; }
+
+  const char* reason() const {
+    switch (stop) {
+      case DrainStop::Free: return "Free";
+      case DrainStop::Bytes: return "Bytes";
+      case DrainStop::Time: return "Time";
+      case DrainStop::Both: return "Both";
+      default: return "-";
+    }
+  }
 
   const char* label() const {
     switch (result) {
@@ -27,6 +43,54 @@ struct Probe {
 
 struct ResetTrace {
   Probe fast, slow, gpio;
+
+  size_t format(char* line, size_t capacity, uint32_t attempt, uint8_t code, uint8_t data, bool requested) const {
+    const int header = snprintf(line, capacity, "DECK sd=probe try=%u sd=%02X%02X auto=%u",
+                                unsigned(attempt), unsigned(code), unsigned(data), unsigned(!requested));
+
+    if (header < 0 || size_t(header) >= capacity) {
+      return 0;
+    }
+
+    size_t used = header;
+    const Probe* probes[] = {&fast, &slow, &gpio};
+    const char* names[] = {"400", "100", "gpio"};
+
+    for (unsigned i = 0; i < 3; ++i) {
+      const Probe& p = *probes[i];
+      int n;
+
+      if (p.result == ResetResult::Skipped) {
+        n = snprintf(line + used, capacity - used, " %s=-", names[i]);
+      } else {
+        char reply[3] = "-";
+
+        if (p.sent) {
+          snprintf(reply, sizeof(reply), "%02X", unsigned(p.response));
+        }
+
+        n = snprintf(line + used, capacity - used, " %s=%s/%s,%u,%u,%u,%u,%u,%u,%u,%X%X%X,%s",
+                     names[i], p.label(), p.reason(), unsigned(p.bytes), unsigned(p.zeros), unsigned(p.ones),
+                     p.other(), unsigned(p.maxFF), unsigned(p.eligibleFF), unsigned(p.elapsed),
+                     unsigned(p.before), unsigned(p.selected), unsigned(p.released), reply);
+      }
+
+      if (n < 0 || size_t(n) >= capacity - used) {
+        return 0;
+      }
+
+      used += n;
+    }
+
+    if (capacity - used < 2) {
+      return 0;
+    }
+
+    line[used++] = '\n';
+    line[used] = 0;
+
+    return used;
+  }
 };
 
 // Sample CS, CLK, MOSI and MISO from bit 3 down to bit 0
@@ -46,28 +110,47 @@ bool drain(Bus& bus, Probe& probe, bool extended) {
   const uint32_t start = bus.now();
   const unsigned limit = extended ? 8192 : block + quiet;
   unsigned high = 0;
-  bool allLow = true;
 
   for (unsigned count = 1; count <= limit; ++count) {
     const uint8_t value = bus.transfer(0xff);
     probe.bytes = count;
-    allLow &= value == 0;
+    probe.zeros += value == 0;
+    probe.ones += value == 0xff;
     high = value == 0xff ? high + 1 : 0;
 
+    if (high > probe.maxFF) {
+      probe.maxFF = high;
+    }
+
+    // A run can start before the block boundary and still qualify at it
+    if (count >= block && high > probe.eligibleFF) {
+      probe.eligibleFF = high;
+    }
+
     if (count >= block && high >= quiet) {
+      probe.stop = DrainStop::Free;
+      probe.elapsed = bus.now() - start;
+
       return true;
     }
 
     if (extended && count % 64 == 0) {
       bus.relax();
+      probe.elapsed = bus.now() - start;
 
-      if (bus.now() - start >= 600) {
+      if (probe.elapsed >= 600) {
+        probe.stop = count == limit ? DrainStop::Both : DrainStop::Time;
         break;
       }
     }
   }
 
-  probe.result = allLow ? ResetResult::Low : ResetResult::Busy;
+  if (probe.stop == DrainStop::None) {
+    probe.stop = DrainStop::Bytes;
+    probe.elapsed = bus.now() - start;
+  }
+
+  probe.result = probe.zeros == probe.bytes ? ResetResult::Low : ResetResult::Busy;
 
   return false;
 }
