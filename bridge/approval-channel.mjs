@@ -192,7 +192,7 @@ async function serve(socket, queue, questions) {
       await verifyDevice('/approval', request.body, request.proof)) {
     const data = Buffer.from(request.body, 'hex')
     const op = ['list', 'preview', 'decision', 'question', 'choices', 'handoff', null, 'outcome',
-      'question_check', null, null, 'history'][data[0] - 20]
+      'question_check', null, null, 'history', null, null, null, 'bash_page'][data[0] - 20]
     const question = [23, 24, 25, 28].includes(data[0])
     const reply = await step('device_' + (op ?? 'other'), () =>
       question ? questions.device(data) : deviceApproval(queue, data))

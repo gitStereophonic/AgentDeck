@@ -12,7 +12,7 @@ let live = localBridge
 let lists = [[], []]
 let demoChats = []
 let sessionMenu = null
-let scratchDemo = null
+let reviewDemo = null
 const pinned = [null, null]
 const picker = $('select')
 const mode = $('#mode')
@@ -1255,9 +1255,15 @@ function report() {
     preview = null
   }
 
-  const blocked = asleep || !!panel || diagnostics || !!scratchDemo
+  const blocked = asleep || !!panel || diagnostics || !!reviewDemo
   $('#scratchButton').hidden = localBridge || !!wifi || !!preview
-  $('#scratchControls').hidden = asleep || !scratchDemo
+  $('#bashButton').hidden = $('#scratchButton').hidden
+  $('#scratchControls').hidden = asleep || !reviewDemo
+
+  for (const key of ['ArrowUp', 'ArrowDown', 'Backspace']) {
+    $('#scratchControls [data-key="' + key + '"]').hidden = !reviewDemo?.chunks || !reviewDemo.page
+  }
+
   effectsPanel.hidden = blocked || live || !!wifi || !!preview || !!inbox || !!sessionMenu
   $('#controls').hidden = blocked || !!inbox || !!sessionMenu
   $('#settingsControls').hidden = asleep || !panel
@@ -1305,14 +1311,16 @@ function report() {
     } else if (diagnostics) {
       reportConnection()
       drawConnection()
-    } else if (scratchDemo) {
-      const { read, page, result } = scratchDemo
+    } else if (reviewDemo) {
+      const { read, page, result } = reviewDemo
       caption.textContent = 'FN+A · ДЕМО'
-      $('output').textContent = 'Учебный пример. Решение не отправляется, файлы не удаляются'
+      $('output').textContent = reviewDemo.chunks
+        ? 'Демо без запуска команд. ← → страницы, ↑ ↓ части, Del возвращает к сводке'
+        : 'Учебный пример. Решение не отправляется, файлы не удаляются'
       $('#scratchControls [data-key="y"]').disabled = !!result || !!page || !read
       $('#scratchControls [data-key="n"]').disabled = !!result || !!page
       $('#scratchControls [data-key="Enter"]').disabled = !!result
-      drawScratch()
+      drawReviewDemo()
     } else {
       reportSettings()
       drawSettings()
@@ -1929,8 +1937,77 @@ function drawWifi() {
 }
 
 // Offline example only, with no identifiers or tickets from the live queue
-function drawScratch() {
-  const { page, read, result } = scratchDemo
+function bashDemo() {
+  const files = Array.from({ length: 660 }, (_, i) => 'src/module-' + String(i + 1).padStart(4, '0') + '/app.js')
+  const command = 'git diff --stat -- ' + files.join(' ')
+  const body = 'action "bash"\nsession "Example"\ncwd "/demo"\ncommand ' + JSON.stringify(command)
+  const chunks = body.match(/[\s\S]{1,9120}/g).map(chunk => {
+    const lines = chunk.split('\n').flatMap(line => line.match(/.{1,38}/g) || [''])
+
+    return Array.from({ length: Math.ceil(lines.length / 8) }, (_, i) => lines.slice(i * 8, i * 8 + 8))
+  })
+
+  return { page: 0, index: 0, read: true, result: '', chunks, command }
+}
+
+function drawBashDemo() {
+  const { index, page, chunks, result, command } = reviewDemo
+  const title = 'DEMO / Bash  ' + (index + 1) + '/' + chunks.length
+  const summary = ['session "Example"', 'cwd "/demo"', ...('command "' + command.slice(0, 215) + '...').match(/.{1,38}/g)]
+  const lines = result ? [result, 'No command executed'] : page ? chunks[index][page - 1] : summary
+  box(0, 0, 240, 135, '#0b243d')
+  box(0, 0, 240, 20, page ? '#185c96' : '#9a2538')
+  text(title, 7, 14, '#fff', 10, 'left')
+  text(result ? 'Result' : page ? page + '/' + chunks[index].length : 'Brief', 230, 14, '#fff', 10, 'right')
+  lines.forEach((line, i) => {
+    const highlight = !result && (index || page > 1 || i >= (page ? 3 : 2))
+    text(line, 5, 31 + i * 11, highlight ? '#ffdf85' : '#fff', 10, 'left')
+  })
+  box(0, 117, 240, 18, '#214466')
+  const hint = page ? 'Del brief  < > page  Up/Down part' : 'Y run once   N deny   Enter details'
+  text(result ? 'Esc  Exit demo' : hint, 120, 130, '#fff')
+}
+
+function bashDemoKey(key) {
+  const d = reviewDemo
+  const last = d.chunks[d.index].length
+
+  if (!d.page) {
+    if (key === 'Enter' || key === 'Backspace' || key === ',') {
+      d.page = 1
+    } else if (key === 'n' || key === 'y') {
+      d.result = key === 'n' ? 'Declined' : 'Allowed once'
+    }
+  } else if (key === 'Backspace') {
+    d.index = d.page = 0
+  } else if (key === ',' && d.page === 1 && d.index) {
+    d.page = d.chunks[--d.index].length
+  } else if (key === ',') {
+    d.page--
+  } else if (key === ';' && d.index) {
+    d.index--
+    d.page = 1
+  } else if (key === '.' && d.index + 1 < d.chunks.length) {
+    d.index++
+    d.page = 1
+  } else if (key === 'Enter' || key === '/') {
+    if (d.page < last) {
+      d.page++
+    } else if (d.index + 1 < d.chunks.length) {
+      d.index++
+      d.page = 1
+    } else if (key === 'Enter') {
+      d.index = d.page = 0
+    }
+  }
+}
+
+function drawReviewDemo() {
+  if (reviewDemo.chunks) {
+    return drawBashDemo()
+  }
+
+  const { page, read, result } = reviewDemo
   const agent = agents[selected].name
   const summary = ['session  Example', 'agent  ' + agent, 'path  /tmp/agentdeck-scratch-demo',
     'files  62620', 'links  179', 'bytes  1572864002', 'changesCount  2']
@@ -1955,19 +2032,21 @@ function drawScratch() {
   text(result ? 'Esc  Exit demo' : page ? 'Enter next    Esc exit' : buttons, 120, 130, '#ffdf85')
 }
 
-function scratchKey(key) {
+function reviewKey(key) {
   if (key === 'Escape') {
-    scratchDemo = null
-  } else if (!scratchDemo) {
-    scratchDemo = { page: 0, read: false, result: '' }
-  } else if (!scratchDemo.result) {
-    if (key === 'Enter' || (key === '/' && scratchDemo.page === 1)) {
-      scratchDemo.page = (scratchDemo.page + 1) % 3
-      scratchDemo.read ||= !scratchDemo.page
-    } else if (key === ',' && scratchDemo.page) {
-      scratchDemo.page--
-    } else if (!scratchDemo.page && (key === 'n' || (key === 'y' && scratchDemo.read))) {
-      scratchDemo.result = key === 'n' ? 'Declined' : 'Approved - verify before use'
+    reviewDemo = null
+  } else if (!reviewDemo) {
+    reviewDemo = key === 'bash' ? bashDemo() : { page: 0, read: false, result: '' }
+  } else if (reviewDemo.chunks && !reviewDemo.result) {
+    bashDemoKey(key)
+  } else if (!reviewDemo.result) {
+    if (key === 'Enter' || (key === '/' && reviewDemo.page === 1)) {
+      reviewDemo.page = (reviewDemo.page + 1) % 3
+      reviewDemo.read ||= !reviewDemo.page
+    } else if (key === ',' && reviewDemo.page) {
+      reviewDemo.page--
+    } else if (!reviewDemo.page && (key === 'n' || (key === 'y' && reviewDemo.read))) {
+      reviewDemo.result = key === 'n' ? 'Declined' : 'Approved - verify before use'
     }
   }
 
@@ -1979,9 +2058,9 @@ function press(key) {
     return
   }
 
-  if (scratchDemo || (!localBridge && key === 'scratch' && !diagnostics && !panel &&
+  if (reviewDemo || (!localBridge && (key === 'scratch' || key === 'bash') && !diagnostics && !panel &&
       !wifi && !inbox && !sessionMenu && !preview)) {
-    scratchKey(key)
+    reviewKey(key)
 
     return
   }
@@ -2217,7 +2296,7 @@ document.addEventListener('click', event => {
   }
 })
 canvas.onclick = event => {
-  if (wake() || scratchDemo) {
+  if (wake() || reviewDemo) {
     return
   }
 
@@ -2538,8 +2617,8 @@ function draw() {
     return
   }
 
-  if (scratchDemo) {
-    drawScratch()
+  if (reviewDemo) {
+    drawReviewDemo()
 
     return
   }

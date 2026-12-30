@@ -136,6 +136,7 @@ export function approvalQueue(listAgents, {
   let token = 0
   let deviceUntil = 0
   let bashUntil = 0
+  let pagedUntil = 0
   let codexUntil = 0
   let focusedUntil = 0
   let scratchUntil = 0
@@ -176,6 +177,7 @@ export function approvalQueue(listAgents, {
       delete entry.ticket
     }
 
+    delete entry.previewBody
     entry.alert.close()
     entry.alert = null
   }
@@ -428,6 +430,10 @@ export function approvalQueue(listAgents, {
   }
 
   function remainingConnection(entry) {
+    if (entry.paged) {
+      return pagedUntil - performance.now()
+    }
+
     if (entry.proposal.action === 'scratch') {
       return scratchUntil - performance.now()
     }
@@ -515,7 +521,10 @@ export function approvalQueue(listAgents, {
 
       const connected = remainingConnection(entry) > 0
 
-      if (connected && fitsDevice(entry.view)) {
+      const fits = connected && fitsDevice(entry.view)
+      entry.paged = connected && !fits && proposal.action === 'bash' && performance.now() < pagedUntil
+
+      if (fits || entry.paged) {
         entry.alert = approvalAlert()
         generation = (generation + 1) & 255
         token = alertToken(token)
@@ -582,7 +591,7 @@ export function approvalQueue(listAgents, {
     }
   }
 
-  function summary(receipt, supportsFocused = false, supportsScratch = false) {
+  function summary(receipt, supportsFocused = false, supportsScratch = false, supportsPages = false) {
     // A final recheck still needs the Bridge even after the buttons disappear
     const active = [...pending.values()].filter(e => e.expires > Date.now())
 
@@ -603,6 +612,7 @@ export function approvalQueue(listAgents, {
     focusedUntil = supportsFocused ? deviceUntil : 0
     scratchUntil = supportsScratch && state >= 0 ? deviceUntil : 0
     bashUntil = state >= 0 || receipt >>> 31 ? deviceUntil : 0
+    pagedUntil = supportsPages && state >= 0 ? deviceUntil : 0
 
     if (state >= 0) {
       receipt = (receipt & 0x0fffffff) | (state << 28)
@@ -745,7 +755,7 @@ export function approvalQueue(listAgents, {
       return null
     }
 
-    const body = render(structuredClone(entry.view))
+    const body = render(structuredClone(entry.view), entry.paged)
 
     if (!body) {
       handoff(entry, 'adv_preview_too_large')
@@ -762,7 +772,23 @@ export function approvalQueue(listAgents, {
     entry.retryReason = undefined
     entry.needsPreview = false
 
-    return { ticket: entry.ticket, action: entry.proposal.action, expires: entry.expires, body }
+    if (entry.paged) {
+      entry.previewBody = body
+    }
+
+    return { ticket: entry.ticket, action: entry.proposal.action, expires: entry.expires, body, paged: entry.paged }
+  }
+
+  // Read only the existing preview. Paging cannot issue a ticket or extend its lifetime
+  function bashPage(ticket) {
+    const entry = [...pending.values()].find(item => item.ticket === ticket)
+
+    if (!entry?.paged || !entry.alert || entry.deciding || entry.needsPreview || entry.signal.aborted ||
+        !entry.previewBody || remainingConnection(entry) <= 0 || Date.now() >= entry.expires) {
+      return null
+    }
+
+    return { ticket, expires: entry.expires, body: entry.previewBody, paged: true }
   }
 
   function answer(ticket, word, asyncCheck = false) {
@@ -901,6 +927,6 @@ export function approvalQueue(listAgents, {
     }
   }
 
-  return { request, scratch: scratch.request, bash, codex, list, noticeState, opened, review, summary,
+  return { request, scratch: scratch.request, bash, bashPage, codex, list, noticeState, opened, review, summary,
     preview, answer, outcome, reports }
 }

@@ -545,6 +545,87 @@ test('long Claude commands reach ADV in full or stay on Mac without granting per
   assert.doesNotMatch(logs, /sample line/)
 })
 
+function bashPart(queue, ticket, index) {
+  const request = Buffer.alloc(19)
+  request[0] = 35
+  ticket.copy(request, 1)
+  request.writeUInt16LE(index, 17)
+
+  return deviceApproval(queue, request)
+}
+
+test('paged Bash preserves the full escaped command with one ticket and a fixed deadline', async t => {
+  const { queue, agents: [agent], signal, notify } = setup(t)
+  const beat = () => queue.summary(0x50000000, true, true, true)
+  beat()
+  const command = 'printf "🐟"\n'.repeat(5500)
+  const description = 'argument '.repeat(2100)
+  const job = queue.bash(agent, { command, description }, signal)
+  await flush()
+  const list = await deviceApproval(queue, Buffer.from([20, 7]))
+  assert.equal(list[3], 1)
+  const id = queue.list(true)[0].id
+  const first = await preview(queue, id)
+  assert.equal(first.action, 0x88)
+  const { ticket } = first
+  const count = Buffer.from(first.body, 'latin1').readUInt16LE(2)
+  assert.ok(count > 10)
+  const parts = []
+  const highlights = []
+
+  for (let i = 0; i < count; i++) {
+    t.mock.timers.tick(1000)
+    beat()
+    const frame = await bashPart(queue, ticket, i)
+    assert.equal(frame[3], 0x88)
+    assert.ok(frame.length <= 21 + 12032)
+    assert.equal(frame.length, frame.readUInt16LE(1))
+    assert.deepEqual(frame.subarray(4, 20), ticket)
+    assert.equal(frame[20], 119 - i)
+    assert.equal(frame.readUInt16LE(21), i)
+    assert.equal(frame.readUInt16LE(23), count)
+    const text = frame.subarray(29).toString('latin1')
+    parts.push(text)
+    highlights.push(text.slice(frame.readUInt16LE(25), frame.readUInt16LE(27)))
+  }
+
+  const lines = parts.join('').split('\n')
+  const line = lines.find(row => row.startsWith('command '))
+  assert.equal(highlights.join(''), line)
+  assert.equal(JSON.parse(line.slice(8)), command)
+  assert.equal(JSON.parse(lines.find(row => row.startsWith('description ')).slice(12)), description)
+  assert.equal((await bashPart(queue, ticket, count))[3], 0)
+  assert.equal((await bashPart(queue, Buffer.alloc(16), 0))[3], 0)
+  const reopened = await preview(queue, id)
+  assert.notDeepEqual(reopened.ticket, ticket)
+  assert.equal((await bashPart(queue, ticket, 1))[3], 0)
+  assert.equal(await answer(queue, ticket, 'bash'), resultCodes.expired)
+  assert.equal(await answer(queue, reopened.ticket, 'bash'), resultCodes.approved)
+  assert.equal((await job).status, 'approved')
+  assert.equal((await bashPart(queue, reopened.ticket, 0))[3], 0)
+  assert.equal(notify.mock.callCount(), 0)
+})
+
+test('only oversized Bash previews use paging and a firmware downgrade revokes the ticket', async t => {
+  const { queue, agents: [agent], signal } = setup(t)
+  queue.summary(0x50000000, true, true, true)
+  const short = queue.bash(agent, { command: 'printf ok' }, signal)
+  await flush()
+  const basic = await preview(queue, queue.list(true)[0].id)
+  assert.equal(basic.action, 8)
+  assert.equal((await bashPart(queue, basic.ticket, 0))[3], 0)
+  assert.equal(await answer(queue, basic.ticket, 'decline'), resultCodes.declined)
+  assert.equal((await short).status, 'declined')
+  const long = queue.bash(agent, { command: 'a'.repeat(12032) }, signal)
+  await flush()
+  const big = await preview(queue, queue.list(true)[0].id)
+  assert.equal(big.action, 0x88)
+  queue.summary(0x50000000, true, true)
+  assert.equal((await long).status, 'fallback')
+  assert.equal((await bashPart(queue, big.ticket, 1))[3], 0)
+  assert.equal(await answer(queue, big.ticket, 'bash'), resultCodes.expired)
+})
+
 test('literal PR prose reaches the device unchanged and still needs a Bash decision', async t => {
   const { queue, agents: [agent], signal } = setup(t)
   queue.summary(0x50000000)

@@ -24,6 +24,7 @@
     </article>
     <nav id="controls">
       <button id="sessionButton" data-key="l"><kbd>L</kbd> Сессии</button>
+      <button id="bashButton" data-key="bash" hidden><kbd>Fn+A</kbd> Bash · демо</button>
       <button id="scratchButton" data-key="scratch" hidden><kbd>Fn+A</kbd> Scratch · демо</button>
       <button id="gitButton" data-key="f" aria-pressed="false"><kbd>F</kbd> Git</button>
       <button id="inboxButton" data-key="i" hidden><kbd>I</kbd> Входящие <b></b></button>
@@ -38,7 +39,10 @@
       <span><button data-key=" ">Space</button> <span id="step">Состояние</span></span>
       <span><button data-key="Escape">Esc</button> Назад</span>
     </nav>
-    <nav id="scratchControls" aria-label="Демонстрация проверки временной копии" hidden>
+    <nav id="scratchControls" aria-label="Демонстрация проверки запроса" hidden>
+      <button data-key="ArrowUp" hidden>↑ Назад</button>
+      <button data-key="ArrowDown" hidden>↓ Часть</button>
+      <button data-key="Backspace" hidden>Del · Сводка</button>
       <button data-key="Enter">Enter · Читать</button>
       <button data-key="y" disabled>Y · Разрешить</button>
       <button data-key="n">N · Отклонить</button>

@@ -85,7 +85,11 @@ These features need explicit integration with each client. The full configuratio
 
 Check the session, working directory and proposed action before answering. A choice in **Fn+Q** never approves an action. For Claude MCP approvals, the bridge routes a request to one screen at a time. If the ADV disconnects before you answer, check the Mac for the same request. The original four-minute deadline still applies
 
-Update both Mac services before installing v1.22. For `approve focused`, read through the last page and return to **Brief** to allow one additional focused review of the displayed changes
+Claude Bash permission prompts have a separate two-minute deadline. They go to **Fn+A** first. Without a compatible ADV, only the verified originating Codex chat can review the request. Otherwise Claude Code handles it locally. The human review form and device can display sensitive arguments in full. Keep secrets out of commands and descriptions. For Bash only, show the session, directory and action in chat before opening the form
+
+Update both Mac services before installing v1.23 and reconnect the Codex MCP server. Large Bash previews load one part at a time. Try **Fn+A Bash · демо** in the offline simulator. Press **Enter** to read, **← / →** for pages, **↑ / ↓** for parts and **Del** to return to the summary
+
+For `approve focused`, read through the last page and return to **Brief** to allow one additional focused review of the displayed changes
 
 After **Y** or **N**, the ADV shows the key press, receipt by the bridge and the decision separately. **R** on the result screen checks the status without resending your answer. Verify execution in the original session
 

@@ -50,7 +50,7 @@ function encodeReport(row) {
 }
 
 // Quote every value separately so a proposed message cannot add a field
-function render(view) {
+function render(view, paged = false) {
   const { session, sessionId, cwd, action, target, text, checkout } = view
   let fields
 
@@ -58,8 +58,8 @@ function render(view) {
     // Keep new or unusual option names inside JSON so they cannot forge preview fields
     const { command, description, timeout, run_in_background, ...extra } = view.input
     const options = Object.keys(extra).length ? extra : undefined
-    fields = Object.entries({ action, session, sessionId, cwd, agentId: view.agentId, blocked: view.blocked,
-      command, description, timeout, run_in_background, options })
+    fields = Object.entries({ action, session, sessionId, cwd, blocked: view.blocked,
+      command, agentId: view.agentId, description, timeout, run_in_background, options })
   } else if (action === 'scratch') {
     const { agent, path, files, directories, links, bytes, dependencies, artifacts, changes, ...identity } = view.input
     fields = Object.entries({ action: 'delete', target, agent, session, path, cwd, changesCount: changes.length })
@@ -85,20 +85,58 @@ function render(view) {
     c === 'Ё' ? 192 : c === 'ё' ? 193 : c.charCodeAt(0) - 1040 + 128
   )), 'latin1')
 
-  return body.length <= 12032 ? body : null
+  return body.length <= 12032 || (paged && action === 'bash') ? body : null
+}
+
+// Each part fits the existing ADV receive buffer. Offsets describe the intersection
+// of the highlighted command with this part, including chunks starting mid-line
+const partSize = 9120
+
+function previewFrame(op, preview, index = 0) {
+  const ttl = preview && Math.floor((preview.expires - Date.now()) / 1000)
+
+  if (!preview || ttl <= 0) {
+    return frame(op, 0)
+  }
+
+  const { body, ticket } = preview
+  const header = [bytes(ticket), Buffer.from([Math.min(ttl, 255)])]
+
+  if (!preview.paged) {
+    return frame(op, actions.indexOf(preview.action), Buffer.concat([...header, body]))
+  }
+
+  const count = Math.ceil(body.length / partSize)
+  const start = index * partSize
+  const chunk = body.subarray(start, start + partSize)
+  const command = body.indexOf('\ncommand "') + 1
+  const newline = body.indexOf(10, command)
+
+  if (!command || count < 2 || count > 65535 || !chunk.length) {
+    return frame(op, 0)
+  }
+
+  const relative = pos => Math.max(0, Math.min(chunk.length, pos - start))
+  const meta = Buffer.alloc(8)
+  meta.writeUInt16LE(index)
+  meta.writeUInt16LE(count, 2)
+  meta.writeUInt16LE(relative(command), 4)
+  meta.writeUInt16LE(relative(newline < 0 ? body.length : newline), 6)
+
+  return frame(op, 0x88, Buffer.concat([...header, meta, chunk]))
 }
 
 export async function deviceApproval(queue, data) {
   const op = data[0]
 
   // A legacy ADV rejects the entire list if it sees an unfamiliar action
-  const version = data.length === 1 ? 1 : data.length === 2 && [2, 3, 4, 5, 6].includes(data[1]) ? data[1] : 0
+  const version = data.length === 1 ? 1 : data.length === 2 && [2, 3, 4, 5, 6, 7].includes(data[1]) ? data[1] : 0
 
   if (op === 20 && version) {
     const visible = queue.list(true).filter(item => {
       const code = actions.indexOf(item.action)
 
-      return code > 0 && code <= [0, 5, 7, 8, 9, 10, 11][version]
+      return code > 0 && code <= [0, 5, 7, 8, 9, 10, 11, 11][version]
     })
     const items = visible.map(({ id, session, action }) => {
       const item = Buffer.alloc(49)
@@ -113,21 +151,11 @@ export async function deviceApproval(queue, data) {
   }
 
   if (op === 21 && data.length === 17) {
-    const preview = await queue.preview(uuid(data.subarray(1)), render)
+    return previewFrame(op, await queue.preview(uuid(data.subarray(1)), render))
+  }
 
-    if (!preview) {
-      return frame(op, 0)
-    }
-
-    const ttl = Math.floor((preview.expires - Date.now()) / 1000)
-
-    if (ttl <= 0) {
-      return frame(op, 0)
-    }
-
-    return frame(op, actions.indexOf(preview.action), Buffer.concat([
-      bytes(preview.ticket), Buffer.from([Math.min(ttl, 255)]), preview.body
-    ]))
+  if (op === 35 && data.length === 19) {
+    return previewFrame(op, queue.bashPage(uuid(data.subarray(1, 17))), data.readUInt16LE(17))
   }
 
   if (op === 22 && data.length === 24) {

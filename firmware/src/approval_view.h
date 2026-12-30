@@ -1,6 +1,7 @@
 #pragma once
 
 #include "approval_report.h"
+#include "bash_page.h"
 
 namespace Reviews {
 enum Page { Closed, Loading, List, Reading, Confirm, Result, Outcome, History, Detail };
@@ -23,6 +24,10 @@ int historyCursor;
 char label[33];
 bool displayed;
 bool readFull, canApprove;
+BashPart chunk;
+enum Arrival { Brief, FirstLine, LastLine };
+Arrival arrival;
+bool blocked;
 uint32_t listRevision, refreshAt;
 std::unique_ptr<uint8_t[]> previousList;
 bool refreshFailed;
@@ -66,7 +71,7 @@ void listFailure(const char* message) {
   page = List;
 }
 
-void fetch(uint8_t op, const uint8_t* id = nullptr, const char* decision = nullptr) {
+void fetch(uint8_t op, const uint8_t* id = nullptr, const char* decision = nullptr, int index = 0) {
   if (!online()) {
     if (page == Closed) {
       finish("Connect to Mac first");
@@ -93,6 +98,11 @@ void fetch(uint8_t op, const uint8_t* id = nullptr, const char* decision = nullp
 
     if (op == Inbox::previewOp) {
       previewRef = Report::reference(id);
+      chunk = {};
+      arrival = Brief;
+    } else if (op == Inbox::bashPageOp) {
+      job.request[17] = index & 255;
+      job.request[18] = index >> 8;
     }
   }
 
@@ -287,7 +297,12 @@ struct Summary {
     }
 
     if (action == bashAction) {
+      blocked = field("blocked");
+      field("agentId");
+      field("run_in_background");
+      field("options");
       field("command", 6);
+      canApprove = !blocked;
     } else if (action == focusedAction) {
       field("task");
       field("target", 2);
@@ -311,7 +326,7 @@ int layout(int pos, bool draw) {
 
   for (int line = 0; line < 8 && pos < length; line++) {
     const int y = 36 + line * 10;
-    const bool field = !pos || body[pos - 1] == '\n';
+    const bool field = pos ? body[pos - 1] == '\n' : !chunk.index;
     const bool command = isCommand() && pos >= commandStart && pos < commandEnd;
     bool key = field;
 
@@ -472,21 +487,37 @@ void update() {
     return;
   }
 
-  length = job.size - 21;
+  const bool next = op == Inbox::bashPageOp;
+  const bool paged = action == bashAction && data[3] == 0x88;
+  length = job.size - (paged ? 29 : 21);
 
-  if (length <= 0 || data[3] != action || !data[20]) {
-    finish(action == bashAction ? "Check Claude on Mac" : "Unavailable - check Desktop");
+  if (length <= 0 || (!paged && (next || data[3] != action)) || !data[20]) {
+    finish(action == bashAction ? "Unavailable - check Mac" : "Unavailable - check Desktop");
 
     return;
   }
 
-  if (isCommand() && !findCommand(data + 21)) {
+  if (paged) {
+    if (!chunk.accept(data, job.size, job.request, next)) {
+      finish("Invalid Bash part");
+
+      return;
+    }
+
+    commandStart = chunk.first;
+    commandEnd = chunk.end;
+    memmove(job.data.get() + 21, data + 29, length);
+  } else if (isCommand() && !findCommand(data + 21)) {
     finish("Invalid command preview");
 
     return;
   }
 
-  deadline = started + uint32_t(data[20]) * 1000;
+  const uint32_t limit = started + uint32_t(data[20]) * 1000;
+
+  if (!next || int32_t(limit - deadline) < 0) {
+    deadline = limit;
+  }
 
   if (expired()) {
     finish("Request expired");
@@ -506,10 +537,23 @@ void update() {
     offsets[pages++] = pos;
   }
 
-  page = Confirm;
+  part = arrival == LastLine ? pages - 1 : 0;
+  page = arrival == Brief ? Confirm : Reading;
+  blocked = false;
   canApprove = action != codexAction && action != focusedAction && action != scratchAction;
-  readFull = false;
+
+  if (!next) {
+    readFull = false;
+  }
+
   displayed = false;
+}
+
+void loadPart(int index, Arrival target) {
+  if (online() && index >= 0 && index < chunk.count) {
+    arrival = target;
+    fetch(Inbox::bashPageOp, job.data.get() + 4, nullptr, index);
+  }
 }
 
 void key(Keyboard_Class& keys, const Keyboard_Class::KeysState& state) {
@@ -597,15 +641,25 @@ void key(Keyboard_Class& keys, const Keyboard_Class::KeysState& state) {
       return;
     }
 
-    if (state.del || (c == ',' && !part)) {
+    if ((state.del || (state.enter && part + 1 == pages && chunk.index + 1 == chunk.count)) && chunk.index) {
+      loadPart(0, Brief);
+    } else if (c == ',' && !part && chunk.index) {
+      loadPart(chunk.index - 1, LastLine);
+    } else if (state.del || (c == ',' && !part)) {
       page = Confirm;
       displayed = false;
+    } else if (c == '.' && chunk.index + 1 < chunk.count) {
+      loadPart(chunk.index + 1, FirstLine);
+    } else if (c == ';' && chunk.index) {
+      loadPart(chunk.index - 1, FirstLine);
     } else if (c == ',' && part) {
       part--;
       displayed = false;
     } else if ((c == '/' || state.enter) && part + 1 < pages) {
       part++;
       displayed = false;
+    } else if ((state.enter || c == '/') && part + 1 == pages && chunk.index + 1 < chunk.count) {
+      loadPart(chunk.index + 1, FirstLine);
     } else if (state.enter && part + 1 == pages) {
       page = Confirm;
       displayed = false;
@@ -745,7 +799,8 @@ void draw() {
   if (page == Reading || page == Confirm) {
     const bool connected = online();
     const int seconds = max(0, int32_t(deadline - millis()) / 1000);
-    text(action == scratchAction ? String("Delete scratch") :
+    text(chunk.count > 1 ? String("Bash ") + (chunk.index + 1) + "/" + chunk.count :
+         action == scratchAction ? String("Delete scratch") :
          action == codexAction ? String("Codex / run") : action == focusedAction ?
          String("approve focused") : String("Claude / ") + actions[action], 65, 20, TFT_WHITE);
     text(String(seconds) + "s", 218, 20, TFT_YELLOW);
@@ -754,11 +809,12 @@ void draw() {
       text(String(part + 1) + "/" + pages, 161, 20, TFT_WHITE);
       layout(offsets[part], true);
 
-      if (part + 1 == pages) {
+      if (part + 1 == pages && chunk.index + 1 == chunk.count) {
         readFull = true;
       }
 
-      const char* hint = part + 1 == pages ? "< Back    Enter summary    Esc exit" :
+      const char* hint = chunk.count > 1 ? "Del brief  < > page  Up/Down part" :
+        part + 1 == pages ? "< Back    Enter summary    Esc exit" :
         "Del summary   < > read   Enter next";
       text(hint, 120, 122, connected ? muted : TFT_YELLOW);
     } else {
@@ -778,7 +834,7 @@ void draw() {
         text(isCommand() ? "Y run once" : deleting ? "Y delete" :
              action == testAction ? "Y test" : action == focusedAction ? "Y focused" : "Y approve", 40, 122, TFT_WHITE);
       } else {
-        text("Read first", 40, 122, TFT_YELLOW);
+        text(blocked ? "Blocked" : "Read first", 40, 122, TFT_YELLOW);
       }
 
       text("N deny", 106, 122, TFT_WHITE);
