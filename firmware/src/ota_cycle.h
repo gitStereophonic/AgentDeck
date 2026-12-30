@@ -1,0 +1,161 @@
+#pragma once
+
+#include "ota_health.h"
+
+namespace Ota {
+namespace Cycle {
+// The journal records the intent before each destructive operation or boot selection
+enum class Stage : uint8_t { Start, WritingA, TestingA, WritingB, TestingB, Restoring, Reverting };
+enum class Action : uint8_t {
+  Block, WaitHealth, ConfirmRunning, WaitCard, WriteA, BootA, CopyToB, BootB,
+  RestoreUtility, Complete, RolledBack, KeepA
+};
+enum class Slot : uint8_t { Unknown, A, B };
+enum class State : uint8_t { Unknown, Pending, Valid, Rejected };
+enum class Copy : uint8_t { Missing, Changed, Verified };
+
+// Images are classified by verified length and digest against this transaction, never by label
+enum class Image : uint8_t { Unknown, Empty, Reserve, Utility, Previous, Candidate };
+
+struct Plan {
+  Stage stage = Stage::Start;
+  Image originalA = Image::Unknown;
+  uint32_t size = 0;
+  // Authenticated cycle-capable release and intact, matching transaction metadata
+  bool verified = false;
+};
+
+struct Snapshot {
+  Slot running = Slot::Unknown, boot = Slot::Unknown;
+  State state = State::Unknown, inactive = State::Unknown;
+  BootHealth::Phase health = BootHealth::Starting;
+  Image a = Image::Unknown, b = Image::Unknown;
+  Copy copy = Copy::Missing;
+  bool layoutMatches = false;
+};
+
+struct Decision {
+  Action action;
+  Stage intent;
+};
+
+inline Action checkHealth(const Snapshot& now, bool testing) {
+  if (now.health == BootHealth::Blocked || now.health == BootHealth::Failed) {
+    return Action::Block;
+  }
+
+  if (now.state == State::Pending && testing) {
+    if (now.health == BootHealth::Passed) {
+      return Action::Block;
+    }
+
+    return now.health == BootHealth::Ready ? Action::ConfirmRunning : Action::WaitHealth;
+  }
+
+  if (now.state != State::Valid) {
+    return Action::Block;
+  }
+
+  return now.health == BootHealth::Passed ? Action::Complete : Action::WaitHealth;
+}
+
+// Evaluate again after each operation with fresh flash, boot, health and card observations
+inline Decision next(const Plan& plan, const Snapshot& now) {
+  const Decision stop = {Action::Block, plan.stage};
+  const bool utility = plan.originalA == Image::Utility;
+
+  if (!plan.verified || !now.layoutMatches || now.running != now.boot ||
+      (now.running != Slot::A && now.running != Slot::B) ||
+      (!utility && plan.originalA != Image::Empty && plan.originalA != Image::Reserve) ||
+      plan.size < 65536 || plan.size > 0x180000 || plan.size % 16) {
+    return stop;
+  }
+
+  const bool onA = now.running == Slot::A;
+  const bool initialB = !onA && now.b == Image::Previous;
+  const bool newA = now.a == Image::Candidate;
+  const bool newB = now.b == Image::Candidate;
+  const bool testing = now.inactive == State::Valid &&
+                       ((plan.stage == Stage::TestingA && onA && newA && now.b == Image::Previous) ||
+                        (plan.stage == Stage::TestingB && !onA && newB && newA));
+  const auto health = checkHealth(now, testing);
+
+  if (health != Action::Complete) {
+    return {health, plan.stage};
+  }
+
+  const auto withCopy = [&](Action action, Stage intent) -> Decision {
+    if (!utility || now.copy == Copy::Verified) {
+      return {action, intent};
+    }
+
+    return {now.copy == Copy::Missing ? Action::WaitCard : Action::Block, plan.stage};
+  };
+
+  switch (plan.stage) {
+    case Stage::Start:
+      if (initialB && now.a == plan.originalA) {
+        return withCopy(Action::WriteA, Stage::WritingA);
+      }
+
+      break;
+
+    case Stage::WritingA:
+      if (initialB && newA) {
+        return {Action::BootA, Stage::TestingA};
+      }
+
+      break;
+
+    case Stage::TestingA:
+      if (testing) {
+        return withCopy(Action::CopyToB, Stage::WritingB);
+      }
+
+      if (initialB && newA && now.inactive == State::Rejected) {
+        return utility ? withCopy(Action::RestoreUtility, Stage::Reverting) :
+                         Decision{Action::RolledBack, plan.stage};
+      }
+
+      break;
+
+    case Stage::WritingB:
+      if (onA && newA && newB) {
+        return {Action::BootB, Stage::TestingB};
+      }
+
+      break;
+
+    case Stage::TestingB:
+      if (testing) {
+        return utility ? withCopy(Action::RestoreUtility, Stage::Restoring) :
+                         Decision{Action::Complete, plan.stage};
+      }
+
+      // B failed its trial boot, so A is now the only confirmed AgentDeck
+      if (onA && newA && newB && now.inactive == State::Rejected) {
+        return {Action::KeepA, plan.stage};
+      }
+
+      break;
+
+    case Stage::Restoring:
+      if (utility && !onA && newB && now.a == Image::Utility) {
+        return {Action::Complete, plan.stage};
+      }
+
+      break;
+
+    case Stage::Reverting:
+      if (utility && initialB && now.a == Image::Utility) {
+        return {Action::RolledBack, plan.stage};
+      }
+
+      break;
+  }
+
+  // Never infer a successful write or retry an interrupted erase from the journal alone
+  return stop;
+}
+}
+}

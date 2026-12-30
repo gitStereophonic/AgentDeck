@@ -1,0 +1,262 @@
+#include <cassert>
+#include <initializer_list>
+#include "../src/ota_cycle.h"
+
+using namespace Ota::Cycle;
+using Ota::BootHealth;
+
+struct Trial {
+  Plan plan;
+  Snapshot now;
+
+  explicit Trial(Image original = Image::Utility) {
+    plan.originalA = original;
+    plan.size = 0x180000;
+    plan.verified = true;
+    now.layoutMatches = true;
+    now.running = now.boot = Slot::B;
+    now.state = State::Valid;
+    now.health = BootHealth::Passed;
+    now.a = original;
+    now.b = Image::Previous;
+    now.copy = original == Image::Utility ? Copy::Verified : Copy::Missing;
+  }
+
+  void expect(Action action) const {
+    const auto decision = next(plan, now);
+    assert(decision.action == action);
+    assert(decision.intent == plan.stage);
+  }
+
+  void advance(Action action, Stage stage) {
+    const auto decision = next(plan, now);
+    assert(decision.action == action && decision.intent == stage);
+    plan.stage = stage;
+  }
+
+  void writeA() {
+    advance(Action::WriteA, Stage::WritingA);
+    now.a = Image::Unknown;
+    expect(Action::Block);
+    now.a = Image::Candidate;
+    advance(Action::BootA, Stage::TestingA);
+    expect(Action::Block);
+  }
+
+  void trialBoot(Slot slot) {
+    now.boot = slot;
+    expect(Action::Block);
+    now.running = slot;
+    now.state = State::Pending;
+    now.inactive = State::Valid;
+    now.health = BootHealth::Mac;
+    expect(Action::WaitHealth);
+    now.health = BootHealth::Blocked;
+    expect(Action::Block);
+    now.health = BootHealth::Starting;
+    expect(Action::WaitHealth);
+
+    BootHealth health;
+
+    for (uint32_t ms = 0; ms <= BootHealth::duration; ms += 1000) {
+      health.sample(ms, true, true, true, true, true, ms);
+      now.health = health.phase;
+      expect(ms < BootHealth::duration ? Action::WaitHealth : Action::ConfirmRunning);
+    }
+
+    now.inactive = State::Unknown;
+    expect(Action::Block);
+    now.inactive = State::Valid;
+    now.health = BootHealth::Passed;
+    expect(Action::Block);
+    now.state = State::Valid;
+  }
+
+  void copyB() {
+    advance(Action::CopyToB, Stage::WritingB);
+    now.b = Image::Unknown;
+    expect(Action::Block);
+    now.b = Image::Candidate;
+    advance(Action::BootB, Stage::TestingB);
+    expect(Action::Block);
+  }
+};
+
+// The first cycle-capable release can already be running in A after a legacy OTA
+void bootstrap() {
+  Trial run(Image::Reserve);
+  run.plan.stage = Stage::TestingA;
+  run.now.a = Image::Candidate;
+  run.now.running = run.now.boot = Slot::A;
+  run.now.inactive = State::Valid;
+  run.now.state = State::Unknown;
+  run.expect(Action::Block);
+  run.now.state = State::Valid;
+  run.now.b = Image::Unknown;
+  run.expect(Action::Block);
+  run.now.b = Image::Previous;
+  run.copyB();
+  run.trialBoot(Slot::B);
+  run.expect(Action::Complete);
+}
+
+void update() {
+  Trial run;
+  run.writeA();
+  run.trialBoot(Slot::A);
+  run.now.copy = Copy::Missing;
+  run.expect(Action::WaitCard);
+  run.now.copy = Copy::Changed;
+  run.expect(Action::Block);
+  run.now.copy = Copy::Verified;
+  run.copyB();
+  run.now.copy = Copy::Missing;
+  run.trialBoot(Slot::B);
+  run.expect(Action::WaitCard);
+  run.now.copy = Copy::Changed;
+  run.expect(Action::Block);
+  run.now.copy = Copy::Verified;
+  run.advance(Action::RestoreUtility, Stage::Restoring);
+  run.expect(Action::Block);
+  run.now.a = Image::Unknown;
+  run.expect(Action::Block);
+  run.now.a = Image::Utility;
+  run.expect(Action::Complete);
+
+  for (Image image : {Image::Reserve, Image::Empty}) {
+    Trial withoutCard(image);
+    withoutCard.writeA();
+    withoutCard.trialBoot(Slot::A);
+    withoutCard.copyB();
+    withoutCard.trialBoot(Slot::B);
+    withoutCard.expect(Action::Complete);
+  }
+}
+
+void rollback() {
+  Trial failedA;
+  failedA.writeA();
+  failedA.now.inactive = State::Rejected;
+  failedA.now.copy = Copy::Missing;
+  failedA.expect(Action::WaitCard);
+  failedA.now.copy = Copy::Verified;
+  failedA.advance(Action::RestoreUtility, Stage::Reverting);
+  failedA.now.a = Image::Utility;
+  failedA.expect(Action::RolledBack);
+
+  Trial empty(Image::Empty);
+  empty.writeA();
+  empty.now.inactive = State::Rejected;
+  empty.expect(Action::RolledBack);
+
+  Trial failedB;
+  failedB.writeA();
+  failedB.trialBoot(Slot::A);
+  failedB.copyB();
+  failedB.now.inactive = State::Rejected;
+  failedB.expect(Action::KeepA);
+  failedB.now.b = Image::Unknown;
+  failedB.expect(Action::Block);
+}
+
+void preflight() {
+  Trial run;
+  run.now.copy = Copy::Missing;
+  run.expect(Action::WaitCard);
+  run.now.copy = Copy::Changed;
+  run.expect(Action::Block);
+  run.now.copy = Copy::Verified;
+  run.now.a = Image::Reserve;
+  run.expect(Action::Block);
+  run.now.a = Image::Utility;
+
+  for (uint32_t size : {0u, 65520u, 65537u, 0x180010u, UINT32_MAX}) {
+    run.plan.size = size;
+    run.expect(Action::Block);
+  }
+
+  run.plan.size = 65536;
+  run.advance(Action::WriteA, Stage::WritingA);
+
+  for (Image image : {Image::Unknown, Image::Previous, Image::Candidate}) {
+    Trial invalid(image);
+    invalid.expect(Action::Block);
+  }
+}
+
+void checkGuards(Trial run) {
+  auto& now = run.now;
+  const auto action = next(run.plan, now).action;
+  run.plan.verified = false;
+  run.expect(Action::Block);
+  run.plan.verified = true;
+  now.layoutMatches = false;
+  run.expect(Action::Block);
+  now.layoutMatches = true;
+  now.state = State::Unknown;
+  run.expect(Action::Block);
+  now.state = State::Valid;
+  now.health = BootHealth::Failed;
+  run.expect(Action::Block);
+  now.health = BootHealth::Passed;
+  now.boot = Slot::Unknown;
+  run.expect(Action::Block);
+  now.boot = now.running;
+
+  if (action == Action::WriteA || action == Action::RestoreUtility) {
+    assert(now.running == Slot::B && now.b != Image::Unknown);
+  }
+
+  if (action == Action::CopyToB) {
+    assert(now.running == Slot::A && now.a == Image::Candidate && now.b == Image::Previous);
+  }
+
+  now.state = State::Pending;
+  now.health = BootHealth::Ready;
+  const auto pending = next(run.plan, now).action;
+  assert(pending == Action::Block || pending == Action::ConfirmRunning);
+
+  if (pending == Action::ConfirmRunning) {
+    assert(now.inactive == State::Valid && now.a == Image::Candidate);
+
+    if (now.running == Slot::A) {
+      assert(run.plan.stage == Stage::TestingA && now.b == Image::Previous);
+    } else {
+      assert(run.plan.stage == Stage::TestingB && now.b == Image::Candidate);
+    }
+  }
+}
+
+void invariantChecks(Stage stage) {
+  Trial run;
+  run.plan.stage = stage;
+
+  for (auto slot : {Slot::A, Slot::B}) {
+    run.now.boot = run.now.running = slot;
+
+    for (auto a : {Image::Candidate, Image::Utility, Image::Unknown}) {
+      run.now.a = a;
+
+      for (auto b : {Image::Previous, Image::Candidate, Image::Unknown}) {
+        run.now.b = b;
+
+        for (auto inactive : {State::Unknown, State::Valid, State::Rejected}) {
+          run.now.inactive = inactive;
+          checkGuards(run);
+        }
+      }
+    }
+  }
+}
+
+int main() {
+  preflight();
+  bootstrap();
+  update();
+  rollback();
+
+  for (auto stage : {Stage::Start, Stage::WritingA, Stage::TestingA, Stage::WritingB,
+                     Stage::TestingB, Stage::Restoring, Stage::Reverting}) {
+    invariantChecks(stage);
+  }
+}
