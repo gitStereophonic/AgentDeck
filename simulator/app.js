@@ -2095,7 +2095,7 @@ const otaCases = [
 
 function otaKey(key) {
   if (!otaDemo) {
-    otaDemo = { index: 0, page: 'update', details: false, restore: false }
+    otaDemo = { index: 0, page: 'update', details: false, checks: false, restore: false }
     report()
 
     return
@@ -2108,6 +2108,13 @@ function otaKey(key) {
   if (demo.details) {
     if (key === 'd' || key === 'Escape') {
       demo.details = false
+      demo.checks = false
+    } else if (key === 'r' || key === ',' || key === '/') {
+      if (key !== 'r') {
+        demo.checks = !demo.checks
+      }
+
+      demo.checkedAt = performance.now()
     }
   } else if (key === 'Escape') {
     if (page === 'archive' || page === 'confirm') {
@@ -2148,9 +2155,13 @@ function reportOta() {
   const steps = ['download', 'testA', 'copy', 'testB', 'utility']
   const button = key => $('#otaControls [data-key="' + key + '"]')
   caption.textContent = 'OTA · ДЕМО'
-  $('#otaControls div').hidden = !first
-  $('#otaCase').textContent = (index + 1) + '/' + otaCases.length + ' · ' + name
-  button('r').hidden = !first || page !== 'update'
+  $('#otaControls div').hidden = !first && !details
+  const section = otaDemo.checks ? '2/2 · Проверки' : '1/2 · Разделы'
+  $('#otaCase').textContent = details ? section : (index + 1) + '/' + otaCases.length + ' · ' + name
+  button('ArrowLeft').setAttribute('aria-label', details ? 'Предыдущая страница OTA' : 'Предыдущий пример OTA')
+  button('ArrowRight').setAttribute('aria-label', details ? 'Следующая страница OTA' : 'Следующий пример OTA')
+  button('r').hidden = !details && (!first || page !== 'update')
+  button('r').textContent = details ? 'R · Обновить' : 'R · Архив'
   button('d').hidden = !first
   button('Enter').hidden = !((first && !['blocked', 'space'].includes(page)) || page === 'archive')
   const actions = { update: 'Установить', setup: 'Копировать', resume: 'Продолжить', archive: 'Сверить', recover: 'Завершить' }
@@ -2167,7 +2178,9 @@ function reportOta() {
     finished: 'Журнал закрыт. AgentDeck остаётся в B, резервная версия в A и настройки сохранены',
     done: 'AgentDeck работает в B. Исходная утилита восстановлена в A'
   }
-  const hint = details ? 'Диагностика разделов. D или Esc для возврата' : first ? note :
+  const info = otaDemo.checks ? 'Запас NVS для нового цикла указан в записях. R повторяет проверку' :
+    'Стрелки открывают проверку раздела A, журнала и свободного места в NVS'
+  const hint = details ? info + '. D или Esc для возврата' : first ? note :
     tips[page] || 'Пробел показывает следующий этап. На ADV цикл продвигается автоматически'
   $('output').textContent = 'Демо без записи на плату. ' + hint
 }
@@ -2197,8 +2210,26 @@ function drawOta() {
   text('WAIT 0', 170, 12, gray)
   text('87%', 224, 12, aqua)
 
-  if (details) {
-    render('OTA PARTITIONS   ' + current, 'R refresh   D / Esc back',
+  if (details && otaDemo.checks) {
+    const [slot, backup, journal, usable, issue] = {
+      update: [name, 'microSD verified', 'Idle', 48],
+      setup: ['v1.30 (unverified)', 'Backup not verified', 'Idle', 50, 'Need confirmed B'],
+      validate: ['Empty', 'No microSD needed', 'Idle', 49, 'Need confirmed B'],
+      resume: ['v1.30 (unverified)', 'Backup not verified', 'Testing B', 24, 'Finish current cycle first'],
+      blocked: ['Unknown image', 'Backup not verified', 'Idle', 48, 'Cannot verify A'],
+      recover: ['v1.29 (unverified)', 'Backup not verified', 'Writing B', 30, 'Finish current cycle first'],
+      space: ['AgentDeck v1.30', 'No microSD needed', 'Idle', 40, 'NVS space low']
+    }[page]
+    const delta = usable - 45
+    const color = delta >= 0 ? aqua : gold
+    const stale = performance.now() - otaDemo.checkedAt >= 30000
+    render('OTA CHECKS   2/2', '<> slots   R refresh   D/Esc back',
+      ['A  ' + slot, 36], [backup, 49, gray], ['Journal  ' + journal, 62],
+      ['NVS usable ' + usable + ' / need 45', 75, color],
+      [delta >= 0 ? 'New cycle margin +' + delta : 'New cycle short by ' + -delta, 88, color],
+      [issue || (stale ? 'R to recheck' : 'Precheck passed'), 101, issue || stale ? gold : aqua])
+  } else if (details) {
+    render('OTA PARTITIONS   ' + current + '   1/2', '<> checks   R refresh   D/Esc back',
       ['Run ' + active + '   Boot ' + active + '   Target ' + (active === 'B' ? 'A' : 'B'), 36],
       ['A    0x270000      1536 KiB', 49], ['B    0x530000      1536 KiB', 62],
       ['OTA state   ' + (page === 'validate' ? 'Undefined' : 'Valid'), 75, gray],

@@ -18,7 +18,7 @@ Use a Mac with **Node.js 24** and a local Claude Code or Codex session. Run the 
 
 Open [simulator/index.html](simulator/index.html) from your local checkout in a browser. The demo uses fictional sessions and needs no running services. Press **L** to browse sessions or **F** to inspect the selected repository. The screenshots here show the Russian-language demo
 
-Press **U** in the offline demo. Use **Left/Right** to switch between five OTA scenarios and **Space** to step through simulated restarts. **R** on the update screen opens a sample archive. The examples use fictional builds and never contact an ADV
+Press **U** in the offline demo. Use **Left/Right** to switch between seven OTA scenarios and **Space** to step through simulated restarts. **D** opens diagnostics. Use **Left/Right** there to switch pages and **R** to refresh. **R** on the update screen opens a sample archive. The examples use fictional builds and never contact an ADV
 
 ### Connect to your sessions
 
@@ -154,6 +154,10 @@ Starting with v1.29, AgentDeck runs in **B** after a successful update. **A** ca
 Keep the paired Mac online with the signed v1.30 package. Wait for **Run B**, **Boot B**, **Valid** and **Self-test passed** in **U → D**. Exit and reopen **U**. On **FINISH RECOVERY**, **Enter** closes the interrupted journal after rechecking the images, boot records and original migration. **Esc** leaves it pending. This step keeps v1.29 in A and does not restart the device
 
 From v1.30 the OTA journal stores image details once and alternates compact progress records. **NVS space low** means the settings partition lacks headroom. **NVS allocation failed** means storage rejected the write even with enough reported space. Keep the working slot and settings intact and check the journal before retrying
+
+**Check before updating (v1.31).** Press **U → D** for the partition layout and boot status. Press **Left** or **Right** to open **OTA CHECKS**. The second page shows slot A, the journal stage and space for a new cycle. **NVS usable** counts entries after reserving a 126-entry page for compaction. A new cycle needs 45 usable entries. **New cycle margin +3** means three entries remain above that threshold. An active journal must be resolved first
+
+With a confirmed B and the paired Mac online, the ADV compares the images against signed metadata and checks the microSD copy of any recognized utility. Treat an unverified version as a hint only. **Precheck passed** applies to this snapshot. After 30 seconds, or after changing cards, use **R** to check again. **Enter** does nothing here. **D** or **Esc** returns to OTA. Installation checks the selected release and prerequisites again before writing
 
 **Subsequent updates.** If a utility is already in A, register its exact, reviewed standalone ESP32-S3 image on the Mac. For example, replace the file and hash below with the trusted original and its independently verified 64-digit lowercase SHA-256
 
