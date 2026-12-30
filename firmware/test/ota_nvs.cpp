@@ -14,7 +14,10 @@ struct nvs_stats_t {
 
 nvs_stats_t stats = {475, 155, 630};
 int statsResult, openResult, readResult, writeResult, commitResult;
-unsigned handles, writes, commits;
+unsigned handles, writes, commits, erases;
+size_t bindingSize;
+int eraseResult;
+bool pendingErase, lostErase;
 
 int nvs_get_stats(const char*, nvs_stats_t* out) {
   *out = stats;
@@ -33,10 +36,25 @@ int nvs_open(const char* name, int mode, nvs_handle_t* handle) {
   return openResult;
 }
 
-int nvs_get_blob(nvs_handle_t handle, const char*, void*, size_t*) {
+int nvs_get_blob(nvs_handle_t handle, const char* key, void* out, size_t* size) {
   assert(handle == NVS_READONLY);
 
+  if (!out && readResult == ESP_OK) {
+    assert(!strcmp(key, "otaBinding"));
+    *size = bindingSize;
+
+    return bindingSize ? ESP_OK : ESP_ERR_NVS_NOT_FOUND;
+  }
+
   return readResult;
+}
+
+int nvs_erase_key(nvs_handle_t handle, const char* key) {
+  assert(handle == NVS_READWRITE && !strcmp(key, "otaBinding"));
+  ++erases;
+  pendingErase = eraseResult == ESP_OK;
+
+  return eraseResult;
 }
 
 int nvs_set_blob(nvs_handle_t handle, const char*, const void*, size_t) {
@@ -49,6 +67,12 @@ int nvs_set_blob(nvs_handle_t handle, const char*, const void*, size_t) {
 int nvs_commit(nvs_handle_t handle) {
   assert(handle == NVS_READWRITE);
   ++commits;
+
+  if (pendingErase && commitResult == ESP_OK && !lostErase) {
+    bindingSize = 0;
+  }
+
+  pendingErase = false;
 
   return commitResult;
 }
@@ -199,9 +223,35 @@ void failures() {
   assert(!strcmp(nvs.error, "NVS read failed"));
 }
 
+void retirement() {
+  JournalNvs nvs;
+  const auto before = commits;
+  const auto puts = writes;
+  bindingSize = sizeof(Binding);
+  readResult = Failure;
+  assert(!nvs.eraseBinding() && !handles && !erases);
+  readResult = ESP_OK;
+  --bindingSize;
+  assert(!nvs.eraseBinding() && !handles && !erases);
+  bindingSize = sizeof(Binding);
+  eraseResult = Failure;
+  assert(!nvs.eraseBinding() && !handles && erases == 1 && commits == before);
+  eraseResult = ESP_OK;
+  commitResult = Failure;
+  assert(!nvs.eraseBinding() && !handles && bindingSize == sizeof(Binding));
+  commitResult = ESP_OK;
+  lostErase = true;
+  assert(!nvs.eraseBinding() && !handles && bindingSize == sizeof(Binding));
+  lostErase = false;
+  assert(nvs.eraseBinding() && !bindingSize && erases == 4 && commits == before + 3);
+  assert(nvs.eraseBinding() && erases == 4 && commits == before + 3);
+  assert(!handles && writes == puts);
+}
+
 int main() {
   capacity();
   readiness();
   slotIdentity();
   failures();
+  retirement();
 }

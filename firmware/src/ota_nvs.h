@@ -85,6 +85,31 @@ struct JournalNvs {
     return Read::Found;
   }
 
+  // Only the shared OTA blob can be released, never the journal or settings
+  bool eraseBinding() {
+    size_t bytes = 0;
+    const auto found = get(bindingKey, nullptr, bytes);
+
+    if (found == Read::Missing) {
+      return true;
+    }
+
+    if (found != Read::Found || bytes != sizeof(Binding)) {
+      return false;
+    }
+
+    nvs_handle_t handle;
+
+    if (nvs_open("agentdeck", NVS_READWRITE, &handle) != ESP_OK) {
+      return false;
+    }
+
+    const bool removed = nvs_erase_key(handle, bindingKey) == ESP_OK && nvs_commit(handle) == ESP_OK;
+    nvs_close(handle);
+
+    return removed && get(bindingKey, nullptr, bytes) == Read::Missing;
+  }
+
   bool put(const char* key, const void* data, size_t count) {
     nvs_handle_t handle;
 

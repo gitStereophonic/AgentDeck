@@ -595,6 +595,10 @@ const char* resume(bool retry = false) {
     return journal.error;
   }
 
+  if (!reclaimBinding(journal, record, verifySignature)) {
+    return rolledBack ? "Rolled back - cleanup pending" : "OTA done - cleanup pending";
+  }
+
   return rolledBack ? "Rolled back to B" : restored ? "B valid - utility ready" : "B valid - reserve in A";
 }
 
@@ -607,6 +611,12 @@ void service() {
   const Status status = reload();
 
   if (status == Status::Idle) {
+    // Retry interrupted retirement only after a healthy boot with the OTA menu closed
+    if (record.generation && !reclaimBinding(journal, record, verifySignature)) {
+      message = "OTA idle - cleanup pending";
+      page = Result;
+    }
+
     return;
   }
 
