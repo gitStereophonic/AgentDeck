@@ -2126,7 +2126,7 @@ function otaKey(key) {
   } else if (first && [',', '/'].includes(key)) {
     demo.index = (demo.index + (key === '/' ? 1 : -1) + otaCases.length) % otaCases.length
     demo.page = otaCases[demo.index][0]
-  } else if (first && key === 'd') {
+  } else if ((first || (page === 'done' && !demo.restore)) && key === 'd') {
     demo.details = true
   } else if (page === 'update' && key === 'r') {
     demo.page = 'archive'
@@ -2162,7 +2162,7 @@ function reportOta() {
   button('ArrowRight').setAttribute('aria-label', details ? 'Следующая страница OTA' : 'Следующий пример OTA')
   button('r').hidden = !details && (!first || page !== 'update')
   button('r').textContent = details ? 'R · Обновить' : 'R · Архив'
-  button('d').hidden = !first
+  button('d').hidden = !first && (page !== 'done' || otaDemo.restore)
   button('Enter').hidden = !((first && !['blocked', 'space'].includes(page)) || page === 'archive')
   const actions = { update: 'Установить', setup: 'Копировать', resume: 'Продолжить', archive: 'Сверить', recover: 'Завершить' }
   button('Enter').textContent = 'Enter · ' + (actions[page] || 'Проверить')
@@ -2176,7 +2176,8 @@ function reportOta() {
     reserve: 'Теперь в B работает новая версия. В A осталась её проверенная копия',
     valid: 'Разметка и образ подтверждены. Повторно открой U перед следующим обновлением',
     finished: 'Журнал закрыт. AgentDeck остаётся в B, резервная версия в A и настройки сохранены',
-    done: 'AgentDeck работает в B. Исходная утилита восстановлена в A'
+    done: otaDemo.restore ? 'Архивная версия работает в B. Утилита восстановлена в A' :
+      'AgentDeck работает в B. Сверь SHA256 на экране с утилитой в A. D открывает повторную проверку'
   }
   const info = otaDemo.checks ? 'Запас NVS для нового цикла указан в записях. R повторяет проверку' :
     'Стрелки открывают проверку раздела A, журнала и свободного места в NVS'
@@ -2189,9 +2190,10 @@ function drawOta() {
   const { page, details, index, restore, deadline } = otaDemo
   const aqua = '#68efd5', gold = '#ffdb71', gray = '#acb9d8'
   const active = index === 1 ? 'A' : 'B'
-  const current = index === 0 ? 'v1.31' : 'v1.30'
-  const target = restore ? 'v1.30' : index === 0 ? 'v1.32' : current
-  const name = 'FieldTool.bin'
+  const current = index === 0 || index === 3 ? 'v1.33' : 'v1.30'
+  const target = restore ? 'v1.30' : index === 0 ? 'v1.34' : current
+  const name = 'SlotCheck.bin'
+  const fingerprint = '0a1b2c3d4e5f'
   const panel = page === 'confirm' ? '#901e32' : '#243c55'
   const render = (title, keys, ...rows) => {
     box(0, 16, 240, 16, panel)
@@ -2212,7 +2214,8 @@ function drawOta() {
 
   if (details && otaDemo.checks) {
     const [slot, backup, journal, usable, issue] = {
-      update: [name, 'microSD verified', 'Idle', 48],
+      update: [name, 'microSD verified', 'Idle', 69],
+      done: [name, 'microSD verified', 'Idle', 69],
       setup: ['v1.30 (unverified)', 'Backup not verified', 'Idle', 50, 'Need confirmed B'],
       validate: ['Empty', 'No microSD needed', 'Idle', 49, 'Need confirmed B'],
       resume: ['v1.30 (unverified)', 'Backup not verified', 'Testing B', 24, 'Finish current cycle first'],
@@ -2223,19 +2226,20 @@ function drawOta() {
     const delta = usable - 45
     const color = delta >= 0 ? aqua : gold
     const stale = performance.now() - otaDemo.checkedAt >= 30000
+    const copy = slot === name && !stale ? backup + '  SHA256 ' + fingerprint : backup
     render('OTA CHECKS   2/2', '<> slots   R refresh   D/Esc back',
-      ['A  ' + slot, 36], [backup, 49, gray], ['Journal  ' + journal, 62],
+      ['A  ' + slot, 36], [copy, 49, gray], ['Journal  ' + journal, 62],
       ['NVS usable ' + usable + ' / need 45', 75, color],
       [delta >= 0 ? 'New cycle margin +' + delta : 'New cycle short by ' + -delta, 88, color],
       [issue || (stale ? 'R to recheck' : 'Precheck passed'), 101, issue || stale ? gold : aqua])
   } else if (details) {
-    render('OTA PARTITIONS   ' + current + '   1/2', '<> checks   R refresh   D/Esc back',
+    render('OTA PARTITIONS   ' + (page === 'done' ? target : current) + '   1/2', '<> checks   R refresh   D/Esc back',
       ['Run ' + active + '   Boot ' + active + '   Target ' + (active === 'B' ? 'A' : 'B'), 36],
       ['A    0x270000      1536 KiB', 49], ['B    0x530000      1536 KiB', 62],
       ['OTA state   ' + (page === 'validate' ? 'Undefined' : 'Valid'), 75, gray],
       ['Layout OK', 88, aqua], ['Self-test passed', 101, aqua])
   } else if (page === 'archive') {
-    render('OTA ARCHIVE   1/1', 'Enter review    Esc back', ['v1.31 -> v1.30   B > A > B', 39],
+    render('OTA ARCHIVE   1/1', 'Enter review    Esc back', [current + ' -> v1.30   B > A > B', 39],
       ['Tested   2026-12-30   1376 KiB', 55, aqua], ['SHA256   123456abcdef', 70, gray],
       ['Up/Down select    R reload', 92, aqua])
   } else if (page === 'update' || page === 'confirm') {
@@ -2276,8 +2280,9 @@ function drawOta() {
     const results = { expired: 'Restore expired', valid: 'B validated - reopen OTA', blocked: 'Unknown A - kept intact',
       finished: 'Setup complete - A retained', space: 'NVS space low - OTA paused',
       reserve: 'B valid - reserve in A', done: 'B valid - utility ready' }
-    render('AGENTDECK  OTA', ['blocked', 'space'].includes(page) ? 'D info   Esc back' : 'Esc back',
-      [(page === 'expired' ? current : target) + '   Run B', 41, aqua], [results[page], 63])
+    const proof = page === 'done' && !restore ? [['A  ' + name, 80, aqua], ['SHA256  ' + fingerprint, 96, aqua]] : []
+    render('AGENTDECK  OTA', proof.length || ['blocked', 'space'].includes(page) ? 'D info   Esc back' : 'Esc back',
+      [(page === 'expired' ? current : target) + '   Run B', 41, aqua], [results[page], 63], ...proof)
   }
 }
 

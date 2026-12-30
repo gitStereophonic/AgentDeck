@@ -28,7 +28,7 @@ struct Checks {
   Stage stage = Stage::Start;
   Image slot = Image::Unknown;
   uint32_t build = 0;
-  char name[nameBytes] = {};
+  UtilityProof utility;
   Copy card = Copy::Missing;
   bool scanned = false;
   bool signedB = false;
@@ -60,6 +60,11 @@ struct Checks {
     }
 
     return slot == Image::Empty || slot == Image::Reserve ? "No microSD needed" : "Backup not verified";
+  }
+
+  bool showFingerprint(bool stale) const {
+    return !stale && journal == Status::Idle && scanned && slot == Image::Utility &&
+           card == Copy::Verified && utility.prefix[0];
   }
 
   // Only the prerequisites for a new cycle, never permission to start one

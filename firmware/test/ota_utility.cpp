@@ -24,6 +24,30 @@ Manifest sample() {
   return result;
 }
 
+void proof() {
+  Manifest image = sample();
+  const uint8_t bytes[] = {0, 0x0a, 0x10, 0x7f, 0x81, 0xff};
+  memcpy(image.bytes + 12, bytes, sizeof(bytes));
+  Contents slot;
+  slot.size = image.size();
+  memcpy(slot.hash, image.hash(), sizeof(slot.hash));
+  UtilityProof proof;
+  assert(proof.capture(slot, image, verify));
+  assert(!strcmp(proof.name, "Test-App.bin") && !strcmp(proof.prefix, "000a107f81ff"));
+
+  // A matching prefix cannot hide a changed final byte
+  slot.hash[31] ^= 1;
+  assert(!proof.capture(slot, image, verify));
+  assert(!proof.prefix[0] && !proof.name[0]);
+  slot.hash[31] ^= 1;
+  slot.size += 16;
+  assert(!proof.capture(slot, image, verify));
+  slot.size -= 16;
+  image.bytes[image.length - 1] ^= 1;
+  assert(!proof.capture(slot, image, verify));
+  assert(!proof.prefix[0] && !proof.name[0]);
+}
+
 void parse() {
   const Manifest good = sample();
   Manifest input = {};
@@ -174,6 +198,7 @@ void copies() {
 }
 
 int main() {
+  proof();
   parse();
   flash();
   copies();

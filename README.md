@@ -177,6 +177,21 @@ Keep the identical file at `/Utilities/FieldTool.bin` on microSD. The command si
 
 If the card is missing, reinsert the original and reopen **U**. Review **RESUME OTA** before pressing **Enter**. If B fails its trial boot, keep the working A intact. An unrecognized partial write blocks automatic recovery. See the [detailed recovery steps](README.ru.md#цикл-обновления-с-утилитой-в-a)
 
+### Check utility recovery with SlotCheck (v1.33)
+
+SlotCheck is a standalone, display-only test app for the existing 1,536 KiB A slot. It skips Arduino's automatic NVS initialization and boot confirmation. It needs no pairing data or network. Use a verified full flash backup, confirmed B and a replaceable A before testing
+
+```sh
+pio run -d firmware/slot-check -e slot-check
+node firmware/slot-check/check.mjs
+```
+
+1. Review the build and compare the SHA-256 with an independent hash of `firmware/slot-check/.pio/build/slot-check/firmware.bin`. Save that file as `SlotCheck.bin`, sign its description as above and verify the identical copy in `/Utilities/` on microSD. Keep the original file for the entire test
+2. In M5Launcher, install from SD only if the full target label identifies A. The launcher can rename A and rewrite the partition table. Keep power connected. Cancel if the choice is ambiguous or involves B, removal, resizing or moving partitions. Never use a full PlatformIO upload
+3. Check **SLOT A OK** and the first 12 SHA-256 digits. Boot AgentDeck B through M5Launcher. **Need confirmed B** means identification of A is still pending. Leave diagnostics and follow the **RECHECK BOOT B** step above if offered. Reopen **U → D → Right** and check the utility name, **microSD verified** and **Precheck passed** before updating from B
+4. Compare the fingerprint on **B valid - utility ready** with the original. **U → D → Right** repeats the check against flash, the signed description and the card. The prefix disappears when the check expires. Use **R** to refresh. Versions before v1.33 omit the fingerprint
+5. Launch the installed utility again from M5Launcher and compare the screen with step 3. Return to B and recheck its boot state. Stop on any mismatch. The short prefix is a visual aid only. The firmware checks the complete digest
+
 ### Restore an older build
 
 On v1.26 or later, wait for **Valid** and **Self-test passed** in **U → D**, exit and reopen **U**, then press **R**. Only older builds with signed metadata and a local `tested` mark for the exact image are eligible. On cycle-capable firmware, start from B and choose another compatible build from v1.30 onward that understands the compact journal. Earlier clients can restore builds from v1.14 onward
