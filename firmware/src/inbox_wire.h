@@ -7,8 +7,8 @@ namespace Inbox {
 constexpr uint8_t listOp = 16, bodyOp = 10, cacheOp = 18;
 constexpr uint8_t reviewsOp = 20, previewOp = 21, answerOp = 22;
 constexpr uint8_t questionOp = 23, choicesOp = 24, handoffOp = 25;
-constexpr uint8_t outcomeOp = 27, questionCheckOp = 28;
-constexpr uint8_t reviewsVersion = 4;
+constexpr uint8_t questionCheckOp = 28, reportOp = 31;
+constexpr uint8_t reviewsVersion = 5;
 constexpr int cacheBytes = 4096;
 constexpr int maxRows = 20, maxBody = 12032;
 
@@ -32,6 +32,7 @@ bool otherTransferBusy();
 struct Transfer {
   IPAddress ip;
   bool remote;
+  bool historyList = false;
   uint8_t request[24];
   std::unique_ptr<uint8_t[]> data;
   int size;
@@ -42,8 +43,8 @@ struct Transfer {
     const bool list = request[0] == listOp;
     const bool cache = request[0] == cacheOp;
     const uint8_t op = request[0];
-    const bool ticketOnly = op == previewOp || op == handoffOp || op == outcomeOp || op == questionCheckOp;
-    const int requestSize = op == reviewsOp ? 2 : ticketOnly ? 17 :
+    const bool ticketOnly = op == previewOp || op == handoffOp || op == reportOp || op == questionCheckOp;
+    const int requestSize = op == reviewsOp || (op == reportOp && historyList) ? 2 : ticketOnly ? 17 :
                             op == choicesOp ? 21 : op == answerOp ? 24 :
                             cache ? 11 : list || op == questionOp ? 10 : 13;
 
@@ -210,7 +211,7 @@ struct Transfer {
     const uint8_t op = request[0];
 
     if (op == reviewsOp || op == previewOp || op == questionOp || op == questionCheckOp ||
-        op == outcomeOp || op == listOp || op == bodyOp) {
+        op == reportOp || op == listOp || op == bodyOp) {
       waitingRead = this;
       waitStarted = millis();
       nextTry = waitStarted + 150;

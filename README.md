@@ -62,7 +62,7 @@ If you see **FIND MAC**, press **H** for diagnostics. Check the interface addres
 | **L** · **Enter** | Choose a session and read its history |
 | **F** | Check the branch, changes, CI and GitHub PR or GitLab MR status |
 | **E** · **V** | Type or dictate a message |
-| **Fn+A** | Inspect a pending action and approve or decline it |
+| **Fn+A** | Inspect an action, check the last answer with **T** or open history with **H** |
 | **Fn+Q** | Answer a multiple-choice question |
 | **J** · **Q** | Review notification events or read cached conversations |
 | **R** | Record a voice draft or review the outbox |
@@ -84,6 +84,12 @@ These features need explicit integration with each client. The full configuratio
 - **Codex Desktop** — configure the MCP server for a trusted project. Use `ask` for choices and [`confirm_command`](README.ru.md#разовый-запуск-команды-codex-через-fna) for one exact command. Existing native prompts stay in the client
 
 Check the session, working directory and proposed action before answering. A choice in **Fn+Q** never approves an action. For Claude MCP approvals, the bridge routes a request to one screen at a time. If the ADV disconnects before you answer, check the Mac for the same request. The original four-minute deadline still applies
+
+Update both Mac services before installing v1.21. For `approve focused`, read through the last page and return to **Brief** to allow one additional focused review of the displayed changes
+
+After **Y** or **N**, the ADV shows the key press, receipt by the bridge and the decision separately. **R** on the result screen checks the status without resending your answer. Verify execution in the original session
+
+**Fn+A → H** shows the last 32 completed device interactions held in bridge memory. Press **Enter** for timing and any known reason. **Mac route** means the bridge switched to the Mac. The history stops there and clears when the bridge restarts
 
 ## Development and releases
 
