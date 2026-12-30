@@ -6,6 +6,34 @@ namespace Ota {
 namespace Cycle {
 // NVS reports the spare page used for compaction as free. A blob also
 // occupies a chunk header and an index, plus a header if the binding splits
+struct JournalSpace {
+  static constexpr size_t page = 126;
+  static constexpr size_t marker = (stepBytes + 31) / 32 + 2;
+  static constexpr size_t binding = (sizeof(Binding) + 31) / 32 + 3;
+  // Budget both checkpoints, a replacement and room for settings writes
+  static constexpr size_t progress = 3 * marker + 8;
+  static constexpr size_t start = binding + progress;
+  size_t usable;
+  bool known;
+
+  static JournalSpace measure() {
+    nvs_stats_t stats = {};
+
+    if (nvs_get_stats(nullptr, &stats) != ESP_OK || stats.total_entries < 2 * page ||
+        stats.total_entries % page || stats.free_entries > stats.total_entries ||
+        stats.used_entries != stats.total_entries - stats.free_entries) {
+      return {};
+    }
+
+    return {stats.free_entries > page ? stats.free_entries - page : 0, true};
+  }
+
+  bool fits(size_t bytes) const {
+    return known && ((bytes == stepBytes && usable >= progress) ||
+                     (bytes == sizeof(Binding) && usable >= start));
+  }
+};
+
 struct JournalNvs {
   const char* error = nullptr;
 
@@ -14,25 +42,16 @@ struct JournalNvs {
   }
 
   bool ready(size_t bytes) {
-    constexpr size_t pageEntries = 126;
-    constexpr size_t marker = (stepBytes + 31) / 32 + 2;
-    constexpr size_t binding = (sizeof(Binding) + 31) / 32 + 3;
-    nvs_stats_t stats = {};
+    const auto space = JournalSpace::measure();
     error = nullptr;
 
-    if ((bytes != stepBytes && bytes != sizeof(Binding)) ||
-        nvs_get_stats(nullptr, &stats) != ESP_OK || stats.total_entries < 2 * pageEntries ||
-        stats.total_entries % pageEntries || stats.free_entries > stats.total_entries ||
-        stats.used_entries != stats.total_entries - stats.free_entries) {
+    if (!space.known || (bytes != stepBytes && bytes != sizeof(Binding))) {
       error = "NVS stats unavailable";
 
       return false;
     }
 
-    // Budget both checkpoints, a replacement and room for settings writes
-    const size_t needed = (bytes == stepBytes ? 0 : binding) + 3 * marker + 8;
-
-    if (stats.free_entries < pageEntries + needed) {
+    if (!space.fits(bytes)) {
       error = "NVS space low - OTA paused";
 
       return false;

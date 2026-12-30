@@ -399,6 +399,95 @@ void loadArchive(uint32_t index) {
 
 namespace Ota {
 
+bool checksPage, readingChecks;
+uint32_t checkedAt;
+Cycle::Checks checks;
+const char* checkIssue;
+
+// Leave the install preview and its journal, signed images and card identity untouched
+void inspectJournal() {
+  Cycle::Journal reader;
+  Cycle::Record current = {};
+  checks.journal = storageReady ? Cycle::loadJournal(reader, current, Cycle::verifySignature) : Cycle::Status::Damaged;
+  checks.stage = current.stage;
+}
+
+const char* inspectChecks() {
+  using namespace Cycle;
+  inspect();
+  inspectJournal();
+
+  if (!report.dest) {
+    return "Check OTA partitions";
+  }
+
+  if (!idle()) {
+    return "Busy - R to retry";
+  }
+
+  Contents slot;
+  checks.scanned = inspectFlash(report.a, block, sizeof(block), slot);
+
+  if (checks.scanned) {
+    checks.build = slot.build;
+
+    if (!slot.size && slot.erasedTail) {
+      checks.slot = Image::Empty;
+    }
+  }
+
+  if (checks.journal != Status::Idle) {
+    return checks.blocker();
+  }
+
+  if (health.phase != BootHealth::Passed) {
+    return "Check self-test first";
+  }
+
+  if (report.running != report.b || report.imageState != ESP_OTA_IMG_VALID || !report.recorded) {
+    return "Need confirmed B";
+  }
+
+  if (!linked || !otaVersion) {
+    return linked ? "OTA not configured" : "Mac offline";
+  }
+
+  if (!checks.scanned) {
+    return "Cannot read A";
+  }
+
+  Manifest image = {};
+  checks.slot = identifyA(slot, image, describe);
+
+  if (checks.slot == Image::Utility) {
+    uint8_t card[cardBytes] = {};
+    memcpy(checks.name, image.name(), sizeof(checks.name));
+    checks.card = checkCardFile(image, card);
+  }
+
+  if (checks.slot != Image::Unknown && (checks.slot != Image::Utility || checks.card == Copy::Verified)) {
+    checks.signedB = describe(image, otaVersion) &&
+                     inspectFlash(report.b, block, sizeof(block), slot) && slot.matches(image);
+  }
+
+  return nullptr;
+}
+
+void refreshChecks() {
+  readingChecks = true;
+  ::draw();
+  checks = {};
+  checkIssue = inspectChecks();
+  checks.space = Cycle::JournalSpace::measure();
+
+  if (!checkIssue) {
+    checkIssue = checks.blocker();
+  }
+
+  checkedAt = millis();
+  readingChecks = false;
+}
+
 void key(bool back, bool enter) {
   auto& keys = M5Cardputer.Keyboard;
   const bool single = keys.isPressed() == 1;
@@ -406,10 +495,24 @@ void key(bool back, bool enter) {
   const bool refresh = single && keys.isKeyPressed('r');
 
   if (details) {
+    const bool turn = single && (keys.isKeyPressed(',') || keys.isKeyPressed('/'));
+
     if (back || toggle) {
       details = false;
-    } else if (refresh) {
-      inspect();
+
+      return;
+    }
+
+    if (turn) {
+      checksPage = !checksPage;
+    }
+
+    if (turn || refresh) {
+      if (checksPage) {
+        refreshChecks();
+      } else {
+        inspect();
+      }
     }
 
     return;
@@ -417,6 +520,7 @@ void key(bool back, bool enter) {
 
   if (toggle && (page == Review || page == Result)) {
     inspect();
+    checksPage = false;
     details = true;
 
     return;
@@ -529,9 +633,61 @@ void drawSlot(const char* name, const esp_partition_t* part, int y) {
   text(size, 192, y, TFT_WHITE);
 }
 
-void drawReport() {
+void drawChecks() {
+  using namespace Cycle;
   box(0, 16, 240, 16, 0x2148);
-  text(String("OTA PARTITIONS   ") + versionLabel(otaVersion), 120, 20, 0x67df);
+  text("OTA CHECKS   2/2", 120, 20, 0x67df);
+
+  if (readingChecks) {
+    text("Checking OTA prerequisites", 120, 63, TFT_WHITE);
+
+    return;
+  }
+
+  String slot = checks.scanned ? "Unknown image" : "Not verified";
+
+  if (checks.slot == Image::Reserve) {
+    slot = String("AgentDeck ") + versionLabel(checks.build);
+  } else if (checks.slot == Image::Utility) {
+    slot = checks.name;
+  } else if (checks.slot == Image::Empty) {
+    slot = "Empty";
+  } else if (checks.build) {
+    slot = versionLabel(checks.build) + " (unverified)";
+  }
+
+  text(String("A  ") + slot, 120, 36, TFT_WHITE);
+  text(checks.cardLabel(), 120, 49, 0xb59c);
+  text(String("Journal  ") + checks.journalLabel(), 120, 62, TFT_WHITE);
+  const auto& space = checks.space;
+  const bool enough = space.fits(sizeof(Binding));
+  String capacity = "NVS entries unavailable";
+  String margin = "New cycle margin unknown";
+
+  if (space.known) {
+    capacity = String("NVS usable ") + unsigned(space.usable) + " / need " + unsigned(JournalSpace::start);
+    const size_t delta = enough ? space.usable - JournalSpace::start : JournalSpace::start - space.usable;
+    margin = String(enough ? "New cycle margin +" : "New cycle short by ") + unsigned(delta);
+  }
+
+  const bool stale = millis() - checkedAt >= 30000 || !linked;
+  text(capacity, 120, 75, enough ? 0x67df : TFT_YELLOW);
+  text(margin, 120, 88, enough ? 0x67df : TFT_YELLOW);
+  text(checkIssue ? checkIssue : stale ? "R to recheck" : "Precheck passed", 120, 101,
+       checkIssue || stale ? TFT_YELLOW : 0x77d8);
+  box(0, 115, 240, 20, 0x2148);
+  text("<> slots   R refresh   D/Esc back", 120, 121, 0xb59c);
+}
+
+void drawReport() {
+  if (checksPage) {
+    drawChecks();
+
+    return;
+  }
+
+  box(0, 16, 240, 16, 0x2148);
+  text(String("OTA PARTITIONS   ") + versionLabel(otaVersion) + "   1/2", 120, 20, 0x67df);
   text(String("Run ") + slotName(report.running) + "   Boot " + slotName(report.boot) +
        "   Target " + slotName(report.dest), 120, 36, TFT_WHITE);
   drawSlot("A", report.a, 49);
@@ -541,7 +697,7 @@ void drawReport() {
        120, 88, report.issue ? TFT_YELLOW : 0x77d8);
   text(healthLabel(), 120, 101, health.phase == BootHealth::Passed ? 0x77d8 : TFT_YELLOW);
   box(0, 115, 240, 20, 0x2148);
-  text("R refresh   D / Esc back", 120, 121, 0xb59c);
+  text("<> checks   R refresh   D/Esc back", 120, 121, 0xb59c);
 }
 
 }

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ota_handoff.h"
+#include "ota_checks.h"
 
 namespace Ota {
 namespace Cycle {
@@ -108,20 +109,22 @@ bool legacyBootPair() {
          legacySequence(report.slots, active.ota_seq, previous.ota_seq);
 }
 
-Copy cardCopy(Consumer sink = nullptr) {
-  auto& images = record.images;
-
-  if (!cardCheck.submit(images.original, images.card, sink)) {
+Copy checkCardFile(const Manifest& utility, uint8_t* card, Consumer sink = nullptr) {
+  if (!cardCheck.submit(utility, card, sink)) {
     return Copy::Missing;
   }
 
   Copy result;
 
-  while (!cardCheck.take(result, images.card)) {
+  while (!cardCheck.take(result, card)) {
     delay(5);
   }
 
   return result;
+}
+
+Copy cardCopy(Consumer sink = nullptr) {
+  return checkCardFile(record.images.original, record.images.card, sink);
 }
 
 // Only exact, independently verified contents qualify for transitions
@@ -334,18 +337,14 @@ const char* prepare(const RestoreBuild* restore) {
     return "Recheck signed release";
   }
 
-  if (!a.size && a.erasedTail) {
-    images.originalA = Image::Empty;
-  } else if (a.build && describe(images.original, a.build) && a.matches(images.original)) {
-    images.originalA = Image::Reserve;
-  } else if (describe(images.original, 0, a.hash) && a.matches(images.original)) {
-    images.originalA = Image::Utility;
+  images.originalA = identifyA(a, images.original, describe);
 
-    if (cardCopy() != Copy::Verified) {
-      return "Check utility on microSD";
-    }
-  } else {
+  if (images.originalA == Image::Unknown) {
     return "Unknown A - kept intact";
+  }
+
+  if (images.originalA == Image::Utility && cardCopy() != Copy::Verified) {
+    return "Check utility on microSD";
   }
 
   return decide(true).action == Action::WriteA ? nullptr : "Check backup in A";
