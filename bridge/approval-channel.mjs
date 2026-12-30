@@ -188,11 +188,13 @@ async function serve(socket, queue, questions) {
     const source = { sessionId: request.sessionId, cwd: request.cwd, turn: request.turn }
     const result = await step('codex_permission', () => queue.codex(source, request.input, signal), r => r.status)
     send({ result })
-  } else if (request.op === 'ask' && ['question-hook', 'codex'].includes(peer.role)) {
+  } else if ((request.op === 'ask' && ['question-hook', 'codex'].includes(peer.role)) ||
+      (request.op === 'ask_agent' && peer.role === 'question-hook' && request.agentId !== undefined)) {
     const source = {
       agent: peer.role === 'codex' ? 1 : 0, id: request.sessionId,
-      cwd: request.cwd, pid: peer.pid
+      cwd: request.cwd, pid: peer.pid, agentId: request.op === 'ask_agent' ? request.agentId : undefined
     }
+
     send({ result: await step('question', () => questions.ask(source, request.questions, signal), r => r.status) })
   } else if (peer.role === 'cardputer' && request.op === 'device' &&
       typeof request.body === 'string' && /^[a-f0-9]{2,48}$/.test(request.body) &&

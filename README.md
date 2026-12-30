@@ -89,6 +89,8 @@ Claude Code sends native Bash, file, web and MCP tool prompts through the `Permi
 
 Update both Mac services, install v1.24 and reconnect the Codex MCP server. To opt in, change the existing AgentDeck `PermissionRequest` matcher from `Bash` to `*` and keep your `PreToolUse` hooks. The same hook handles Bash and other tools. Large previews load one part at a time. Try **Fn+A Claude tool · демо** or **Fn+A Bash · демо** in the offline simulator. Press **Enter** to read, **← / →** for pages, **↑ / ↓** for parts and **Del** to return to the summary
 
+In **Fn+Q**, focus a Claude option to read its preview as plain text. **[sub]** identifies a subagent question. Check the subagent ID on **CHECK** before sending. Ambiguous multiple selections and oversized forms stay in Claude Code
+
 For `approve focused`, read through the last page and return to **Brief** to allow one additional focused review of the displayed changes
 
 After **Y** or **N**, the ADV shows the key press, receipt by the bridge and the decision separately. **R** on the result screen checks the status without resending your answer. Verify execution in the original session
