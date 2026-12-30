@@ -226,6 +226,59 @@ test('post and the following JSON Bash command need separate ADV decisions', asy
   assert.equal(notify.mock.callCount(), 0)
 })
 
+const discussionPath = '/private/tmp/claude-' + process.getuid() + '/s/12345678901/scratchpad/mr17-comment-2.json'
+const discussionCommand = 'glab api -X POST "projects/:fullpath/merge_requests/17/discussions" ' +
+  '-H "Content-Type: application/json" --input ' + discussionPath
+
+test('GitLab inline comments preserve the Bash command and numbered description on ADV', async t => {
+  const { queue, agents: [agent], signal } = setup(t)
+  queue.summary(0x50000000)
+  const input = { command: discussionCommand, description: 'Post comment №2 on MR !17' }
+  const call = request => queue.bash(agent, request.input, signal)
+  assert.equal(bashInput({ ...input, description: 'Post comment #2' }), true)
+  assert.equal(bashInput({ command: 'printf ok', description: 'Comment № 2' }), true)
+  assert.equal(bashInput({ command: 'printf ok', description: 'Comment №2' }, { allowJsonHeader: false }), false)
+
+  for (const word of ['decline', 'bash']) {
+    const job = bashPermission(permission(agent, input), call, signal)
+    await flush()
+    const [item] = queue.list(true)
+    const { action, ticket, body } = await preview(queue, item.id)
+    assert.equal(action, 8)
+    assert.ok(body.split('\n').includes('command ' + JSON.stringify(input.command)))
+    const description = body.split('\n').find(line => line.startsWith('description '))
+    assert.equal(JSON.parse(description.slice('description '.length)), input.description)
+    assert.equal(await answer(queue, ticket, word), word === 'bash' ? resultCodes.approved : resultCodes.declined)
+    assert.equal((await job).hookSpecificOutput.decision.behavior, word === 'bash' ? 'allow' : 'deny')
+    assert.equal(await answer(queue, ticket, word), resultCodes.expired)
+  }
+})
+
+test('a discussion path cannot exempt other values, commands or extra headers', async t => {
+  const { queue, agents: [agent], signal } = setup(t)
+  queue.summary(0x50000000)
+  const command = discussionCommand
+  const invalid = [
+    command.replace('mr17-', 'mr18-'), command.replace('mr17-comment-2', 'x'.repeat(60)),
+    command.replace('claude-' + process.getuid(), 'claude-' + (process.getuid() + 1)),
+    command.replace('scratchpad/', 'scratchpad/../'), command.replace('/discussions', '/other'),
+    command.replace('mr17-comment-2', 'mr17-comment-$N'), command.replace('application/json', 'text/plain'),
+    command + ' -H "X-Example: private-value"', command + '; echo done', command + ' ' + 'x'.repeat(48),
+    'cat ' + discussionPath, 'printf "№2"'
+  ]
+
+  for (const tool of [...invalid.map(command => ({ command })),
+    ...['Comment №2 ' + 'x'.repeat(48), 'Comment №2 token private-value', 'Comment №2\u202e', 'Comment №x']
+      .map(description => ({ command, description }))]) {
+    assert.equal(await bashPermission(permission(agent, tool), assert.fail, signal), undefined)
+    assert.equal((await queue.bash(agent, tool, signal)).status, 'fallback')
+  }
+
+  assert.equal(queue.summary().count, 0)
+  const logs = JSON.stringify(console.error.mock.calls.map(call => call.arguments))
+  assert.doesNotMatch(logs, /scratchpad|mr17|private-value|glab api/)
+})
+
 test('only a literal JSON type is eligible for the Claude header exception', async t => {
   const { queue, agents: [agent], signal } = setup(t)
   queue.summary(0x50000000)
