@@ -22,6 +22,11 @@ struct Probe {
 
   bool singlePulse() const { return singleAt && !ones; }
 
+  bool busyUntilClock() const {
+    // MISO falls after selection and stays low until clocks resume with CS high
+    return result == ResetResult::Busy && !sent && singleAt == 1 && singleValue == 0x80 && miso == 0x31;
+  }
+
   void sample(uint8_t pins) {
     miso = (miso << 1) | (pins & 1);
   }
@@ -50,7 +55,8 @@ struct Probe {
 };
 
 struct ResetTrace {
-  Probe fast, slow, gpio;
+  Probe fast, slow, gpio, reselect;
+  uint16_t deselected = 0;
 
   size_t format(char* line, size_t capacity, uint32_t attempt, uint8_t code, uint8_t data, bool requested) const {
     const int header = snprintf(line, capacity, "DECK sd=probe try=%u sd=%02X%02X auto=%u w=%u",
@@ -62,10 +68,11 @@ struct ResetTrace {
     }
 
     size_t used = header;
-    const Probe* probes[] = {&fast, &slow, &gpio};
-    const char* names[] = {"400", "100", "gpio"};
+    const Probe* probes[] = {&fast, &slow, &gpio, &reselect};
+    const char* names[] = {"400", "100", "gpio", "cs"};
+    const unsigned count = reselect.result == ResetResult::Skipped ? 3 : 4;
 
-    for (unsigned i = 0; i < 3; ++i) {
+    for (unsigned i = 0; i < count; ++i) {
       const Probe& p = *probes[i];
       int n;
 
@@ -87,10 +94,16 @@ struct ResetTrace {
           snprintf(reply, sizeof(reply), "%02X", unsigned(p.response));
         }
 
-        n = snprintf(line + used, capacity - used, " %s=%s/%s,%u,%u,%u,%u,%u,%u,%X%X%X,%s,%s,%s",
-                     names[i], p.label(), p.reason(), unsigned(p.bytes), unsigned(p.zeros), unsigned(p.ones),
-                     unsigned(p.maxFF), unsigned(p.eligibleFF), unsigned(p.elapsed),
-                     unsigned(p.before), unsigned(p.selected), unsigned(p.released), reply, samples, single);
+        if (&p == &reselect) {
+          n = snprintf(line + used, capacity - used, " cs=%u,%s,%u,%u,%s,%s,%s",
+                       unsigned(deselected), p.label(), unsigned(p.bytes), unsigned(p.eligibleFF),
+                       samples, single, reply);
+        } else {
+          n = snprintf(line + used, capacity - used, " %s=%s/%s,%u,%u,%u,%u,%u,%u,%X%X%X,%s,%s,%s",
+                       names[i], p.label(), p.reason(), unsigned(p.bytes), unsigned(p.zeros), unsigned(p.ones),
+                       unsigned(p.maxFF), unsigned(p.eligibleFF), unsigned(p.elapsed),
+                       unsigned(p.before), unsigned(p.selected), unsigned(p.released), reply, samples, single);
+        }
       }
 
       if (n < 0 || size_t(n) >= capacity - used) {
@@ -299,6 +312,43 @@ void resetAttempt(Bus& bus, uint32_t hz, Probe& probe, bool extended) {
   bus.end();
 }
 
+// The ADV socket shares the 3.3 V rail, so only clock the deselected bus
+template<class Bus>
+void retryAfterClocks(Bus& bus, ResetTrace& trace) {
+  Probe& retry = trace.reselect;
+  retry.result = ResetResult::Held;
+  bus.begin(400000);
+  bus.select(false);
+  retry.before = bus.levels();
+
+  if ((retry.before & releasedLines) == releasedLines) {
+    while (trace.deselected < 4096) {
+      const uint8_t value = bus.transfer(0xff);
+      ++trace.deselected;
+
+      if (value != 0xff) {
+        break;
+      }
+
+      if (trace.deselected % 128 == 0) {
+        bus.relax();
+        retry.before = bus.levels();
+
+        if ((retry.before & releasedLines) != releasedLines) {
+          break;
+        }
+      }
+
+      if (trace.deselected == 4096) {
+        // Start a fresh selected window, excluding all deselected bytes
+        resetFrame(bus, retry, false);
+      }
+    }
+  }
+
+  bus.end();
+}
+
 // The regular SdFat initialization, CID and volume checks must still pass
 template<class Bus>
 ResetResult resetCard(Bus& bus, uint8_t detail, ResetTrace& trace) {
@@ -319,6 +369,13 @@ ResetResult resetCard(Bus& bus, uint8_t detail, ResetTrace& trace) {
     const bool allowWait = zero && first == ResetResult::Busy && second == ResetResult::Busy &&
       trace.fast.singlePulse() && trace.slow.singlePulse();
     bus.gpioReset(trace.gpio, zero, allowWait);
+
+    if (zero && trace.gpio.waitAt && trace.fast.busyUntilClock() && trace.slow.busyUntilClock() &&
+        trace.gpio.busyUntilClock()) {
+      retryAfterClocks(bus, trace);
+
+      return trace.reselect.result;
+    }
 
     return trace.gpio.result;
   }

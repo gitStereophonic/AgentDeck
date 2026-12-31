@@ -13,6 +13,8 @@ struct Bus {
   uint8_t gpioReply = 0xff;
   bool active = false, selected = false, held = false, allLow = false;
   bool lowAfterClock = false, releaseOnClock = false;
+  bool freeOnReselect = false, loseRelease = false;
+  unsigned extraSelections = 0;
   uint32_t time = 0, tick = 1, releaseAfter = 0;
   ResetTrace trace;
   std::vector<uint8_t> stream;
@@ -33,8 +35,9 @@ struct Bus {
   }
 
   void begin(uint32_t hz) {
-    assert(!active && !selected && attempts == pauses && attempts < 2);
-    assert(hz == (attempts ? 100000u : 400000u));
+    assert(!active && !selected && attempts < 3);
+    assert(attempts == 2 ? gpioAttempts == 1 && pauses == 1 : attempts == pauses);
+    assert(hz == (attempts == 1 ? 100000u : 400000u));
     active = true;
     ++attempts;
     clocks = 0;
@@ -46,6 +49,18 @@ struct Bus {
 
     if (value) {
       assert(!selected && clocks >= 74);
+
+      if (attempts == 3) {
+        assert(clocks == (4096 + 20) * 8 && !extraSelections);
+        ++extraSelections;
+
+        if (freeOnReselect) {
+          stream.clear();
+          lowAfterClock = false;
+          fill = 515;
+        }
+      }
+
       clocks = 0;
     }
 
@@ -58,6 +73,10 @@ struct Bus {
     if (!selected) {
       assert(byte == 0xff);
       clocks += 8;
+
+      if (attempts == 3 && loseRelease && clocks == 256 * 8) {
+        return 0;
+      }
 
       return 0xff;
     }
@@ -317,7 +336,8 @@ void probeChecks() {
   largest.bytes = largest.maxFF = largest.eligibleFF = 8192;
   largest.zeros = largest.ones = 3000;
   largest.sent = true;
-  ResetTrace worst{largest, largest, largest};
+  ResetTrace worst;
+  worst.fast = worst.slow = worst.gpio = largest;
   worst.gpio.waitAt = 8192;
   assert(worst.format(line, sizeof(line), UINT32_MAX, 1, 255, false) > 0);
   assert(strlen(line) < sizeof(line) && strstr(line, "gpio=Reject/Bytes"));
@@ -394,6 +414,64 @@ void selectionChecks() {
   assert(!freed.selected && !freed.active && freed.trace.gpio.stop == DrainStop::Free);
 }
 
+void reselectChecks() {
+  Bus model;
+  model.lowAfterClock = model.releaseOnClock = true;
+  model.tick = 10;
+  model.fill = 9728;
+  model.stream.assign(model.fill, 0);
+  model.stream[0] = 0x80;
+  Bus busy = model;
+  assert(busy.reset(0) == ResetResult::Busy);
+  const auto& last = busy.trace.reselect;
+  assert(busy.extraSelections == 1 && !busy.active && !busy.selected);
+  assert(last.bytes == 523 && last.singleAt == 1 && last.singleValue == 0x80);
+  assert(last.miso == 0x31 && !last.sent && !last.waitAt && !last.eligibleFF);
+  assert(busy.trace.deselected == 4096 && busy.trace.gpio.waitAt == 3840);
+  char line[256];
+  busy.trace.fast.elapsed = busy.trace.slow.elapsed = busy.trace.gpio.elapsed = UINT32_MAX;
+  const size_t length = busy.trace.format(line, sizeof(line), UINT32_MAX, 1, 0, false);
+  assert(length && length == strlen(line) && length < sizeof(line));
+  assert(strstr(line, " cs=4096,Busy,523,0,31,1:80,-\n"));
+  assert(!busy.trace.format(line, length, UINT32_MAX, 1, 0, false));
+  Bus dropped = model;
+  dropped.loseRelease = true;
+  assert(dropped.reset(0) == ResetResult::Held && !dropped.active && !dropped.selected);
+  assert(!dropped.extraSelections && !dropped.trace.reselect.sent && dropped.trace.deselected == 256);
+  Bus wrongValue = model;
+  wrongValue.stream[0] = 0x40;
+  assert(wrongValue.reset(0) == ResetResult::Busy && wrongValue.attempts == 2);
+  Bus immediateRelease = model;
+  immediateRelease.releaseOnClock = false;
+  assert(immediateRelease.reset(0) == ResetResult::Busy && immediateRelease.attempts == 2);
+  Bus changed = model;
+  changed.stream[1000] = 0x80;
+  assert(changed.reset(0) == ResetResult::Busy && changed.attempts == 2);
+  Bus ff = model;
+  assert(ff.reset(0xff) == ResetResult::Busy && ff.attempts == 1);
+  Bus rejected = model;
+  rejected.freeOnReselect = true;
+  rejected.gpioReply = 5;
+  assert(rejected.reset(0) == ResetResult::Rejected && rejected.trace.reselect.sent);
+  Bus freed = model;
+  freed.freeOnReselect = true;
+  freed.gpioReply = 1;
+  Recovery card;
+  card.start();
+  card.fail(Init, 1, 0, 50);
+  assert(card.due(2050));
+  card.start();
+  assert(resetCard(freed, card.data, card.trace) == ResetResult::Idle);
+  assert(!freed.active && !freed.selected && freed.extraSelections == 1);
+  assert(card.trace.gpio.result == ResetResult::Busy && !card.trace.gpio.sent);
+  assert(card.trace.reselect.sent && card.trace.reselect.response == 1 && !card.recoveries);
+  assert(card.trace.reselect.eligibleFF == 515 && card.trace.reselect.stop == DrainStop::Free);
+  card.ready();
+  assert(!card.lastRequested && card.recoveries == 1);
+  card.start();
+  assert(card.trace.reselect.result == ResetResult::Skipped && !card.trace.deselected);
+}
+
 void automaticChecks() {
   Recovery card;
   card.start();
@@ -426,6 +504,7 @@ int main() {
   zeroChecks();
   probeChecks();
   selectionChecks();
+  reselectChecks();
   automaticChecks();
   Recovery card;
   card.start();

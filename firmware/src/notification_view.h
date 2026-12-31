@@ -244,10 +244,12 @@ void drawProbes(State status, const Recovery& info) {
   }
 
   text(signals ? "Bus   Byte  Hex   MISO    Result" : "Bus    00   FF  Oth  Max  Win Stop ", 120, 36, muted);
-  const Probe* probes[] = {&info.trace.fast, &info.trace.slow, &info.trace.gpio};
-  const char* buses[] = {"400", "100", "GPIO"};
+  const Probe* probes[] = {&info.trace.fast, &info.trace.slow, &info.trace.gpio, &info.trace.reselect};
+  const char* buses[] = {"400", "100", "GPIO", "CS+"};
+  const bool retried = info.trace.reselect.result != ResetResult::Skipped;
+  const unsigned count = retried ? 4 : 3;
 
-  for (unsigned i = 0; i < 3; ++i) {
+  for (unsigned i = 0; i < count; ++i) {
     const Probe& p = *probes[i];
 
     if (signals) {
@@ -272,16 +274,23 @@ void drawProbes(State status, const Recovery& info) {
       snprintf(line, sizeof(line), "%-4s %4s %4s %4s %4s %4s %-5s", buses[i], "-", "-", "-", "-", "-", p.label());
     }
 
-    text(line, 120, 51 + i * 16, blocked(p.result) ? TFT_YELLOW : TFT_WHITE);
+    const int y = retried ? 48 + i * 13 : 51 + i * 16;
+    text(line, 120, y, blocked(p.result) ? TFT_YELLOW : TFT_WHITE);
   }
 
   const Probe& gpio = info.trace.gpio;
 
-  if (signals && gpio.waitAt) {
+  if (signals && retried) {
+    snprintf(line, sizeof(line), "CS high  %u B    GPIO wait +%u B", unsigned(info.trace.deselected),
+             unsigned(gpio.bytes - gpio.waitAt));
+  } else if (signals && gpio.waitAt) {
     snprintf(line, sizeof(line), "Wait after %u  +%u bytes  %u ms", unsigned(gpio.waitAt),
              unsigned(gpio.bytes - gpio.waitAt), unsigned(gpio.elapsed));
   } else if (signals) {
     snprintf(line, sizeof(line), "No extended GPIO wait");
+  } else if (retried) {
+    snprintf(line, sizeof(line), "ms  %u / %u / %u / %u", unsigned(info.trace.fast.elapsed),
+             unsigned(info.trace.slow.elapsed), unsigned(gpio.elapsed), unsigned(info.trace.reselect.elapsed));
   } else {
     snprintf(line, sizeof(line), "ms  %u / %u / %u", unsigned(info.trace.fast.elapsed),
              unsigned(info.trace.slow.elapsed), unsigned(gpio.elapsed));
@@ -341,8 +350,14 @@ void drawStorage(State status, const Recovery& info) {
   }
 
   if (probed) {
-    snprintf(line, sizeof(line), "400:%s 100:%s GPIO:%s",
-             info.trace.fast.label(), info.trace.slow.label(), info.trace.gpio.label());
+    if (info.trace.reselect.result != ResetResult::Skipped) {
+      snprintf(line, sizeof(line), "GPIO:%s  CS+:%s  %u B", info.trace.gpio.label(),
+               info.trace.reselect.label(), unsigned(info.trace.deselected));
+    } else {
+      snprintf(line, sizeof(line), "400:%s 100:%s GPIO:%s",
+               info.trace.fast.label(), info.trace.slow.label(), info.trace.gpio.label());
+    }
+
     text(line, 120, 103, ready ? muted : TFT_YELLOW);
   }
 
