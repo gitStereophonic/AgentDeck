@@ -112,7 +112,89 @@ void manifest() {
   assert(acceptsImage(header, 43, 42, slot, &choice));
 }
 
+struct DelayedCheck {
+  uint32_t reads = 0;
+  bool busy = false, done = false;
+  Cycle::Copy result = Cycle::Copy::Verified;
+
+  bool submit(const Cycle::Manifest&, const uint8_t*) {
+    if (busy) {
+      return false;
+    }
+
+    reads++;
+    busy = true;
+    done = false;
+
+    return true;
+  }
+
+  bool take(Cycle::Copy& copy, uint8_t* card) {
+    assert(busy);
+
+    if (!done) {
+      return false;
+    }
+
+    busy = false;
+    copy = result;
+
+    if (copy == Cycle::Copy::Verified) {
+      card[0] = 1;
+    }
+
+    return true;
+  }
+};
+
+void copyReview() {
+  using Result = CopyReview::Result;
+  CopyReview review;
+  DelayedCheck worker;
+  Cycle::Manifest image = {};
+  uint8_t card[Cycle::cardBytes] = {};
+  assert(review.begin(worker, image, card, true));
+
+  for (uint32_t now = 0; now < 12000; now += 100) {
+    assert(review.poll(worker, card, true) == Result::Waiting);
+    assert(!review.begin(worker, image, card, false));
+    assert(worker.reads == 1 && !card[0]);
+  }
+
+  worker.done = true;
+  assert(review.poll(worker, card, true) == Result::Restore);
+  assert(worker.reads == 1 && card[0] && !worker.busy);
+  assert(review.poll(worker, card, true) == Result::Waiting);
+  assert(review.begin(worker, image, card, true));
+  assert(review.poll(worker, card, false) == Result::Waiting);
+  assert(review.poll(worker, card, true) == Result::Waiting);
+  worker.done = true;
+  assert(review.poll(worker, card, true) == Result::Offline);
+  assert(!worker.busy);
+  assert(review.begin(worker, image, card, false));
+  worker.done = true;
+  assert(review.poll(worker, card, true) == Result::Update);
+
+  worker.busy = true;
+  assert(!review.begin(worker, image, card, true));
+  assert(!review.pending);
+  worker.busy = false;
+  const Cycle::Copy failures[] = {Cycle::Copy::Missing, Cycle::Copy::Changed};
+
+  for (auto failure : failures) {
+    assert(review.begin(worker, image, card, true));
+    worker.result = failure;
+    worker.done = true;
+    assert(review.poll(worker, card, true) == Result::NeedBackup);
+  }
+
+  assert(review.begin(worker, image, card, false));
+  worker.done = true;
+  assert(review.poll(worker, card, false) == Result::Offline);
+}
+
 int main() {
   pages();
   manifest();
+  copyReview();
 }

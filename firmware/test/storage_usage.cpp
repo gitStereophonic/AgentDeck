@@ -77,7 +77,29 @@ void checkProgress() {
   assert(scan.due(1, true, true, 59501));
 }
 
+void checkVolume() {
+  struct Volume {
+    uint32_t sectors = 128;
+    uint8_t type = 32;
+    uint8_t fatType() const { return type; }
+    uint32_t dataStartSector() const { return 9000; }
+    uint32_t fatStartSector() const { return 128; }
+    uint32_t sectorsPerCluster() const { return sectors; }
+    uint32_t clusterCount() const { return 970000; }
+    uint32_t sectorCount() const { return 125000000; }
+    Volume* card() { return this; }
+  } volume;
+  Allocation scan;
+  assert(scan.begin(volume) && scan.clusterBytes == 65536 && scan.sector == 128);
+  assert(scan.total() == 970000ULL * 65536);
+  volume.type = 64;
+  assert(scan.begin(volume) && scan.sector == 9000);
+  volume.sectors = (1U << 23) + 1;
+  assert(!scan.begin(volume));
+}
+
 int main() {
+  checkVolume();
   checkProgress();
 
   for (int type = 16; type <= 64; type *= 2) {

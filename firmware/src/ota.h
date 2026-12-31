@@ -17,7 +17,7 @@ extern "C" bool verifyRollbackLater() {
 namespace Ota {
 enum Page {
   Closed, Review, LoadingArchive, Archive, ConfirmRestore, Connecting, Writing, Checking,
-  CopyingB, ReturningUtility, Reboot, Result
+  CopyingB, ReturningUtility, Reboot, Result, InspectBackup, ConfirmBackup, SavingBackup
 };
 Page page = Closed;
 uint32_t wanted, progress;
@@ -216,12 +216,26 @@ namespace Cycle {
 bool confirmable();
 void service();
 bool reviewing();
+void pollReview();
+void pollBackup();
 }
 
 bool idle();
 
 void update() {
   const uint32_t now = millis();
+
+  if (page == Checking) {
+    Cycle::pollReview();
+
+    return;
+  }
+
+  if (page == InspectBackup || page == ConfirmBackup || page == SavingBackup) {
+    Cycle::pollBackup();
+
+    return;
+  }
 
   if ((page == ConfirmRestore && catalog.expired(now)) ||
       ((page == Archive || page == ConfirmRestore) && !linked)) {
@@ -500,6 +514,20 @@ void key(bool back, bool enter) {
   const bool toggle = single && keys.isKeyPressed('d');
   const bool refresh = single && keys.isKeyPressed('r');
 
+  if (page == Checking || page == InspectBackup || page == SavingBackup) {
+    return;
+  }
+
+  if (page == ConfirmBackup) {
+    if (back) {
+      page = Closed;
+    } else if (single && keys.isKeyPressed('y')) {
+      Cycle::beginBackup(true);
+    }
+
+    return;
+  }
+
   if (details) {
     const bool turn = single && (keys.isKeyPressed(',') || keys.isKeyPressed('/'));
 
@@ -532,6 +560,12 @@ void key(bool back, bool enter) {
     return;
   }
 
+  if (page == Result && archiveAllowed && single && keys.isKeyPressed('b')) {
+    Cycle::beginBackup(false);
+
+    return;
+  }
+
   if (refresh && archiveAllowed && (page == Review || page == Result || page == Archive)) {
     loadArchive(0);
 
@@ -543,10 +577,7 @@ void key(bool back, bool enter) {
       open();
     } else if (enter && linked) {
       wanted = catalog.current().version;
-
-      if (Cycle::review(&catalog.current())) {
-        catalog.opened = millis();
-      }
+      Cycle::review(&catalog.current());
     } else if (single) {
       uint32_t index = catalog.selected;
 

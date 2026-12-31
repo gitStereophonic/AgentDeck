@@ -135,9 +135,45 @@ void drawWork() {
   }
 }
 
+void drawBackup() {
+  const auto& ticket = Cycle::backup;
+
+  if (page != ConfirmBackup) {
+    banner("UTILITY BACKUP", "Keep card and power connected");
+    text(ticket.image.name(), 120, 44, 0x67df);
+    text(page == SavingBackup ? "Saving and checking copy" : "Checking file and free space",
+         120, 66, TFT_WHITE);
+    text("A and B stay unchanged", 120, 90, 0x77d8);
+
+    return;
+  }
+
+  const uint32_t elapsed = millis() - ticket.opened;
+  const unsigned left = elapsed < 60000 ? 60 - elapsed / 1000 : 0;
+  banner("SAVE A TO /Utilities?", "Y save copy    Esc cancel");
+  text(ticket.image.name(), 120, 35, 0x67df);
+  char free[20], line[40];
+  Storage::sizeLabel(free, ticket.freeBytes);
+  snprintf(line, sizeof(line), "%u bytes   Free %s", unsigned(ticket.image.size()), free);
+  text(line, 120, 48, TFT_WHITE);
+  text("SHA-256", 120, 61, 0xb59c);
+
+  for (unsigned row = 0; row < 2; ++row) {
+    for (unsigned i = 0; i < 16; ++i) {
+      snprintf(line + 2 * i, 3, "%02x", unsigned(ticket.image.hash()[row * 16 + i]));
+    }
+
+    text(line, 120, 74 + 12 * row, TFT_WHITE);
+  }
+
+  text(String("No overwrite   ") + left + " s", 120, 101, TFT_YELLOW);
+}
+
 void render() {
   if (details) {
     drawReport();
+  } else if (page == InspectBackup || page == ConfirmBackup || page == SavingBackup) {
+    drawBackup();
   } else if (page == Archive) {
     drawArchive();
   } else if (page == ConfirmRestore) {
@@ -145,12 +181,15 @@ void render() {
   } else if (page == Review) {
     drawReview();
   } else if (page == Result) {
-    banner("AGENTDECK  OTA", archiveAllowed ? "R archive   D info   Esc back" : "D info   Esc back");
+    banner("AGENTDECK  OTA", archiveAllowed ? "B backup  R archive  D info  Esc" : "D info   Esc back");
     text(versionLabel(otaVersion) + "   Run " + slotName(report.running), 120, 41, 0x67df);
     const bool passed = health.phase == BootHealth::Passed;
     text(awaitingHealth && passed ? "Esc to continue" : message, 120, 63, TFT_WHITE);
 
-    if (message == Cycle::utilityReady) {
+    if (message == Cycle::savedBackup) {
+      text(Cycle::backup.image.name(), 120, 80, 0x77d8);
+      text("Esc then U to check updates", 120, 96, 0x67df);
+    } else if (message == Cycle::utilityReady) {
       text(String("A  ") + Cycle::restoredUtility.name, 120, 80, 0x77d8);
       text(String("SHA256  ") + Cycle::restoredUtility.prefix, 120, 96, 0x67df);
     } else if (awaitingHealth || !passed) {

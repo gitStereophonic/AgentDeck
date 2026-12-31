@@ -69,15 +69,13 @@ bool measureSounds(Snapshot& result) {
 
 bool start(Snapshot& result, Allocation& scan) {
   auto& card = NoticeLog::card;
-  const auto type = card.fatType();
-  const auto first = type == 64 ? card.dataStartSector() : card.fatStartSector();
 
-  if (!scan.begin(type, first, card.card()->sectorCount(), card.clusterCount(), card.bytesPerCluster())) {
+  if (!scan.begin(card)) {
     return false;
   }
 
   result.total = scan.total();
-  result.type = type;
+  result.type = scan.type;
   result.mhz = NoticeLog::recovery.mhz;
   result.clusterBytes = scan.clusterBytes;
   result.sectors = scan.remaining;
