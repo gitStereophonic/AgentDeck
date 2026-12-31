@@ -93,6 +93,47 @@ struct RestoreCatalog {
   }
 };
 
+// Drain a pending check even if the Mac disconnects, without reviving the preview on reconnect
+struct CopyReview {
+  enum class Result { Waiting, Offline, NeedBackup, Update, Restore };
+  bool pending = false, restore = false, offline = false;
+
+  template<class Worker>
+  bool begin(Worker& worker, const Cycle::Manifest& image, const uint8_t* card, bool fromArchive) {
+    if (pending || !worker.submit(image, card)) {
+      return false;
+    }
+
+    pending = true;
+    restore = fromArchive;
+    offline = false;
+
+    return true;
+  }
+
+  template<class Worker>
+  Result poll(Worker& worker, uint8_t* card, bool linked) {
+    offline = offline || !linked;
+    Cycle::Copy copy;
+
+    if (!pending || !worker.take(copy, card)) {
+      return Result::Waiting;
+    }
+
+    pending = false;
+
+    if (offline) {
+      return Result::Offline;
+    }
+
+    if (copy != Cycle::Copy::Verified) {
+      return Result::NeedBackup;
+    }
+
+    return restore ? Result::Restore : Result::Update;
+  }
+};
+
 inline size_t firmwareRequest(uint8_t (&bytes)[41], uint32_t running, uint32_t wanted, const RestoreBuild* restore) {
   bytes[0] = restore ? 38 : 8;
   memcpy(bytes + 1, &running, 4);

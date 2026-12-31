@@ -216,6 +216,7 @@ namespace Cycle {
 bool confirmable();
 void service();
 bool reviewing();
+void pollReview();
 void pollBackup();
 }
 
@@ -223,6 +224,12 @@ bool idle();
 
 void update() {
   const uint32_t now = millis();
+
+  if (page == Checking) {
+    Cycle::pollReview();
+
+    return;
+  }
 
   if (page == InspectBackup || page == ConfirmBackup || page == SavingBackup) {
     Cycle::pollBackup();
@@ -507,7 +514,7 @@ void key(bool back, bool enter) {
   const bool toggle = single && keys.isKeyPressed('d');
   const bool refresh = single && keys.isKeyPressed('r');
 
-  if (page == InspectBackup || page == SavingBackup) {
+  if (page == Checking || page == InspectBackup || page == SavingBackup) {
     return;
   }
 
@@ -570,10 +577,7 @@ void key(bool back, bool enter) {
       open();
     } else if (enter && linked) {
       wanted = catalog.current().version;
-
-      if (Cycle::review(&catalog.current())) {
-        catalog.opened = millis();
-      }
+      Cycle::review(&catalog.current());
     } else if (single) {
       uint32_t index = catalog.selected;
 

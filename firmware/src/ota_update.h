@@ -129,8 +129,10 @@ Copy cardCopy(Consumer sink = nullptr) {
   return checkCardFile(record.images.original, record.images.card, sink);
 }
 
+enum class CardProof { None, Reviewed, Read };
+
 // Only exact, independently verified contents qualify for transitions
-Decision decide(bool checkCard, bool retry = false) {
+Decision decide(CardProof proof = CardProof::None, bool retry = false) {
   const auto& images = record.images;
   Plan plan;
   plan.stage = record.stage;
@@ -177,9 +179,14 @@ Decision decide(bool checkCard, bool retry = false) {
     return {Action::Block, record.stage};
   }
 
+  // Only the initial preview may consume the completed background check
+  if (proof == CardProof::Reviewed && plan.stage == Stage::Start) {
+    now.copy = Copy::Verified;
+  }
+
   Decision decision = next(plan, now);
 
-  if (checkCard && decision.action == Action::WaitCard) {
+  if (proof == CardProof::Read && decision.action == Action::WaitCard) {
     now.copy = cardCopy();
     decision = next(plan, now);
   }
@@ -270,7 +277,7 @@ bool confirmable() {
       if (readHandoff(proof) && proof.matches(record, a, b, replacement, verifySignature)) {
         return true;
       }
-    } else if (scan() && decide(false).action == Action::ConfirmRunning) {
+    } else if (scan() && decide().action == Action::ConfirmRunning) {
       return true;
     }
   } else if (status == Status::Idle) {
@@ -300,7 +307,7 @@ bool confirmable() {
 }
 
 BackupTicket backup;
-constexpr char needBackup[] = "Check utility on microSD";
+CopyReview copyReview;
 constexpr char savedBackup[] = "Copy verified - reopen OTA";
 
 void beginBackup(bool save) {
@@ -413,7 +420,7 @@ const char* prepare(const RestoreBuild* restore) {
     images.original = images.candidate;
     record.stage = Stage::TestingA;
 
-    return decide(false).action == Action::CopyToB ? nullptr : "No confirmed backup";
+    return decide().action == Action::CopyToB ? nullptr : "No confirmed backup";
   }
 
   if (report.running != report.b || !describe(images.previous, otaVersion) || !b.matches(images.previous) ||
@@ -428,11 +435,11 @@ const char* prepare(const RestoreBuild* restore) {
     return "Unknown A - kept intact";
   }
 
-  if (images.originalA == Image::Utility && cardCopy() != Copy::Verified) {
-    return needBackup;
+  if (images.originalA == Image::Utility) {
+    return nullptr;
   }
 
-  return decide(true).action == Action::WriteA ? nullptr : "Check backup in A";
+  return decide().action == Action::WriteA ? nullptr : "Check backup in A";
 }
 
 struct Flash {
@@ -474,7 +481,7 @@ bool writeChunk(const uint8_t* bytes, size_t count) {
 
 // The journal must survive a readback before the first erase and before changing the boot selection
 const char* selectBoot(Action boot, bool retry = false) {
-  const auto decision = decide(false, retry);
+  const auto decision = decide(CardProof::None, retry);
 
   if (decision.action != boot) {
     return "Boot state changed";
@@ -537,7 +544,7 @@ const char* download(const RestoreBuild* restore) {
     return "Release changed";
   }
 
-  if (!scan() || decide(true).action != Action::WriteA ||
+  if (!scan() || decide(CardProof::Read).action != Action::WriteA ||
       (restore && catalog.expired(millis()))) {
     return "Recheck A and microSD";
   }
@@ -624,7 +631,7 @@ const char* resume(bool retry = false) {
     return journal.reason("Check OTA journal");
   }
 
-  auto decision = decide(true, retry);
+  auto decision = decide(CardProof::Read, retry);
 
   if (retry && !preview.matches(record.generation, decision.action)) {
     return "Recovery changed - reopen OTA";
@@ -665,7 +672,7 @@ const char* resume(bool retry = false) {
       return "Check restored utility";
     }
 
-    decision = decide(false);
+    decision = decide();
   }
 
   const bool rolledBack = decision.action == Action::RolledBack;
@@ -728,25 +735,49 @@ void service() {
   page = Result;
 }
 
-bool review(const RestoreBuild* restore) {
-  show(Checking);
-  message = prepare(restore);
-
-  if (message == needBackup) {
-    beginBackup(false);
-
-    return false;
-  }
-
-  if (message) {
-    page = Result;
-
-    return false;
+void finishReview(bool restore) {
+  if (restore) {
+    catalog.opened = millis();
   }
 
   page = restore ? ConfirmRestore : Review;
+}
 
-  return true;
+void review(const RestoreBuild* restore) {
+  show(Checking);
+  message = prepare(restore);
+  const auto& images = record.images;
+
+  if (message) {
+    page = Result;
+  } else if (images.originalA == Image::Utility) {
+    if (!copyReview.begin(cardCheck, images.original, images.card, restore != nullptr)) {
+      beginBackup(false);
+    }
+  } else {
+    finishReview(restore != nullptr);
+  }
+}
+
+void pollReview() {
+  using ResultType = CopyReview::Result;
+  const auto result = copyReview.poll(cardCheck, record.images.card, linked);
+
+  if (result == ResultType::Waiting) {
+    return;
+  }
+
+  page = Result;
+
+  if (result == ResultType::Offline) {
+    message = "Mac offline";
+  } else if (result == ResultType::NeedBackup) {
+    beginBackup(false);
+  } else if (decide(CardProof::Reviewed).action != Action::WriteA) {
+    message = "Check backup in A";
+  } else {
+    finishReview(result == ResultType::Restore);
+  }
 }
 
 bool reviewing() {
@@ -769,7 +800,7 @@ bool reviewing() {
     resumeDue = false;
     wanted = record.images.candidate.version();
     show(Checking);
-    preview = {record.generation, scan() ? decide(true, true).action : Action::Block};
+    preview = {record.generation, scan() ? decide(CardProof::Read, true).action : Action::Block};
 
     if (preview.action == Action::WaitCard) {
       message = "Insert same card - reopen OTA";
@@ -834,7 +865,7 @@ const char* start(const RestoreBuild* restore) {
   }
 
   if (mode == Mode::Bootstrap) {
-    if (!scan() || decide(false).action != Action::CopyToB || !persist(Stage::TestingA)) {
+    if (!scan() || decide().action != Action::CopyToB || !persist(Stage::TestingA)) {
       return journal.reason("Cannot confirm A");
     }
 
