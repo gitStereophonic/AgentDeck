@@ -55,6 +55,17 @@ struct Allocation {
   uint8_t type;
   bool first = true;
 
+  template<class Card>
+  bool begin(Card& card) {
+    const auto fs = card.fatType();
+    const auto firstSector = fs == 64 ? card.dataStartSector() : card.fatStartSector();
+    // SdFat's FAT byte count is 16-bit, so a 128-sector cluster would wrap to zero
+    const uint64_t bytes = uint64_t(card.sectorsPerCluster()) * 512;
+
+    return bytes <= UINT32_MAX &&
+           begin(fs, firstSector, card.card()->sectorCount(), card.clusterCount(), uint32_t(bytes));
+  }
+
   bool begin(uint8_t fs, uint32_t start, uint32_t sectors, uint32_t count, uint32_t bytes) {
     if ((fs != 16 && fs != 32 && fs != 64) || !start || !count || bytes < 512 ||
         (bytes & (bytes - 1)) || uint64_t(count) * (bytes / 512) > sectors) {

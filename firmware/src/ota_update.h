@@ -299,6 +299,89 @@ bool confirmable() {
   return false;
 }
 
+BackupTicket backup;
+constexpr char needBackup[] = "Check utility on microSD";
+constexpr char savedBackup[] = "Copy verified - reopen OTA";
+
+void beginBackup(bool save) {
+  archiveAllowed = awaitingHealth = false;
+  show(Checking);
+  page = Result;
+  Manifest image = {};
+
+  if (!idle() || !linked || !otaVersion || health.phase != BootHealth::Passed ||
+      reload() != Status::Idle || !scan() || !report.recorded || report.running != report.b ||
+      report.imageState != ESP_OTA_IMG_VALID || !describe(image, otaVersion) || !b.matches(image)) {
+    message = "Recheck B, Mac and journal";
+
+    return;
+  }
+
+  if (identifyA(a, image, describe) != Image::Utility || !backupSource(a, image, verifySignature)) {
+    message = "Need signed utility in A";
+
+    return;
+  }
+
+  if (save) {
+    if (!backup.current(millis(), NoticeLog::mountId.load()) || !backup.matches(image, record.generation)) {
+      message = "Backup changed - reopen OTA";
+
+      return;
+    }
+  } else {
+    backup = {};
+    backup.image = image;
+    backup.generation = record.generation;
+  }
+
+  if (!cardCheck.submit(image, backup.card, nullptr, save ? CardCheck::Save : CardCheck::Preview,
+                        save ? report.a : nullptr, backup.mount)) {
+    message = "Check microSD - reopen OTA";
+
+    return;
+  }
+
+  page = save ? SavingBackup : InspectBackup;
+}
+
+void pollBackup() {
+  if (page == ConfirmBackup) {
+    if (!linked || NoticeLog::state.load() != NoticeLog::Ready ||
+        !backup.current(millis(), NoticeLog::mountId.load())) {
+      page = Result;
+      message = "Backup expired - reopen OTA";
+    }
+
+    return;
+  }
+
+  Copy status;
+
+  if (!cardCheck.take(status, backup.card)) {
+    return;
+  }
+
+  page = Result;
+
+  switch (cardCheck.outcome) {
+    case BackupResult::Offer:
+      backup.freeBytes = cardCheck.freeBytes;
+      backup.mount = cardCheck.mount;
+      backup.opened = millis();
+      page = ConfirmBackup;
+      break;
+    case BackupResult::Present: message = "Copy already verified"; break;
+    case BackupResult::Conflict: message = "Different file - kept intact"; break;
+    case BackupResult::Temporary: message = "Check /Utilities/ADBACK.TMP"; break;
+    case BackupResult::NoSpace: message = "Not enough space on microSD"; break;
+    case BackupResult::WriteFailed: message = "Write failed - check microSD"; break;
+    case BackupResult::VerifyFailed: message = "Copy failed verification"; break;
+    case BackupResult::Saved: message = savedBackup; break;
+    default: message = "Cannot verify microSD"; break;
+  }
+}
+
 const char* prepare(const RestoreBuild* restore) {
   if (!scan() || reload() != Status::Idle || health.phase != BootHealth::Passed ||
       report.imageState != ESP_OTA_IMG_VALID) {
@@ -346,7 +429,7 @@ const char* prepare(const RestoreBuild* restore) {
   }
 
   if (images.originalA == Image::Utility && cardCopy() != Copy::Verified) {
-    return "Check utility on microSD";
+    return needBackup;
   }
 
   return decide(true).action == Action::WriteA ? nullptr : "Check backup in A";
@@ -648,6 +731,12 @@ void service() {
 bool review(const RestoreBuild* restore) {
   show(Checking);
   message = prepare(restore);
+
+  if (message == needBackup) {
+    beginBackup(false);
+
+    return false;
+  }
 
   if (message) {
     page = Result;

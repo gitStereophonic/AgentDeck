@@ -177,6 +177,16 @@ Keep the identical file at `/Utilities/FieldTool.bin` on microSD. The command si
 
 If the card is missing, reinsert the original and reopen **U**. Review **RESUME OTA** before pressing **Enter**. If B fails its trial boot, keep the working A intact. An unrecognized partial write blocks automatic recovery. See the [detailed recovery steps](README.ru.md#цикл-обновления-с-утилитой-в-a)
 
+### Save a missing utility copy from A (v1.40)
+
+On a confirmed B, open **U → B** from **Up to date**. When an update needs a missing copy, the same check runs during review. Keep the paired Mac online. AgentDeck checks the idle journal, layout, signed B and exact signed utility in A. A reserve firmware image or an unknown app cannot be exported
+
+1. On **SAVE A TO /Utilities?** check the filename, byte count, free space and both lines of SHA-256. Press **Y** within 60 seconds to save or **Esc** to cancel
+2. Keep the card and power connected. The worker rechecks the card and space, creates the directory if needed and writes only the utility bytes to a new `/Utilities/ADBACK.TMP`. It reads the file back, verifies its size and SHA-256, renames it without replacing an existing file and verifies the final copy again
+3. After **Copy verified - reopen OTA**, use **Esc → U**. Review the update or select the archive entry again. Saving a copy leaves both slots unchanged and never starts installation
+
+If a conflicting file or a leftover temporary file blocks the operation, keep it and inspect it on the Mac. A failed save can leave a temporary file. Recheck the card before continuing. OTA requires a verified copy of the utility before it can overwrite A
+
 ### Check utility recovery with SlotCheck (v1.33)
 
 SlotCheck is a standalone, display-only test app for the existing 1,536 KiB A slot. It skips Arduino's automatic NVS initialization and boot confirmation. It needs no pairing data or network. Use a verified full flash backup, confirmed B and a replaceable A before testing

@@ -6,6 +6,8 @@
 #include <nvs.h>
 #include <esp_image_format.h>
 #include "ota_nvs.h"
+#include "ota_backup.h"
+#include "storage_usage.h"
 
 namespace Ota {
 namespace Cycle {
@@ -116,6 +118,126 @@ struct CardFile {
   bool close() { return file.close(); }
 };
 
+// Owned by the SD worker. Only an explicitly confirmed job receives a slot to read
+struct BackupStore : CardFile {
+  const esp_partition_t* slot = nullptr;
+  bool needFolder = false, staged = false, failedOpen = false;
+  static constexpr const char* tempName() { return "ADBACK.TMP"; }
+  static constexpr const char* tempPath() { return "/Utilities/ADBACK.TMP"; }
+
+  bool open(const char* name) {
+    failedOpen = !CardFile::open(staged ? tempName() : name);
+
+    return !failedOpen;
+  }
+
+  BackupResult inspect(const char* name) {
+    using Result = BackupResult;
+    auto& card = NoticeLog::card;
+    FsFile dir, item;
+
+    if (!sameCard() || card.card()->errorCode()) {
+      return Result::Error;
+    }
+
+    needFolder = !dir.open(&card, "/Utilities", O_RDONLY);
+
+    if ((needFolder && !dir.openRoot(&card)) || !dir.isDir()) {
+      dir.close();
+
+      return Result::Error;
+    }
+
+    auto result = Result::Offer;
+
+    for (unsigned i = 0; item.openNext(&dir, O_RDONLY); ++i) {
+      char actual[256];
+      const bool named = item.getName(actual, sizeof(actual));
+
+      if (!item.close() || !named || i >= 512 || !sameCard()) {
+        result = Result::Error;
+        break;
+      }
+
+      if (!strcasecmp(actual, needFolder ? "Utilities" : name)) {
+        result = Result::Error;
+        break;
+      }
+
+      if (!needFolder && !strcasecmp(actual, tempName())) {
+        result = Result::Temporary;
+        break;
+      }
+    }
+
+    const bool clean = !dir.getError();
+
+    return dir.close() && clean && sameCard() && !card.card()->errorCode() ? result : Result::Error;
+  }
+
+  bool space(uint64_t& bytes, uint32_t& cluster) {
+    auto& card = NoticeLog::card;
+    Storage::Allocation scan;
+
+    if (!scan.begin(card)) {
+      return false;
+    }
+
+    alignas(4) static uint8_t data[2048];
+
+    while (scan.remaining) {
+      const unsigned n = min(scan.remaining, uint32_t(sizeof(data) / 512));
+
+      if (!sameCard() || !card.card()->readSectors(scan.sector, data, n)) {
+        return false;
+      }
+
+      for (unsigned i = 0; i < n; ++i) {
+        scan.consume(data + i * 512);
+      }
+
+      if (scan.remaining % 64 < n) {
+        delay(1);
+      }
+    }
+
+    bytes = scan.freeBytes();
+    cluster = scan.clusterBytes;
+
+    return !card.card()->errorCode();
+  }
+
+  bool create() {
+    auto& card = NoticeLog::card;
+
+    if (!slot || !sameCard() || (needFolder && !card.mkdir("/Utilities", false))) {
+      return false;
+    }
+
+    staged = true;
+
+    return sameCard() && file.open(&card, tempPath(), O_WRONLY | O_CREAT | O_EXCL);
+  }
+
+  bool copyBlock(size_t pos, uint8_t* buffer, size_t count) {
+    if (!(pos % 32768)) {
+      delay(1);
+    }
+
+    return esp_partition_read(slot, pos, buffer, count) == ESP_OK && file.write(buffer, count) == count;
+  }
+
+  bool publish(const char* name) {
+    char path[sizeof("/Utilities/") + nameBytes];
+    snprintf(path, sizeof(path), "/Utilities/%s", name);
+    auto& card = NoticeLog::card;
+    // SdFat also opens the destination with O_EXCL for FAT and exFAT renames
+    staged = false;
+
+    return !card.exists(path) && !card.card()->errorCode() && sameCard() && card.rename(tempPath(), path);
+  }
+};
+
 // The SD worker owns the job between Queued and Done, including all access to the mounted CID
 struct CardCheck {
   enum Job { Idle, Queued, Reading, Done };
@@ -125,17 +247,31 @@ struct CardCheck {
   uint8_t expected[cardBytes], observed[cardBytes];
   Copy result;
   Consumer consume;
+  enum Task { Check, Preview, Save } task;
+  BackupResult outcome;
+  uint64_t freeBytes;
+  const esp_partition_t* slot;
 
-  bool submit(const Manifest& image, const uint8_t* card, Consumer sink = nullptr) {
+  bool submit(const Manifest& image, const uint8_t* card, Consumer sink = nullptr,
+              Task kind = Check, const esp_partition_t* sourceSlot = nullptr, uint32_t reviewedMount = 0) {
     if (job.load() != Idle || !image.valid(Kind::Utility, verifySignature) ||
         NoticeLog::state.load() != NoticeLog::Ready) {
       return false;
     }
 
+    mount = NoticeLog::mountId.load();
+
+    if (kind == Save && (!sourceSlot || !reviewedMount || reviewedMount != mount)) {
+      return false;
+    }
+
     utility = image;
     consume = sink;
+    task = kind;
+    slot = sourceSlot;
+    outcome = BackupResult::Error;
+    freeBytes = 0;
     memcpy(expected, card, sizeof(expected));
-    mount = NoticeLog::mountId.load();
     submitted = millis();
     job.store(Queued);
 
@@ -143,7 +279,7 @@ struct CardCheck {
   }
 
   Copy check() {
-    CardFile source;
+    BackupStore source;
     source.mount = mount;
     source.consume = consume;
     const uint8_t empty[cardBytes] = {};
@@ -156,12 +292,20 @@ struct CardCheck {
 
     memcpy(observed, id, sizeof(observed));
 
-    if (memcmp(expected, empty, sizeof(expected)) && memcmp(expected, observed, sizeof(expected))) {
+    if ((task == Save && !memcmp(expected, empty, sizeof(expected))) ||
+        (memcmp(expected, empty, sizeof(expected)) && memcmp(expected, observed, sizeof(expected)))) {
       return Copy::Changed;
     }
 
     FileHash hash;
-    uint8_t buffer[1024];
+    alignas(4) uint8_t buffer[1024];
+
+    if (task != Check) {
+      source.slot = slot;
+      outcome = backupFile(utility, source, hash, buffer, sizeof(buffer), freeBytes, task == Save);
+
+      return outcome == BackupResult::Saved || outcome == BackupResult::Present ? Copy::Verified : Copy::Missing;
+    }
 
     return checkCopy(utility, source, hash, buffer, sizeof(buffer));
   }
@@ -171,6 +315,7 @@ struct CardCheck {
     Job waiting = Queued;
 
     if (millis() - submitted >= 10000 && job.compare_exchange_strong(waiting, Idle)) {
+      outcome = BackupResult::Error;
       status = Copy::Missing;
 
       return true;
@@ -180,10 +325,14 @@ struct CardCheck {
       return false;
     }
 
-    status = mount == NoticeLog::mountId.load() && NoticeLog::state.load() == NoticeLog::Ready ?
-             result : Copy::Missing;
+    const bool current = mount == NoticeLog::mountId.load() && NoticeLog::state.load() == NoticeLog::Ready;
+    status = current ? result : Copy::Missing;
 
-    if (status == Copy::Verified) {
+    if (!current) {
+      outcome = BackupResult::Error;
+    }
+
+    if (status == Copy::Verified || outcome == BackupResult::Offer) {
       memcpy(card, observed, sizeof(observed));
     }
 
