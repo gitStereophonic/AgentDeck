@@ -110,11 +110,19 @@ async function originTarget(folder, request, available) {
 
   const thread = threadInfo(threadId)
 
-  if (!thread || !available() || !await trustedProject(thread.cwd)) {
+  if (!thread) {
+    record('origin_detail', 'thread_unavailable')
+
+    return null
+  }
+
+  if (!available() || !await trustedProject(thread.cwd)) {
     return null
   }
 
   if (await approvalOrigin(folder, request) !== threadId) {
+    record('origin_detail', 'origin_changed')
+
     return null
   }
 
@@ -193,7 +201,14 @@ export async function notifyCodex(folder, available, request, setRoute) {
 
       if (!current?.routeToOrigin || current.threadId !== settings.threadId || current.cwd !== settings.cwd ||
           before?.cwd !== target.cwd || !await trustedProject(target.cwd) ||
-          await approvalOrigin(folder, request) !== target.threadId || !available()) {
+          await approvalOrigin(folder, request) !== target.threadId) {
+        record('origin_detail', 'recheck_failed')
+        record('route', 'notice_skipped')
+
+        return
+      }
+
+      if (!available()) {
         record('route', 'notice_skipped')
 
         return

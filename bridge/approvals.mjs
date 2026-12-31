@@ -246,7 +246,16 @@ export function approvalQueue(listAgents, {
         throw diagnosticError('invalid_list')
       }
 
-      return agents.filter(item => item.sessionId === sessionId)
+      const found = agents.filter(item => item.sessionId === sessionId)
+
+      if (!found.length) {
+        const knownProcess = agents.some(item => item.pid === requester && Number.isSafeInteger(requester))
+        record('session_detail', !agents.length ? 'empty_list' : knownProcess ? 'different_session' : 'process_missing')
+      } else if (found.length > 1) {
+        record('session_detail', 'ambiguous_session')
+      }
+
+      return found
     })
     const [agent] = matches
 
@@ -435,9 +444,10 @@ export function approvalQueue(listAgents, {
           return
         }
 
+        // A failed or ambiguous notification must not publish a verified route in the shared list
         entry.originThread = direct ? threadId : undefined
 
-        if (!provisional) {
+        if (!provisional || !privateReview) {
           entry.route = direct ? 'direct' : 'shared'
         }
       }
