@@ -2,6 +2,7 @@
 
 #include <SPI.h>
 #include <SdFat.h>
+#include <driver/gpio.h>
 #include <esp_crc.h>
 #include <esp_timer.h>
 #include "sd_recovery.h"
@@ -158,34 +159,94 @@ bool sameCard() {
   return false;
 }
 
-constexpr uint8_t cardSelect = 12;
+constexpr uint8_t cardSelect = 12, cardClock = 40, cardIn = 39, cardOut = 14;
 
-struct ResetBus {
-  void begin(uint32_t hz) { SPI.beginTransaction(SPISettings(hz, MSBFIRST, SPI_MODE0)); }
+// Keep the powered card deselected while SPI is disconnected
+void parkCard() {
+  digitalWrite(cardSelect, HIGH);
+  pinMode(cardSelect, OUTPUT);
+  pinMode(cardOut, INPUT_PULLUP);
+  pinMode(cardIn, INPUT_PULLUP);
+  pinMode(cardClock, INPUT_PULLDOWN);
+}
+
+void attachCard() {
+  SPI.begin(cardClock, cardIn, cardOut, cardSelect);
+  gpio_pullup_en(gpio_num_t(cardIn));
+  delay(100);
+}
+
+struct CardLines {
   void select(bool active) { digitalWrite(cardSelect, active ? LOW : HIGH); }
+  uint32_t now() { return millis(); }
+  void relax() { delay(1); }
+
+  uint8_t levels() {
+    return (digitalRead(cardSelect) << 3) | (digitalRead(cardClock) << 2) |
+      (digitalRead(cardOut) << 1) | digitalRead(cardIn);
+  }
+};
+
+struct GpioBus : CardLines {
+  void clock(bool high) { digitalWrite(cardClock, high); }
+  void mosi(bool high) { digitalWrite(cardOut, high); }
+  bool miso() { return digitalRead(cardIn); }
+  void halfCycle() { delayMicroseconds(4); }
+  uint8_t transfer(uint8_t byte) { return clockByte(*this, byte); }
+};
+
+struct ResetBus : CardLines {
+  void begin(uint32_t hz) { SPI.beginTransaction(SPISettings(hz, MSBFIRST, SPI_MODE0)); }
   uint8_t transfer(uint8_t byte) { return SPI.transfer(byte); }
   void end() { SPI.endTransaction(); }
   void pause() { delay(100); }
+
+  void gpioReset(Probe& probe, bool extended, bool allowWait) {
+    SPI.end();
+    parkCard();
+    delay(20);
+    GpioBus pins;
+    probe.before = pins.levels();
+
+    if (probe.before == parkedLines) {
+      pins.mosi(true);
+      pins.clock(false);
+      pinMode(cardOut, OUTPUT);
+      pinMode(cardClock, OUTPUT);
+      resetFrame(pins, probe, extended, allowWait);
+    } else {
+      probe.result = ResetResult::Held;
+    }
+
+    parkCard();
+    attachCard();
+  }
 };
 
 bool mountCard() {
   linkFailed = false;
-  recovery.start();
+  const bool requested = state.exchange(Loading) == Loading && recovery.attempts != 0;
+  recovery.start(requested);
   publish(Loading);
   // SdFat ends the bus even with USER_SPI_BEGIN, including after a failed probe
-  pinMode(cardSelect, OUTPUT);
-  digitalWrite(cardSelect, HIGH);
-  SPI.begin(40, 39, 14, cardSelect);
-  delay(100);
+  parkCard();
+  attachCard();
 
   if (recovery.needsReset(SD_CARD_ERROR_CMD0)) {
     ResetBus bus;
-    const auto result = resetCard(bus);
-    Serial.printf("DECK sd=reset try=%u result=%u\n", unsigned(recovery.attempts), unsigned(result));
+    const auto result = resetCard(bus, recovery.data, recovery.trace);
+    char line[256];
+    const size_t length = recovery.trace.format(line, sizeof(line), recovery.attempts, recovery.code,
+                                                recovery.data, recovery.requested);
 
-    if (result == ResetResult::Busy) {
+    if (length) {
+      Serial.write(reinterpret_cast<const uint8_t*>(line), length);
+    }
+
+    if (blocked(result) || (recovery.data == 0 && result != ResetResult::Idle)) {
       SPI.end();
-      recovery.fail(Init, SD_CARD_ERROR_CMD0, 0, millis());
+      // Keep the timestamp and detail of the last real SdFat failure
+      recovery.defer(millis());
 
       return false;
     }
@@ -383,6 +444,7 @@ void worker(void*) {
     VoiceStore::serviceCard();
     file.close();
     card.end();
+    parkCard();
 
     if (uxQueueMessagesWaiting(incoming)) {
       missed.store(true);
