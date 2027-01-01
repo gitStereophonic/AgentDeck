@@ -16,8 +16,13 @@ import { inbox, sessionHistory } from './inbox.mjs'
 import { screenTargets } from './screen.mjs'
 import { attachable } from './attach.mjs'
 import { startApprovals } from './approval-channel.mjs'
+import { sessionReader } from './session-reader.mjs'
 import { questionQueue } from './questions.mjs'
-import { diagnosticError } from './approval-diagnostics.mjs'
+import { approvalEvents, diagnosticError } from './approval-diagnostics.mjs'
+import { bridgeHealth } from './health.mjs'
+
+const health = bridgeHealth()
+approvalEvents.subscribe(health.observe)
 
 const run = promisify(execFile)
 const host = '127.0.0.1'
@@ -73,9 +78,10 @@ function isLiveClaudeAgent({ kind, pid, status }) {
   return kind !== 'background' || (Number.isSafeInteger(pid) && pid > 0) || Boolean(status)
 }
 
-async function listAgents() {
+async function listAgents(signal) {
   const reconcile = approvals?.prompts.beginRead()
-  const { stdout } = await run('claude', ['agents', '--json'], { timeout: 4000 })
+  const { stdout } = await run('claude', ['agents', '--json'], { timeout: 4000, signal })
+  signal?.throwIfAborted()
 
   const agents = JSON.parse(stdout)
 
@@ -89,7 +95,7 @@ async function listAgents() {
   return live
 }
 
-async function claude(lookup = false) {
+async function claude(lookup = false, signal) {
   const labels = new Map([
     ['busy', ['Работает', 0]], ['running', ['Работает', 0]],
     ['blocked', ['Ждёт ввода', 2]], ['waiting', ['Ждёт ввода', 2]],
@@ -100,8 +106,9 @@ async function claude(lookup = false) {
 
   const root = process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude')
   const active = new Map()
-  const agents = await listAgents()
-  const targets = await screenTargets(agents)
+  const agents = await listAgents(signal)
+  const targets = await screenTargets(agents, signal)
+  signal?.throwIfAborted()
   const rows = await Promise.all(agents.map(async item => {
     const status = item.status || item.state
     const [label, pose] = labels.get(status) || ['Открыта', 1]
@@ -138,6 +145,7 @@ async function claude(lookup = false) {
   }))
 
   if (!lookup) {
+    signal?.throwIfAborted()
     retainActive(active, 'claude')
   }
 
@@ -256,66 +264,11 @@ function questionListed(lists, { agent }, owner) {
     target.processInfo?.pid === owner.pid && target.version[0] === owner.startedAt
 }
 
-// A slow CLI must not consume the entire Cardputer deadline or start duplicate reads
-function sessionReader(name, read) {
-  let snapshot
-  let expires = 0
-  let warnAfter = 0
-
-  return () => {
-    const start = performance.now()
-
-    if (start < expires) {
-      return snapshot
-    }
-
-    function warn(reason) {
-      const now = performance.now()
-
-      if (now >= warnAfter) {
-        warnAfter = now + 30000
-        console.warn(new Date().toISOString(), 'AgentDeck sessions', name, reason, Math.round(now - start), 'ms')
-      }
-    }
-
-    expires = Infinity
-    let timer
-    const deadline = new Promise(resolve => {
-      timer = setTimeout(() => {
-        warn('slow')
-        resolve(null)
-      }, 1500)
-    })
-    const reading = Promise.resolve().then(read).catch(() => {
-      warn('failed')
-
-      return null
-    }).then(rows => {
-      clearTimeout(timer)
-      const now = performance.now()
-      const late = now - start >= 1500
-
-      if (late) {
-        warn('slow')
-      }
-
-      // Let the next poll use a recent late result, never an old pre-sleep list
-      expires = late ? now + 1000 : start + 1000
-      snapshot = now - start < 4200 ? rows : null
-
-      return snapshot
-    })
-    snapshot = Promise.race([reading, deadline])
-
-    return snapshot
-  }
-}
-
-const readClaude = sessionReader('Claude', claude)
-const readCodex = sessionReader('Codex', codex)
+const readClaude = sessionReader('Claude', signal => claude(false, signal))
+const readCodex = sessionReader('Codex', () => codex())
 
 async function sessions() {
-  return withGit(await Promise.all([readClaude(), readCodex()]))
+  return withGit(await Promise.all([health.claude(readClaude), health.codex(readCodex)]))
 }
 
 let dictating = false
@@ -356,7 +309,7 @@ async function dictate(req, res) {
   }
 }
 
-createServer(async (req, res) => {
+const http = createServer(async (req, res) => {
   res.setHeader('Cache-Control', 'no-store')
   res.setHeader('Content-Security-Policy', "default-src 'self'; frame-ancestors 'none'; base-uri 'none'")
   res.setHeader('X-Content-Type-Options', 'nosniff')
@@ -422,6 +375,20 @@ createServer(async (req, res) => {
       return res.writeHead(405).end()
     }
 
+    if (req.url === '/health') {
+      const site = req.headers['sec-fetch-site']
+
+      if (req.headers['x-agentdeck'] !== '1' || (site && site !== 'same-origin')) {
+        return res.writeHead(403).end()
+      }
+
+      const status = health.snapshot(approvals, questions, dictating)
+      res.setHeader('Content-Type', 'application/json')
+      res.statusCode = status.channelReady ? 200 : 503
+
+      return res.end(JSON.stringify(status))
+    }
+
     if (req.url === '/sessions' && req.headers['x-agentdeck'] === '1') {
       res.setHeader('Content-Type', 'application/json')
       const poll = req.headers['x-agentdeck-question-poll']
@@ -447,6 +414,7 @@ createServer(async (req, res) => {
       }
 
       if (fresh) {
+        health.devicePoll()
         const keys = questions.poll((source, owner) => questionListed(lists, source, owner))
         res.setHeader('X-AgentDeck-Questions', keys.join(','))
 
@@ -513,6 +481,17 @@ createServer(async (req, res) => {
 }).listen(port, host, () => {
   startApprovals(listAgents, questions, identifySession).then(service => {
     approvals = service
+
+    function shutdown() {
+      process.off('SIGINT', shutdown)
+      process.off('SIGTERM', shutdown)
+      setTimeout(() => process.exit(1), 5000).unref()
+      Promise.all([service.close(), http[Symbol.asyncDispose]()])
+        .then(() => process.exit(0), () => process.exit(1))
+    }
+
+    process.once('SIGINT', shutdown)
+    process.once('SIGTERM', shutdown)
   }).catch(() => console.error('Local approval channel unavailable'))
   startWhisper()
   console.log('AgentDeck · ' + origin)

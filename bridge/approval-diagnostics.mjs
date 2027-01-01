@@ -1,4 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
+import { channel } from 'node:diagnostics_channel'
+
+export const approvalEvents = channel('agentdeck.approvals')
 
 // Correlate concurrent calls within one process without logging request or session IDs
 const context = new AsyncLocalStorage()
@@ -18,6 +21,34 @@ export function bashNotice(reason) {
 
 export function traceApproval(side, run) {
   return context.run(side + '-' + ++serial, run)
+}
+
+// Preview, review and device callbacks can all arrive on different connections
+export function deliveryTrace(action) {
+  const write = AsyncLocalStorage.bind(record)
+  const start = performance.now()
+  const kind = ['bash', 'tool', 'codex', 'scratch'].includes(action) ? action : 'mcp'
+  let last = 'queued'
+  let closed = false
+  write('delivery_start', kind, start)
+
+  return (stage, outcome) => {
+    if (closed && stage !== 'notice') {
+      return
+    }
+
+    if (stage === 'delivery') {
+      last = outcome
+    } else if (stage === 'delivery_end') {
+      closed = true
+
+      if (outcome === 'expired') {
+        write('expired_at', last, start)
+      }
+    }
+
+    write(stage, outcome, start)
+  }
 }
 
 export function diagnosticError(reason) {
@@ -60,6 +91,10 @@ export function diagnostic(error) {
 export function record(stage, outcome, start = performance.now()) {
   const ms = Math.max(0, Math.round(performance.now() - start))
   console.error(new Date().toISOString(), 'AgentDeck MCP', context.getStore() ?? 'local', stage, outcome, ms, 'ms')
+
+  if (approvalEvents.hasSubscribers) {
+    approvalEvents.publish({ stage, outcome, ms })
+  }
 }
 
 export async function step(stage, run, outcome = () => 'ok') {

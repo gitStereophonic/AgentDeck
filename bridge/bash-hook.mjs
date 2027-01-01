@@ -1,4 +1,5 @@
 import { callApprovals } from './approval-channel.mjs'
+import { approvalLifetime } from './approvals.mjs'
 import { bashNotice, diagnostic, record } from './approval-diagnostics.mjs'
 import { bashPermission } from './bash-permission.mjs'
 import { toolPermission } from './tool-permission.mjs'
@@ -26,7 +27,7 @@ async function run() {
 
   const event = JSON.parse(data)
   const permission = event?.tool_name === 'Bash' ? bashPermission : toolPermission
-  const output = await permission(event, callApprovals, AbortSignal.timeout(135_000), report)
+  const output = await permission(event, callApprovals, AbortSignal.timeout(approvalLifetime + 30_000), report)
 
   if (output) {
     process.stdout.write(JSON.stringify(output) + '\n')

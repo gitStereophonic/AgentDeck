@@ -1,11 +1,11 @@
-import { execFile, spawn } from 'node:child_process'
+import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { lstat, mkdir, readdir } from 'node:fs/promises'
 import { connect, createServer } from 'node:net'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { promisify } from 'node:util'
+import { listenForApprovals, selectSocket } from './approval-socket.mjs'
 import { approvalLifetime, approvalQueue } from './approvals.mjs'
 import { notifyCodex, verifyPermissionOrigin } from './approval-notify.mjs'
 import { permissionSource } from './approval-origin.mjs'
@@ -126,12 +126,12 @@ function channel(socket, signal) {
 export async function waitForClaudeApproval(socket, queue, source, proposal, signal) {
   // Existing Claude MCP clients have a 200 s idle limit. Leading JSON
   // whitespace keeps their read alive without sending a second frame
-  const keepAlive = setTimeout(() => socket.write(' '), 120_000)
+  const keepAlive = setInterval(() => socket.write(' '), 120_000)
 
   try {
     return await step('request', () => queue.request(source, proposal, signal), r => r.status)
   } finally {
-    clearTimeout(keepAlive)
+    clearInterval(keepAlive)
   }
 }
 
@@ -161,6 +161,10 @@ async function serve(socket, queue, questions, prompts) {
 
   const request = await step('read_request', read)
 
+  function sendResult(result) {
+    send({ result }, error => record('result_write', error ? 'failed' : 'sent'))
+  }
+
   if (peer.role === 'notice-hook' && request.op === 'local_prompt') {
     const status = await step('local_prompt', () => prompts.receive(request, peer.pid), value => value)
     send({ result: { status } })
@@ -173,11 +177,11 @@ async function serve(socket, queue, questions, prompts) {
     const source = permissionSource(peer.pid, request, signal)
     const result = await step('bash_permission', () => queue.bash(source, request.input, signal, request.agentId),
       r => r.status)
-    send({ result })
+    sendResult(result)
   } else if (peer.role === 'bash-hook' && request.op === 'tool') {
     const source = permissionSource(peer.pid, request, signal)
     const result = await step('tool_permission', () => queue.tool(source, request, signal), r => r.status)
-    send({ result })
+    sendResult(result)
   } else if (request.op === 'scratch' && ['claude', 'codex'].includes(peer.role)) {
     const source = { agent: peer.role === 'codex' ? 1 : 0, sessionId: request.sessionId, cwd: request.cwd,
       ...(peer.role === 'codex' ? { turn: request.turn } : { pid: peer.pid }) }
@@ -185,14 +189,14 @@ async function serve(socket, queue, questions, prompts) {
 
     try {
       const result = await step('scratch', () => queue.scratch(source, request.input, signal), r => r.status)
-      send({ result })
+      sendResult(result)
     } finally {
       clearInterval(keepAlive)
     }
   } else if (peer.role === 'codex' && request.op === 'confirm_command') {
     const source = { sessionId: request.sessionId, cwd: request.cwd, turn: request.turn }
     const result = await step('codex_permission', () => queue.codex(source, request.input, signal), r => r.status)
-    send({ result })
+    sendResult(result)
   } else if ((request.op === 'ask' && ['question-hook', 'codex'].includes(peer.role)) ||
       (request.op === 'ask_agent' && peer.role === 'question-hook' && request.agentId !== undefined)) {
     const source = {
@@ -214,7 +218,7 @@ async function serve(socket, queue, questions, prompts) {
   } else if (peer.role === 'claude' && request.op === 'request') {
     const source = { sessionId: request.sessionId, cwd: request.cwd, pid: peer.pid }
     const result = await waitForClaudeApproval(socket, queue, source, request.proposal, signal)
-    send({ result })
+    sendResult(result)
   } else if (peer.role === 'codex' && request.op === 'list') {
     // Advertise each new scope only to forms that can explain it
     const items = queue.list(false, request.id, request.threadId).filter(item =>
@@ -230,11 +234,7 @@ async function serve(socket, queue, questions, prompts) {
 
       record('list', 'available')
 
-      return send({ result: items }, error => {
-        if (!error) {
-          queue.opened(request.id, request.threadId)
-        }
-      })
+      return send({ result: items }, error => queue.opened(request.id, request.threadId, error))
     }
 
     record('list', items.length ? 'available' : 'empty')
@@ -245,8 +245,8 @@ async function serve(socket, queue, questions, prompts) {
       return send({ result: { status: 'client_update_required' } })
     }
 
-    const status = await step('review', () => queue.review(request.id, async question => {
-      send({ question })
+    const status = await step('review', () => queue.review(request.id, async (question, written) => {
+      send({ question }, written)
 
       return await step('form_reply', read)
     }, signal, request.threadId), value => value)
@@ -260,7 +260,7 @@ export async function startApprovals(listAgents, questions, identifySession) {
   const queue = approvalQueue(listAgents, {
     fitsDevice, identifySession,
     verifyOrigin: (request, threadId) => verifyPermissionOrigin(folder, request, threadId),
-    notify: (available, request, setRoute) => notifyCodex(folder, available, request, setRoute)
+    notify: (available, request, setRoute, notice) => notifyCodex(folder, available, request, setRoute, notice)
   })
   const prompts = localPrompts(identifySession, owner => queue.hasSession(owner.id) || questions.has(owner.key))
   const path = join(await directory(true), process.pid + '.sock')
@@ -269,54 +269,16 @@ export async function startApprovals(listAgents, questions, identifySession) {
       .catch(() => socket.destroy()).finally(() => socket.end())
   })
   server.maxConnections = 36
-  server.listen(path)
-  await once(server, 'listening')
+  server.on('drop', () => record('connection', 'dropped'))
+  const { close, ready } = await listenForApprovals(server, path)
 
-  return { server, summary: queue.summary, prompts }
-}
-
-// A PID can be reassigned while a socket from an earlier Bridge is still on disk
-async function socketOwners(dir, candidates) {
-  const pids = candidates.map(name => name.split('.')[0])
-  const { stdout } = await promisify(execFile)('/usr/sbin/lsof',
-    ['-nP', '-a', '-p', pids.join(','), '-U', '-Fn'], { timeout: 2000 })
-  const owners = new Set()
-  let name
-
-  for (const line of stdout.split('\n')) {
-    if (/^p\d+$/.test(line)) {
-      name = line.slice(1) + '.sock'
-    } else if (name && line === 'n' + join(dir, name)) {
-      owners.add(name)
-    }
-  }
-
-  return candidates.filter(candidate => owners.has(candidate))
+  return { server, close, ready, summary: queue.summary, prompts }
 }
 
 async function findBridge() {
   const dir = await directory()
-  const candidates = (await readdir(dir)).filter(name => {
-    if (!/^[1-9]\d*\.sock$/.test(name)) {
-      return false
-    }
 
-    try {
-      process.kill(parseInt(name, 10), 0)
-
-      return true
-    } catch {
-      return false
-    }
-  })
-
-  const live = candidates.length > 1 ? await step('socket_owners', () => socketOwners(dir, candidates)) : candidates
-
-  if (live.length !== 1) {
-    throw diagnosticError(live.length ? 'multiple_bridges' : 'bridge_missing')
-  }
-
-  return join(dir, live[0])
+  return selectSocket(dir, await readdir(dir))
 }
 
 export async function callApprovals(request, signal, ask) {

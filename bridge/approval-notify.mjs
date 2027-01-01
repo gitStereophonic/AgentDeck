@@ -110,11 +110,19 @@ async function originTarget(folder, request, available) {
 
   const thread = threadInfo(threadId)
 
-  if (!thread || !available() || !await trustedProject(thread.cwd)) {
+  if (!thread) {
+    record('origin_detail', 'thread_unavailable')
+
+    return null
+  }
+
+  if (!available() || !await trustedProject(thread.cwd)) {
     return null
   }
 
   if (await approvalOrigin(folder, request) !== threadId) {
+    record('origin_detail', 'origin_changed')
+
     return null
   }
 
@@ -129,10 +137,11 @@ export async function verifyPermissionOrigin(folder, request, threadId) {
     await approvalOrigin(folder, request) === threadId)
 }
 
-export async function notifyCodex(folder, available, request, setRoute) {
+export async function notifyCodex(folder, available, request, setRoute, report) {
   const config = await destination(folder)
 
   if (!config || !available()) {
+    report(config ? 'skipped' : 'disabled')
     record('route', config ? 'closed' : 'disabled')
 
     return
@@ -144,6 +153,7 @@ export async function notifyCodex(folder, available, request, setRoute) {
   const settings = await destination(folder)
 
   if (!settings || !available()) {
+    report(settings ? 'skipped' : 'disabled')
     record('route', settings ? 'closed' : 'disabled')
 
     return
@@ -155,6 +165,7 @@ export async function notifyCodex(folder, available, request, setRoute) {
 
   // Native permissions are private to the initiating turn, even with a shared inbox configured
   if (permission && !direct) {
+    report('no_origin')
     record(request.proposal.action + '_route', 'no_origin')
 
     return
@@ -164,7 +175,9 @@ export async function notifyCodex(folder, available, request, setRoute) {
   let before = threadInfo(target.threadId)
 
   if (before?.cwd !== target.cwd || !await trustedProject(target.cwd) || !available()) {
-    record('route', available() ? 'target_unavailable' : 'closed')
+    const pending = available()
+    report(pending ? 'target_unavailable' : 'skipped')
+    record('route', pending ? 'target_unavailable' : 'closed')
 
     return
   }
@@ -182,6 +195,7 @@ export async function notifyCodex(folder, available, request, setRoute) {
 
     if (!available()) {
       setRoute(true, target.threadId)
+      report('skipped')
       record('route', 'notice_skipped')
 
       return
@@ -193,7 +207,16 @@ export async function notifyCodex(folder, available, request, setRoute) {
 
       if (!current?.routeToOrigin || current.threadId !== settings.threadId || current.cwd !== settings.cwd ||
           before?.cwd !== target.cwd || !await trustedProject(target.cwd) ||
-          await approvalOrigin(folder, request) !== target.threadId || !available()) {
+          await approvalOrigin(folder, request) !== target.threadId) {
+        record('origin_detail', 'recheck_failed')
+        report('recheck_failed')
+        record('route', 'notice_skipped')
+
+        return
+      }
+
+      if (!available()) {
+        report('skipped')
         record('route', 'notice_skipped')
 
         return
@@ -217,6 +240,7 @@ export async function notifyCodex(folder, available, request, setRoute) {
   await step('codex_queue', () => run('codex', ['queue', '--thread', target.threadId, '--message=' + notice], {
     cwd: target.cwd, timeout: 8000
   }))
+  report('queued')
 
   if (direct) {
     setRoute(true, target.threadId)

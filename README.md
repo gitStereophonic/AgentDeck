@@ -52,6 +52,12 @@ Open [the simulator](http://127.0.0.1:8764/) on the same Mac. It works without a
 
 If you see **FIND MAC**, press **H** for diagnostics. Check the interface address, macOS local network access and inbound UDP and TCP on port 8765. Keep the simulator on loopback. For access away from home, read the [optional Tailscale Funnel setup](README.ru.md#удалённое-подключение-через-tailscale-funnel)
 
+## Bridge health
+
+Run `curl -sS -H 'X-AgentDeck: 1' http://127.0.0.1:8764/health` on the Mac. This reads local counters without refreshing sessions, claiming a request or announcing a device. A missing or replaced approval socket returns HTTP 503. With a working socket, `degraded` means a recent session list was unavailable and `idle` means at least one source has no sample in the last minute
+
+Session timings include cache hits. Counts start at Bridge launch and `p95Ms` covers up to 100 recent measurements per operation. Check `pending`, `droppedConnections`, `queueFull`, `notices`, `delivery`, `approvals` and `resultWrites` separately. One request can contribute several events. A successful write cannot prove that a form was displayed or a decision reached the caller. Requests that never reached Bridge are invisible here
+
 ## Device controls
 
 On ADV v1.25 the yellow plug beside the battery percentage indicates an active USB connection to a computer. A power adapter or a sleeping host may supply power without showing the plug. A green arrow appears when the filtered percentage gains at least two points and holds the gain for 15 seconds. It clears on a drop, USB disconnection, a sampling gap, a full reading or two minutes without another increase
@@ -90,9 +96,9 @@ These features need explicit integration with each client. The full configuratio
 - **Claude Code** — configure the [question hook](README.ru.md#вопросы-с-вариантами-ответа) and [approval MCP server](README.ru.md#подтверждения-claude-code-в-codex-desktop). [Native tool permissions](README.ru.md#разовые-разрешения-инструментов-claude-code) require a separate decision
 - **Codex Desktop** — configure the MCP server for a trusted project. Use `ask` for choices and [`confirm_command`](README.ru.md#разовый-запуск-команды-codex-через-fna) for one exact command. Existing native prompts stay in the client
 
-Check the session, working directory and proposed action before answering. A choice in **Fn+Q** never approves an action. For Claude MCP approvals, the bridge routes a request to one screen at a time. If the ADV disconnects before you answer, check the Mac for the same request. The original four-minute deadline still applies
+Check the session, working directory and proposed action before answering. A choice in **Fn+Q** never approves an action. The bridge routes Claude MCP approvals to one screen at a time. Requests sent straight to the Mac allow 15 minutes for a response. Requests sent to the ADV allow four minutes. If the ADV disconnects, check the Mac for the same request with its original deadline
 
-Claude Code sends native Bash, file, web and MCP tool prompts through the `PermissionRequest` hook. Each prompt has a two-minute deadline. They go to **Fn+A** first. Without a compatible ADV, only the verified originating Codex chat can review the request. Otherwise Claude Code handles it locally. The human review form and device can display sensitive arguments in full. Keep secrets out of tool inputs. For native permissions, show only the session, directory and tool in chat before opening the form. Explicit Git and publication requests still require a full preview
+Claude Code sends native Bash, file, web and MCP tool prompts through the `PermissionRequest` hook. Prompts sent to **Fn+A** allow two minutes, including any handoff to the Mac. Prompts sent directly to the verified originating Codex chat allow 15 minutes. Set the Codex `agentdeck_approvals` server's `tool_timeout_sec` and the Claude hook's `timeout` to 960 seconds to allow time for checks. Without a verified chat or a compatible ADV, Claude Code handles the prompt locally. The human review form and device can display sensitive arguments in full. Keep secrets out of tool inputs. For native permissions, show only the session, directory and tool in chat before opening the form. Explicit Git and publication requests still require a full preview
 
 In v1.28 the Mac bridge can route a permission while Claude is still writing the tool call to its transcript. It matches the live hook's `prompt_id` to the relayed message and checks the exact tool and arguments again before accepting a decision. A conflicting transcript blocks approval. Each Bash invocation still needs its own decision when the guard asks, even after an explicit MCP approval
 
