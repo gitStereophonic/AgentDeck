@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
+import { once } from 'node:events'
 import { existsSync } from 'node:fs'
 import { mkdtempDisposable, rename } from 'node:fs/promises'
-import { createServer } from 'node:net'
+import { connect, createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -72,11 +73,14 @@ test('a restart ignores dead PIDs and leaves the previous path intact', async t 
   const path = join(temp.path, '20.sock')
   const previous = join(temp.path, '10.sock')
   const server = createServer()
-  const close = await listenForApprovals(server, path)
+  const { ready, close } = await listenForApprovals(server, path)
+  assert.equal(ready(), true)
   t.after(() => server.close())
   await rename(path, previous)
   const replacement = createServer()
-  const stop = await listenForApprovals(replacement, path)
+  const { ready: current, close: stop } = await listenForApprovals(replacement, path)
+  assert.equal(ready(), false)
+  assert.equal(current(), true)
   t.after(() => replacement.close())
   await assert.rejects(close(), error => diagnostic(error).reason === 'socket_changed')
   assert.ok(existsSync(path))
@@ -84,9 +88,42 @@ test('a restart ignores dead PIDs and leaves the previous path intact', async t 
     alive: pid => pid === 20, inspect: assert.fail
   }), path)
   await stop()
+  assert.equal(current(), false)
   assert.equal(existsSync(path), false)
   assert.ok(existsSync(previous))
   await rename(previous, path)
+  assert.equal(ready(), true)
   await close()
+  assert.equal(ready(), false)
   assert.equal(existsSync(path), false)
+})
+
+test('new connections reach only the new listener after a clean restart', async t => {
+  const temp = await mkdtempDisposable(join(tmpdir(), 'deck-ipc-'))
+  t.after(() => temp.remove())
+  const accepted = []
+
+  for (const pid of [10, 20]) {
+    const server = createServer(socket => {
+      accepted.push(pid)
+      socket.end()
+    })
+    const path = join(temp.path, pid + '.sock')
+    const { ready, close } = await listenForApprovals(server, path)
+
+    try {
+      assert.ok(ready())
+      const selected = await selectSocket(temp.path, names, { alive: n => n === pid, inspect: assert.fail })
+      const client = connect(selected)
+      client.resume()
+      await once(client, 'close')
+    } finally {
+      await close()
+    }
+
+    assert.equal(ready(), false)
+    assert.equal(existsSync(path), false)
+  }
+
+  assert.deepEqual(accepted, [10, 20])
 })

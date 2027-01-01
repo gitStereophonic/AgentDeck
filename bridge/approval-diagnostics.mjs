@@ -1,4 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
+import { channel } from 'node:diagnostics_channel'
+
+export const approvalEvents = channel('agentdeck.approvals')
 
 // Correlate concurrent calls within one process without logging request or session IDs
 const context = new AsyncLocalStorage()
@@ -88,6 +91,10 @@ export function diagnostic(error) {
 export function record(stage, outcome, start = performance.now()) {
   const ms = Math.max(0, Math.round(performance.now() - start))
   console.error(new Date().toISOString(), 'AgentDeck MCP', context.getStore() ?? 'local', stage, outcome, ms, 'ms')
+
+  if (approvalEvents.hasSubscribers) {
+    approvalEvents.publish({ stage, outcome, ms })
+  }
 }
 
 export async function step(stage, run, outcome = () => 'ok') {

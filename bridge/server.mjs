@@ -18,7 +18,11 @@ import { attachable } from './attach.mjs'
 import { startApprovals } from './approval-channel.mjs'
 import { sessionReader } from './session-reader.mjs'
 import { questionQueue } from './questions.mjs'
-import { diagnosticError } from './approval-diagnostics.mjs'
+import { approvalEvents, diagnosticError } from './approval-diagnostics.mjs'
+import { bridgeHealth } from './health.mjs'
+
+const health = bridgeHealth()
+approvalEvents.subscribe(health.observe)
 
 const run = promisify(execFile)
 const host = '127.0.0.1'
@@ -264,7 +268,7 @@ const readClaude = sessionReader('Claude', signal => claude(false, signal))
 const readCodex = sessionReader('Codex', () => codex())
 
 async function sessions() {
-  return withGit(await Promise.all([readClaude(), readCodex()]))
+  return withGit(await Promise.all([health.claude(readClaude), health.codex(readCodex)]))
 }
 
 let dictating = false
@@ -371,6 +375,20 @@ const http = createServer(async (req, res) => {
       return res.writeHead(405).end()
     }
 
+    if (req.url === '/health') {
+      const site = req.headers['sec-fetch-site']
+
+      if (req.headers['x-agentdeck'] !== '1' || (site && site !== 'same-origin')) {
+        return res.writeHead(403).end()
+      }
+
+      const status = health.snapshot(approvals, questions, dictating)
+      res.setHeader('Content-Type', 'application/json')
+      res.statusCode = status.channelReady ? 200 : 503
+
+      return res.end(JSON.stringify(status))
+    }
+
     if (req.url === '/sessions' && req.headers['x-agentdeck'] === '1') {
       res.setHeader('Content-Type', 'application/json')
       const poll = req.headers['x-agentdeck-question-poll']
@@ -396,6 +414,7 @@ const http = createServer(async (req, res) => {
       }
 
       if (fresh) {
+        health.devicePoll()
         const keys = questions.poll((source, owner) => questionListed(lists, source, owner))
         res.setHeader('X-AgentDeck-Questions', keys.join(','))
 

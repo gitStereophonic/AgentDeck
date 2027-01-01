@@ -52,6 +52,12 @@ Open [the simulator](http://127.0.0.1:8764/) on the same Mac. It works without a
 
 If you see **FIND MAC**, press **H** for diagnostics. Check the interface address, macOS local network access and inbound UDP and TCP on port 8765. Keep the simulator on loopback. For access away from home, read the [optional Tailscale Funnel setup](README.ru.md#удалённое-подключение-через-tailscale-funnel)
 
+## Bridge health
+
+Run `curl -sS -H 'X-AgentDeck: 1' http://127.0.0.1:8764/health` on the Mac. This reads local counters without refreshing sessions, claiming a request or announcing a device. A missing or replaced approval socket returns HTTP 503. With a working socket, `degraded` means a recent session list was unavailable and `idle` means at least one source has no sample in the last minute
+
+Session timings include cache hits. Counts start at Bridge launch and `p95Ms` covers up to 100 recent measurements per operation. Check `pending`, `droppedConnections`, `queueFull`, `notices`, `delivery`, `approvals` and `resultWrites` separately. One request can contribute several events. A successful write cannot prove that a form was displayed or a decision reached the caller. Requests that never reached Bridge are invisible here
+
 ## Device controls
 
 On ADV v1.25 the yellow plug beside the battery percentage indicates an active USB connection to a computer. A power adapter or a sleeping host may supply power without showing the plug. A green arrow appears when the filtered percentage gains at least two points and holds the gain for 15 seconds. It clears on a drop, USB disconnection, a sampling gap, a full reading or two minutes without another increase

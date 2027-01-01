@@ -84,15 +84,25 @@ export async function listenForApprovals(server, path) {
   await once(server, 'listening')
   const bound = lstatSync(path, { bigint: true })
 
-  return async () => {
-    // Node unlinks a Unix listener by name when closing it
-    const current = lstatSync(path, { bigint: true, throwIfNoEntry: false })
+  function ready() {
+    try {
+      const current = lstatSync(path, { bigint: true })
 
-    if (!current?.isSocket() || current.uid !== BigInt(process.getuid()) ||
-        current.dev !== bound.dev || current.ino !== bound.ino) {
+      return server.listening && current.isSocket() && current.uid === BigInt(process.getuid()) &&
+        current.dev === bound.dev && current.ino === bound.ino
+    } catch {
+      return false
+    }
+  }
+
+  async function close() {
+    // Node unlinks a Unix listener by name when closing it
+    if (!ready()) {
       throw diagnosticError('socket_changed')
     }
 
     await server[Symbol.asyncDispose]()
   }
+
+  return { ready, close }
 }

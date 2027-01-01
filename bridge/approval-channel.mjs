@@ -161,6 +161,10 @@ async function serve(socket, queue, questions, prompts) {
 
   const request = await step('read_request', read)
 
+  function sendResult(result) {
+    send({ result }, error => record('result_write', error ? 'failed' : 'sent'))
+  }
+
   if (peer.role === 'notice-hook' && request.op === 'local_prompt') {
     const status = await step('local_prompt', () => prompts.receive(request, peer.pid), value => value)
     send({ result: { status } })
@@ -173,11 +177,11 @@ async function serve(socket, queue, questions, prompts) {
     const source = permissionSource(peer.pid, request, signal)
     const result = await step('bash_permission', () => queue.bash(source, request.input, signal, request.agentId),
       r => r.status)
-    send({ result })
+    sendResult(result)
   } else if (peer.role === 'bash-hook' && request.op === 'tool') {
     const source = permissionSource(peer.pid, request, signal)
     const result = await step('tool_permission', () => queue.tool(source, request, signal), r => r.status)
-    send({ result })
+    sendResult(result)
   } else if (request.op === 'scratch' && ['claude', 'codex'].includes(peer.role)) {
     const source = { agent: peer.role === 'codex' ? 1 : 0, sessionId: request.sessionId, cwd: request.cwd,
       ...(peer.role === 'codex' ? { turn: request.turn } : { pid: peer.pid }) }
@@ -185,14 +189,14 @@ async function serve(socket, queue, questions, prompts) {
 
     try {
       const result = await step('scratch', () => queue.scratch(source, request.input, signal), r => r.status)
-      send({ result })
+      sendResult(result)
     } finally {
       clearInterval(keepAlive)
     }
   } else if (peer.role === 'codex' && request.op === 'confirm_command') {
     const source = { sessionId: request.sessionId, cwd: request.cwd, turn: request.turn }
     const result = await step('codex_permission', () => queue.codex(source, request.input, signal), r => r.status)
-    send({ result })
+    sendResult(result)
   } else if ((request.op === 'ask' && ['question-hook', 'codex'].includes(peer.role)) ||
       (request.op === 'ask_agent' && peer.role === 'question-hook' && request.agentId !== undefined)) {
     const source = {
@@ -214,7 +218,7 @@ async function serve(socket, queue, questions, prompts) {
   } else if (peer.role === 'claude' && request.op === 'request') {
     const source = { sessionId: request.sessionId, cwd: request.cwd, pid: peer.pid }
     const result = await waitForClaudeApproval(socket, queue, source, request.proposal, signal)
-    send({ result })
+    sendResult(result)
   } else if (peer.role === 'codex' && request.op === 'list') {
     // Advertise each new scope only to forms that can explain it
     const items = queue.list(false, request.id, request.threadId).filter(item =>
@@ -265,9 +269,10 @@ export async function startApprovals(listAgents, questions, identifySession) {
       .catch(() => socket.destroy()).finally(() => socket.end())
   })
   server.maxConnections = 36
-  const close = await listenForApprovals(server, path)
+  server.on('drop', () => record('connection', 'dropped'))
+  const { close, ready } = await listenForApprovals(server, path)
 
-  return { server, close, summary: queue.summary, prompts }
+  return { server, close, ready, summary: queue.summary, prompts }
 }
 
 async function findBridge() {
