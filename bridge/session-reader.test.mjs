@@ -1,0 +1,148 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { setImmediate as flush } from 'node:timers/promises'
+import { sessionReader } from './session-reader.mjs'
+
+function setup(t) {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1000 })
+  t.mock.method(performance, 'now', () => Date.now())
+  const log = t.mock.method(console, 'warn', () => {})
+  const jobs = []
+  const read = sessionReader('Claude', signal => {
+    const job = Promise.withResolvers()
+    jobs.push({ ...job, signal })
+
+    return job.promise
+  })
+
+  return { jobs, read, log, tick: ms => t.mock.timers.tick(ms) }
+}
+
+test('concurrent polls share one read and an empty list is a fresh result', async t => {
+  const { jobs, read, tick } = setup(t)
+  const calls = Array.from({ length: 12 }, () => read())
+  await flush()
+  assert.equal(jobs.length, 1)
+  jobs[0].resolve([])
+  assert.deepEqual(await Promise.all(calls), calls.map(() => []))
+  tick(999)
+  assert.deepEqual(await read(), [])
+  tick(1)
+  const next = read()
+  await flush()
+  assert.equal(jobs.length, 2)
+  jobs[1].resolve(['current'])
+  assert.deepEqual(await next, ['current'])
+})
+
+test('overlapping polls can still receive a slow result after the first poll timed out', async t => {
+  const { jobs, read, tick, log } = setup(t)
+  const first = read()
+  await flush()
+  tick(1250)
+  const second = read()
+  tick(250)
+  assert.equal(await first, null)
+  const third = read()
+  tick(800)
+  assert.equal(jobs.length, 1)
+  jobs[0].resolve(['late'])
+  assert.deepEqual(await second, ['late'])
+  assert.deepEqual(await third, ['late'])
+  assert.deepEqual(await read(), ['late'])
+  assert.equal(log.mock.callCount(), 1)
+})
+
+test('a stuck source is aborted and cannot overwrite its replacement', async t => {
+  const { jobs, read, tick } = setup(t)
+  const first = read()
+  await flush()
+  tick(1500)
+  assert.equal(await first, null)
+  tick(2000)
+  const waiting = read()
+  tick(700)
+  assert.equal(await waiting, null)
+  assert.ok(jobs[0].signal.aborted)
+  assert.equal(jobs.length, 1)
+  const next = read()
+  await flush()
+  jobs[1].resolve(['new'])
+  assert.deepEqual(await next, ['new'])
+  jobs[0].resolve(['old'])
+  await flush()
+  assert.deepEqual(await read(), ['new'])
+  assert.equal(jobs.length, 2)
+})
+
+test('a failed read remains isolated and never returns a previous session', async t => {
+  const { jobs, read, tick, log } = setup(t)
+  const other = sessionReader('Codex', async () => ['available'])
+  const first = read()
+  await flush()
+  jobs[0].resolve(['previous'])
+  await first
+  tick(1000)
+  const pair = Promise.all([read(), other()])
+  await flush()
+  jobs[1].reject(new Error('private CLI output'))
+  assert.deepEqual(await pair, [null, ['available']])
+  assert.equal(log.mock.calls[0].arguments.includes('failed'), true)
+  assert.ok(!JSON.stringify(log.mock.calls[0].arguments).includes('private'))
+  tick(1000)
+  const next = read()
+  await flush()
+  jobs[2].resolve(['back'])
+  assert.deepEqual(await next, ['back'])
+})
+
+test('a late result never extends the maximum snapshot age', async t => {
+  const { jobs, read, tick } = setup(t)
+  const first = read()
+  await flush()
+  tick(3900)
+  assert.equal(await first, null)
+  jobs[0].resolve(['late'])
+  await flush()
+  assert.deepEqual(await read(), ['late'])
+  tick(300)
+  const next = read()
+  await flush()
+  jobs[1].resolve(['fresh'])
+  assert.deepEqual(await next, ['fresh'])
+})
+
+test('sleep invalidates both a cached list and an unfinished read before timers run', async t => {
+  const { jobs, read } = setup(t)
+  t.mock.method(performance, 'now', () => 0)
+  const first = read()
+  await flush()
+  jobs[0].resolve(['cached'])
+  assert.deepEqual(await first, ['cached'])
+  t.mock.timers.setTime(61000)
+  const waiting = read()
+  await flush()
+  assert.equal(jobs.length, 2)
+  t.mock.timers.setTime(121000)
+  const next = read()
+  await flush()
+  assert.ok(jobs[1].signal.aborted)
+  assert.equal(await waiting, null)
+  jobs[2].resolve(['awake'])
+  assert.deepEqual(await next, ['awake'])
+})
+
+test('a delayed callback cannot publish a pre-sleep snapshot or start another read', async t => {
+  const { jobs, read } = setup(t)
+  const first = read()
+  await flush()
+  t.mock.timers.setTime(61000)
+  jobs[0].resolve(['previous'])
+  assert.equal(await first, null)
+  assert.equal(jobs.length, 1)
+  assert.ok(jobs[0].signal.aborted)
+  const next = read()
+  await flush()
+  jobs[1].resolve(['current'])
+  assert.deepEqual(await next, ['current'])
+})

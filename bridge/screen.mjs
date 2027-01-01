@@ -23,10 +23,10 @@ export async function screenDirectory(create = false) {
   return directory
 }
 
-async function processes(pids) {
+async function processes(pids, signal) {
   const { stdout } = await run('/bin/ps', [
     '-ww', '-p', pids.join(','), '-o', 'uid=,pid=,ppid=,pgid=,tpgid=,tty=,comm='
-  ], { timeout: 1000 })
+  ], { timeout: 1000, signal })
   const entries = new Map()
 
   for (const line of stdout.trim().split('\n')) {
@@ -51,7 +51,7 @@ export async function foregroundClaude(pid) {
 }
 
 // Bind the live process tree, never a project name, tab position or focused window
-export async function screenTargets(agents) {
+export async function screenTargets(agents, signal) {
   const targets = new Map()
   const active = agents.filter(item => item.kind === 'interactive' &&
     Number.isSafeInteger(item.pid) && item.pid > 1)
@@ -69,9 +69,9 @@ export async function screenTargets(agents) {
     }
 
     const owners = slots.map(name => Number(name.split('.')[0]))
-    const children = await processes([...owners, ...active.map(item => item.pid)])
+    const children = await processes([...owners, ...active.map(item => item.pid)], signal)
     const parents = [...new Set(active.map(item => children.get(item.pid)?.parent).filter(Boolean))]
-    const wrappers = parents.length ? await processes(parents) : new Map()
+    const wrappers = parents.length ? await processes(parents, signal) : new Map()
 
     for (const { pid } of active) {
       const child = children.get(pid)
@@ -90,7 +90,7 @@ export async function screenTargets(agents) {
       }
 
       // A second window makes the Screen address ambiguous, even if it only runs a shell
-      const { stdout } = await run('/usr/bin/pgrep', ['-P', String(owner)], { timeout: 1000 })
+      const { stdout } = await run('/usr/bin/pgrep', ['-P', String(owner)], { timeout: 1000, signal })
 
       if (stdout.trim() !== String(owner === child.parent ? pid : child.parent)) {
         continue
