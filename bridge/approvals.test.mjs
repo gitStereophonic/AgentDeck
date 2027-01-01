@@ -26,7 +26,7 @@ const focused = {
 }
 
 function setup(t, options = {}) {
-  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1000 })
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: 1000 })
   t.mock.method(performance, 'now', () => Date.now())
   t.mock.method(console, 'error', () => {})
   const agents = ['Alpha', 'Beta'].map((name, i) => ({
@@ -1095,7 +1095,7 @@ test('only the paired Desktop thread can see and decide a Bash request without A
   const job = bashPermission(permission(agent, input), r => queue.bash(agent, r.input, signal), signal)
   await flush()
   const [{ id, expires }] = queue.list(false, undefined, thread)
-  assert.equal(expires - Date.now(), 120000)
+  assert.equal(expires - Date.now(), 900_000)
   assert.deepEqual(queue.list(true), [])
 
   for (const caller of [undefined, other]) {
@@ -1107,12 +1107,34 @@ test('only the paired Desktop thread can see and decide a Bash request without A
   assert.deepEqual(queue.list(false, id, thread)[0].input, input)
   assert.equal(await queue.review(id, async view => {
     assert.deepEqual(view.input, input)
+    t.mock.timers.tick(899_999)
 
     return { action: 'accept', content: { confirmation: 'Bash' } }
   }, signal, thread), 'approved')
   assert.equal((await job).hookSpecificOutput.decision.behavior, 'allow')
   assert.equal(verifyOrigin.mock.callCount(), 2)
   assert.equal(notify.mock.callCount(), 1)
+  assert.equal(await queue.review(id, assert.fail, signal, thread), 'unavailable')
+})
+
+test('a late native tool response cannot extend the Mac deadline or authorize a call', async t => {
+  const thread = randomUUID()
+  const { queue, agents: [agent], signal } = setup(t, {
+    notify: (available, request, setRoute) => setRoute(true, thread),
+    verifyOrigin: async () => true
+  })
+  const job = queue.tool(agent, { toolName: 'Read', input: { file_path: 'example' } }, signal)
+  await flush()
+  const [{ id, expires }] = queue.list(false, undefined, thread)
+  assert.equal(expires - Date.now(), 900_000)
+  t.mock.timers.tick(899_999)
+  const reply = Promise.withResolvers()
+  const review = queue.review(id, () => reply.promise, signal, thread)
+  await flush()
+  t.mock.timers.tick(1)
+  reply.resolve({ action: 'accept', content: { confirmation: 'tool' } })
+  assert.equal(await review, 'expired')
+  assert.equal((await job).status, 'expired')
   assert.equal(await queue.review(id, assert.fail, signal, thread), 'unavailable')
 })
 
@@ -1565,7 +1587,7 @@ test('an origin identified before a skipped notice never becomes a shared reques
   await flush()
   assert.deepEqual(queue.list(), [])
   const [{ id }] = queue.list(false, undefined, thread)
-  t.mock.timers.tick(240001)
+  t.mock.timers.tick(900_001)
   assert.equal((await job).status, 'expired')
   assert.equal(queue.noticeState(id, thread), 'already_closed')
   assert.equal(notify.mock.callCount(), 1)
@@ -1722,7 +1744,7 @@ test('ADV takes exactly 12032 bytes and routes one extra byte to Mac without tru
   assert.deepEqual(queue.list(true), [])
   const [{ id }] = queue.list()
   assert.deepEqual(queue.list(false, id)[0].checkout, checkout)
-  t.mock.timers.tick(240000)
+  t.mock.timers.tick(900_000)
   assert.equal(queue.summary().count, 0)
   assert.equal((await oversized).status, 'expired')
   assert.equal(notify.mock.callCount(), 1)
@@ -1850,7 +1872,33 @@ function advance(t, queue, ms) {
   }
 }
 
-test('Claude receives a single keepalive at 120 s and the original decision after 200 s', async t => {
+test('Mac approvals keep the original Claude stream alive until a single late decision', async t => {
+  const { agents, queue, notify, signal } = setup(t)
+  t.mock.timers.tick(10_001)
+  const writes = []
+  const socket = { write: data => writes.push(data) }
+  const job = waitForClaudeApproval(socket, queue, agents[0], merge, signal)
+  await flush()
+  const [{ id, expires }] = queue.list()
+  assert.equal(expires - Date.now(), 900_000)
+
+  for (let i = 1; i <= 7; i++) {
+    t.mock.timers.tick(120_000)
+    assert.equal(writes.length, i)
+    assert.equal(writes.at(-1), ' ')
+    assert.equal(queue.list()[0].expires, expires)
+  }
+
+  t.mock.timers.tick(59_999)
+  const accept = async () => ({ action: 'accept', content: { confirmation: 'merge' } })
+  assert.equal(await queue.review(id, accept, signal), 'approved')
+  assert.deepEqual(await job, { id, action: 'merge', status: 'approved' })
+  t.mock.timers.tick(120_000)
+  assert.equal(writes.length, 7)
+  assert.equal(notify.mock.callCount(), 1)
+})
+
+test('Claude receives a single keepalive at 120 s and the original decision after 200 s on ADV', async t => {
   const { agents, queue, notify, signal } = setup(t)
   const writes = []
   const socket = { write: data => writes.push(data) }
@@ -1992,7 +2040,7 @@ test('history ends at handoff and cannot reveal a later Mac decision', async t =
   assert.deepEqual(await reports(queue), frame)
   const mac = submit(agent, merge)
   await flush()
-  t.mock.timers.tick(240001)
+  t.mock.timers.tick(900_001)
   assert.equal((await mac).status, 'expired')
   assert.deepEqual(await reports(queue), frame)
 })

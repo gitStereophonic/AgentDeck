@@ -126,12 +126,12 @@ function channel(socket, signal) {
 export async function waitForClaudeApproval(socket, queue, source, proposal, signal) {
   // Existing Claude MCP clients have a 200 s idle limit. Leading JSON
   // whitespace keeps their read alive without sending a second frame
-  const keepAlive = setTimeout(() => socket.write(' '), 120_000)
+  const keepAlive = setInterval(() => socket.write(' '), 120_000)
 
   try {
     return await step('request', () => queue.request(source, proposal, signal), r => r.status)
   } finally {
-    clearTimeout(keepAlive)
+    clearInterval(keepAlive)
   }
 }
 

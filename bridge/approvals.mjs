@@ -70,8 +70,12 @@ function valid({ action, target, text, worktree, paths, ...other }) {
   return true
 }
 
-// The ADV preview carries the remaining lifetime in one byte of seconds
-export const approvalLifetime = 240_000
+export const approvalLifetime = 15 * 60_000
+
+// ADV previews carry seconds in one byte. A handoff retains the original deadline
+function deviceLifetime(action) {
+  return isClaudePermission(action) || action === 'codex' ? 120_000 : 240_000
+}
 
 export function recheckUnavailable(reason) {
   return reason === 'sessions_unavailable' || reason === 'git_unavailable'
@@ -552,7 +556,9 @@ export function approvalQueue(listAgents, {
       return { status: initial.error, ...initial.details }
     }
 
-    if (deviceOnly && remainingConnection({ proposal, deviceOnly }) <= 0) {
+    const connected = remainingConnection({ proposal, deviceOnly }) > 0
+
+    if (deviceOnly && !connected) {
       record('route', 'adv_lost')
 
       return { status: 'fallback' }
@@ -566,13 +572,15 @@ export function approvalQueue(listAgents, {
       return { status: 'queue_full' }
     }
 
-    const ttl = ['bash', 'tool', 'codex'].includes(proposal.action) ? Math.min(lifetime, 120_000) : lifetime
+    const fits = connected && fitsDevice(initial.view)
+    const paged = connected && !fits && isClaudePermission(proposal.action) && performance.now() < pagedUntil
+    const ttl = fits || paged ? Math.min(lifetime, deviceLifetime(proposal.action)) : lifetime
 
     return new Promise(resolve => {
       const created = Date.now()
       const entry = {
         id: randomUUID(), ...initial, proposal, signal, resolve, round: Promise.withResolvers(),
-        created, expires: created + ttl, deviceOnly
+        created, expires: created + ttl, deviceOnly, paged
       }
       entry.cancel = () => finish(entry, 'cancelled')
       entry.timer = setTimeout(() => finish(entry, 'expired'), ttl)
@@ -580,12 +588,7 @@ export function approvalQueue(listAgents, {
       pending.set(entry.id, entry)
       record('queue', 'pending')
 
-      const connected = remainingConnection(entry) > 0
-
-      const fits = connected && fitsDevice(entry.view)
-      entry.paged = connected && !fits && isClaudePermission(proposal.action) && performance.now() < pagedUntil
-
-      if (fits || entry.paged) {
+      if (fits || paged) {
         entry.alert = approvalAlert()
         generation = (generation + 1) & 255
         token = alertToken(token)
