@@ -7,7 +7,7 @@ import { bashInput, codexShellText, inspectBash } from './bash-permission.mjs'
 import { isClaudePermission, toolProposal } from './tool-permission.mjs'
 import { projectTrust } from './approval-trust.mjs'
 import { scratchRegistry, scratchRequests } from './approval-scratch.mjs'
-import { diagnostic, diagnosticError, record, step } from './approval-diagnostics.mjs'
+import { deliveryTrace, diagnostic, diagnosticError, record, step } from './approval-diagnostics.mjs'
 
 const fields = new Map([
   ['commit', ['text']],
@@ -360,6 +360,7 @@ export function approvalQueue(listAgents, {
       setTimeout(id => closed.delete(id), 300_000, entry.id).unref()
     }
 
+    entry.trace('delivery_end', status)
     entry.round.resolve(status)
     entry.resolve({ status, id: entry.id, action: entry.proposal.action, ...(reason ? { reason } : {}) })
 
@@ -425,12 +426,14 @@ export function approvalQueue(listAgents, {
   function sendToMac(entry) {
     const privateReview = isClaudePermission(entry.proposal.action)
     entry.route = null
+    entry.trace('delivery', 'mac_lookup')
 
     if (!notify) {
       if (privateReview) {
         finish(entry, 'fallback')
       } else {
         entry.route = 'shared'
+        entry.trace('delivery', 'shared')
       }
 
       return
@@ -448,6 +451,10 @@ export function approvalQueue(listAgents, {
           return
         }
 
+        if (!entry.originThread) {
+          entry.trace('delivery', direct ? 'direct' : 'shared')
+        }
+
         // A failed or ambiguous notification must not publish a verified route in the shared list
         entry.originThread = direct ? threadId : undefined
 
@@ -457,7 +464,16 @@ export function approvalQueue(listAgents, {
       }
     }
 
-    step('notify', () => notify(available, { id, source, proposal, created, expires }, setRoute)).catch(() => {
+    const notice = outcome => {
+      if (outcome === 'skipped') {
+        outcome = pending.has(id) && Date.now() < expires ? 'claimed' : 'closed'
+      }
+
+      entry.trace('notice', outcome)
+    }
+    step('notify', () => notify(available, { id, source, proposal, created, expires }, setRoute, notice)).catch(() => {
+      notice('failed')
+
       if (available()) {
         record('route', privateReview || entry.route === 'direct' ? 'check_origin' : 'check_shared')
       }
@@ -480,6 +496,7 @@ export function approvalQueue(listAgents, {
     }
 
     endDevice(entry, 'handoff', reason)
+    entry.trace('delivery', 'adv_handoff')
     clearTimeout(entry.connectionTimer)
     generation = (generation + 1) & 255
     record('route', reason)
@@ -580,7 +597,7 @@ export function approvalQueue(listAgents, {
       const created = Date.now()
       const entry = {
         id: randomUUID(), ...initial, proposal, signal, resolve, round: Promise.withResolvers(),
-        created, expires: created + ttl, deviceOnly, paged
+        created, expires: created + ttl, deviceOnly, paged, trace: deliveryTrace(proposal.action)
       }
       entry.cancel = () => finish(entry, 'cancelled')
       entry.timer = setTimeout(() => finish(entry, 'expired'), ttl)
@@ -589,6 +606,7 @@ export function approvalQueue(listAgents, {
       record('queue', 'pending')
 
       if (fits || paged) {
+        entry.trace('delivery', 'adv')
         entry.alert = approvalAlert()
         generation = (generation + 1) & 255
         token = alertToken(token)
@@ -646,12 +664,22 @@ export function approvalQueue(listAgents, {
     return 'unavailable'
   }
 
-  function opened(id, threadId) {
-    const entry = pending.get(id)
-
+  function claim(entry, threadId) {
     if (entry?.originThread && entry.originThread === threadId) {
       entry.opened = true
       entry.route = 'direct'
+    }
+  }
+
+  function opened(id, threadId, error) {
+    const entry = pending.get(id)
+
+    if (entry && canReview(entry, threadId)) {
+      entry.trace('delivery', error ? 'preview_failed' : 'preview_sent')
+
+      if (!error) {
+        claim(entry, threadId)
+      }
     }
   }
 
@@ -758,6 +786,7 @@ export function approvalQueue(listAgents, {
       entry.receivedAt = Date.now()
       entry.retryReason = undefined
       record('device_answer', 'received')
+      entry.trace('delivery', 'adv_answer')
     }
 
     if (word !== entry.proposal.action) {
@@ -834,6 +863,7 @@ export function approvalQueue(listAgents, {
     }
 
     entry.ticket = randomUUID()
+    entry.trace('delivery', 'adv_preview')
     entry.receivedAt = undefined
     entry.retryReason = undefined
     entry.needsPreview = false
@@ -928,9 +958,10 @@ export function approvalQueue(listAgents, {
     }
 
     if (isClaudePermission(entry.proposal.action)) {
-      opened(id, threadId)
+      claim(entry, threadId)
     }
 
+    entry.trace('delivery', 'review_started')
     entry.reviewing = true
     const round = entry.round
     // Losing the Desktop transport ends only this review. Do not reopen it
@@ -946,6 +977,8 @@ export function approvalQueue(listAgents, {
       }
 
       if (recheckUnavailable(reason)) {
+        entry.trace('delivery', 'recheck_unavailable')
+
         return reason
       }
 
@@ -954,12 +987,15 @@ export function approvalQueue(listAgents, {
       }
 
       if (signal.aborted) {
+        entry.trace('delivery', 'review_disconnected')
+
         return 'unavailable'
       }
 
       // A decision on ADV or expiry must also release the waiting Desktop review
+      const written = error => entry.trace('delivery', error ? 'form_failed' : 'form_sent')
       const reply = await Promise.race([
-        ask(structuredClone({ id, expires: entry.expires, ...entry.view })),
+        ask(structuredClone({ id, expires: entry.expires, ...entry.view }), written),
         round.promise,
         disconnected.promise
       ])
@@ -969,8 +1005,12 @@ export function approvalQueue(listAgents, {
       }
 
       if (signal.aborted) {
+        entry.trace('delivery', 'form_disconnected')
+
         return 'unavailable'
       }
+
+      entry.trace('delivery', 'reply_received')
 
       if (reply?.action === 'decline' || reply?.action === 'cancel') {
         return decide(entry, reply.action === 'decline' ? 'decline' : null)
@@ -981,11 +1021,15 @@ export function approvalQueue(listAgents, {
       if (reply?.action !== 'accept' || typeof confirmation !== 'string' ||
           !/^[A-Za-z ]+$/.test(confirmation) || confirmation.toLowerCase() !== entry.proposal.action ||
           !isDeepStrictEqual(reply.content, { confirmation })) {
+        entry.trace('delivery', 'invalid_reply')
+
         return 'invalid_reply'
       }
 
       return await decide(entry, entry.proposal.action)
     } catch {
+      entry.trace('delivery', signal.aborted ? 'form_disconnected' : 'review_failed')
+
       return 'unavailable'
     } finally {
       signal.removeEventListener('abort', disconnected.resolve)

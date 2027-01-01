@@ -20,6 +20,34 @@ export function traceApproval(side, run) {
   return context.run(side + '-' + ++serial, run)
 }
 
+// Preview, review and device callbacks can all arrive on different connections
+export function deliveryTrace(action) {
+  const write = AsyncLocalStorage.bind(record)
+  const start = performance.now()
+  const kind = ['bash', 'tool', 'codex', 'scratch'].includes(action) ? action : 'mcp'
+  let last = 'queued'
+  let closed = false
+  write('delivery_start', kind, start)
+
+  return (stage, outcome) => {
+    if (closed && stage !== 'notice') {
+      return
+    }
+
+    if (stage === 'delivery') {
+      last = outcome
+    } else if (stage === 'delivery_end') {
+      closed = true
+
+      if (outcome === 'expired') {
+        write('expired_at', last, start)
+      }
+    }
+
+    write(stage, outcome, start)
+  }
+}
+
 export function diagnosticError(reason) {
   const error = new Error('Approval operation failed')
   failures.set(error, { reason })

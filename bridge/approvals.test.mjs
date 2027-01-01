@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import { test as nodeTest } from 'node:test'
 import { setImmediate as flush } from 'node:timers/promises'
 import { supportsReview, waitForClaudeApproval } from './approval-channel.mjs'
+import { traceApproval } from './approval-diagnostics.mjs'
 import { approvalOrigin, matchesTurn, permissionSource } from './approval-origin.mjs'
 import { approvalQueue, bashDetails, codexInput, pendingProposal, toolDetails } from './approvals.mjs'
 import { bashInput, bashPermission } from './bash-permission.mjs'
@@ -1577,6 +1578,99 @@ test('missing and ambiguous sessions stay out of both inboxes with distinct priv
   agents.pop()
   await check('empty_list')
   assert.doesNotMatch(JSON.stringify(log.calls), new RegExp(agent.sessionId + '|/demo|Merge topic'))
+})
+
+test('delivery logs follow the original calls across interleaved previews, forms and expiry', async t => {
+  const thread = randomUUID()
+  const notices = []
+  const { agents, queue, signal } = setup(t, {
+    notify: (available, request, setRoute, notice) => {
+      setRoute(true, thread)
+      notices.push(notice)
+    },
+    verifyOrigin: async () => true
+  })
+  const first = traceApproval('bridge', () => queue.bash(agents[0], { command: 'echo private-value' }, signal))
+  const second = traceApproval('bridge', () =>
+    queue.tool(agents[1], { toolName: 'Read', input: { file_path: 'private-path' } }, signal))
+  await flush()
+  const list = queue.list(false, undefined, thread)
+  const a = list.find(item => item.action === 'bash').id
+  const b = list.find(item => item.action === 'tool').id
+  const log = () => console.error.mock.calls.map(call => call.arguments)
+  const trace = action => log().find(row => row[3] === 'delivery_start' && row[4] === action)[2]
+  const stages = id => log().filter(row => row[2] === id).map(row => row[3] + '=' + row[4])
+  const origin = trace('bash')
+  const other = trace('tool')
+  assert.notEqual(origin, other)
+  t.mock.timers.tick(200)
+  traceApproval('bridge', () => queue.opened(a, thread))
+  await traceApproval('bridge', () => queue.review(a, async (view, written) => {
+    written()
+    t.mock.timers.tick(400)
+
+    return { action: 'decline' }
+  }, signal, thread))
+  assert.equal((await first).status, 'declined')
+  assert.deepEqual(stages(origin).filter(s => s.startsWith('delivery=')), [
+    'delivery=mac_lookup', 'delivery=direct', 'delivery=preview_sent', 'delivery=review_started',
+    'delivery=form_sent', 'delivery=reply_received'
+  ])
+  assert.ok(stages(origin).includes('delivery_end=declined'))
+  assert.equal(log().find(row => row[2] === origin && row[4] === 'form_sent')[5], 200)
+  assert.ok(!stages(other).includes('delivery=reply_received'))
+  queue.opened(b, thread, new Error('private failure'))
+  assert.ok(stages(other).includes('delivery=preview_failed'))
+  t.mock.timers.tick(900000)
+  assert.equal((await second).status, 'expired')
+  assert.ok(stages(other).includes('expired_at=preview_failed'))
+  assert.ok(stages(other).includes('delivery_end=expired'))
+  assert.equal(notices.length, 2)
+
+  for (const privateValue of [a, b, thread, agents[0].sessionId, agents[1].sessionId, 'private-', 'private failure', '/demo']) {
+    assert.ok(!JSON.stringify(log()).includes(privateValue))
+  }
+})
+
+test('a claimed preview, failed recheck and disconnected form have distinct outcomes', async t => {
+  const thread = randomUUID()
+  let notice
+  const { queue, agents, submit } = setup(t, {
+    fitsDevice: () => false,
+    notify: (available, request, setRoute, report) => {
+      setRoute(true, thread)
+      notice = report
+    }
+  })
+  const events = () => console.error.mock.calls.map(({ arguments: row }) => row[3] + '=' + row[4])
+  const first = submit(agents[0], merge)
+  await flush()
+  const [{ id }] = queue.list(false, undefined, thread)
+  queue.opened(id, thread)
+  notice('skipped')
+  const closed = notice
+  const client = new AbortController()
+  const pending = queue.review(id, (view, written) => {
+    written()
+    client.abort()
+
+    return new Promise(() => {})
+  }, client.signal, thread)
+  assert.equal(await pending, 'unavailable')
+  assert.ok(events().includes('notice=claimed'))
+  assert.ok(events().includes('delivery=form_disconnected'))
+  assert.equal(queue.summary().count, 1)
+  const next = submit(agents[1], merge)
+  await flush()
+  notice('recheck_failed')
+  assert.ok(events().includes('notice=recheck_failed'))
+  t.mock.timers.tick(900000)
+  assert.equal((await first).status, 'expired')
+  assert.equal((await next).status, 'expired')
+  closed('skipped')
+  assert.ok(events().includes('expired_at=form_disconnected'))
+  assert.ok(events().includes('notice=closed'))
+  assert.ok(!events().includes('delivery_end=declined'))
 })
 
 test('an origin identified before a skipped notice never becomes a shared request', async t => {

@@ -230,11 +230,7 @@ async function serve(socket, queue, questions, prompts) {
 
       record('list', 'available')
 
-      return send({ result: items }, error => {
-        if (!error) {
-          queue.opened(request.id, request.threadId)
-        }
-      })
+      return send({ result: items }, error => queue.opened(request.id, request.threadId, error))
     }
 
     record('list', items.length ? 'available' : 'empty')
@@ -245,8 +241,8 @@ async function serve(socket, queue, questions, prompts) {
       return send({ result: { status: 'client_update_required' } })
     }
 
-    const status = await step('review', () => queue.review(request.id, async question => {
-      send({ question })
+    const status = await step('review', () => queue.review(request.id, async (question, written) => {
+      send({ question }, written)
 
       return await step('form_reply', read)
     }, signal, request.threadId), value => value)
@@ -260,7 +256,7 @@ export async function startApprovals(listAgents, questions, identifySession) {
   const queue = approvalQueue(listAgents, {
     fitsDevice, identifySession,
     verifyOrigin: (request, threadId) => verifyPermissionOrigin(folder, request, threadId),
-    notify: (available, request, setRoute) => notifyCodex(folder, available, request, setRoute)
+    notify: (available, request, setRoute, notice) => notifyCodex(folder, available, request, setRoute, notice)
   })
   const prompts = localPrompts(identifySession, owner => queue.hasSession(owner.id) || questions.has(owner.key))
   const path = join(await directory(true), process.pid + '.sock')
