@@ -1,11 +1,11 @@
-import { execFile, spawn } from 'node:child_process'
+import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { lstat, mkdir, readdir } from 'node:fs/promises'
 import { connect, createServer } from 'node:net'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { promisify } from 'node:util'
+import { listenForApprovals, selectSocket } from './approval-socket.mjs'
 import { approvalLifetime, approvalQueue } from './approvals.mjs'
 import { notifyCodex, verifyPermissionOrigin } from './approval-notify.mjs'
 import { permissionSource } from './approval-origin.mjs'
@@ -269,54 +269,15 @@ export async function startApprovals(listAgents, questions, identifySession) {
       .catch(() => socket.destroy()).finally(() => socket.end())
   })
   server.maxConnections = 36
-  server.listen(path)
-  await once(server, 'listening')
+  const close = await listenForApprovals(server, path)
 
-  return { server, summary: queue.summary, prompts }
-}
-
-// A PID can be reassigned while a socket from an earlier Bridge is still on disk
-async function socketOwners(dir, candidates) {
-  const pids = candidates.map(name => name.split('.')[0])
-  const { stdout } = await promisify(execFile)('/usr/sbin/lsof',
-    ['-nP', '-a', '-p', pids.join(','), '-U', '-Fn'], { timeout: 2000 })
-  const owners = new Set()
-  let name
-
-  for (const line of stdout.split('\n')) {
-    if (/^p\d+$/.test(line)) {
-      name = line.slice(1) + '.sock'
-    } else if (name && line === 'n' + join(dir, name)) {
-      owners.add(name)
-    }
-  }
-
-  return candidates.filter(candidate => owners.has(candidate))
+  return { server, close, summary: queue.summary, prompts }
 }
 
 async function findBridge() {
   const dir = await directory()
-  const candidates = (await readdir(dir)).filter(name => {
-    if (!/^[1-9]\d*\.sock$/.test(name)) {
-      return false
-    }
 
-    try {
-      process.kill(parseInt(name, 10), 0)
-
-      return true
-    } catch {
-      return false
-    }
-  })
-
-  const live = candidates.length > 1 ? await step('socket_owners', () => socketOwners(dir, candidates)) : candidates
-
-  if (live.length !== 1) {
-    throw diagnosticError(live.length ? 'multiple_bridges' : 'bridge_missing')
-  }
-
-  return join(dir, live[0])
+  return selectSocket(dir, await readdir(dir))
 }
 
 export async function callApprovals(request, signal, ask) {

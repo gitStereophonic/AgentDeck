@@ -356,7 +356,7 @@ async function dictate(req, res) {
   }
 }
 
-createServer(async (req, res) => {
+const http = createServer(async (req, res) => {
   res.setHeader('Cache-Control', 'no-store')
   res.setHeader('Content-Security-Policy', "default-src 'self'; frame-ancestors 'none'; base-uri 'none'")
   res.setHeader('X-Content-Type-Options', 'nosniff')
@@ -513,6 +513,17 @@ createServer(async (req, res) => {
 }).listen(port, host, () => {
   startApprovals(listAgents, questions, identifySession).then(service => {
     approvals = service
+
+    function shutdown() {
+      process.off('SIGINT', shutdown)
+      process.off('SIGTERM', shutdown)
+      setTimeout(() => process.exit(1), 5000).unref()
+      Promise.all([service.close(), http[Symbol.asyncDispose]()])
+        .then(() => process.exit(0), () => process.exit(1))
+    }
+
+    process.once('SIGINT', shutdown)
+    process.once('SIGTERM', shutdown)
   }).catch(() => console.error('Local approval channel unavailable'))
   startWhisper()
   console.log('AgentDeck · ' + origin)
