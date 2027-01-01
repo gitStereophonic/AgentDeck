@@ -28,28 +28,28 @@ export function permissionSource(pid, request, signal) {
   }
 
   let pinned
-  source.hook = (owner, proposal, peer, last, recorded) => {
+  source.hook = (owner, proposal, peer, prompt, last, recorded) => {
     if (signal.aborted || agentId !== undefined || owner.pid !== pid || owner.sessionId !== sessionId ||
         owner.cwd !== cwd || !isDeepStrictEqual(proposal, expected)) {
       return false
     }
 
-    if (typeof promptId !== 'string' || !uuid.test(promptId) || peer.promptId !== promptId ||
-        (peer.turnPromptId !== undefined && peer.turnPromptId !== promptId)) {
+    if (typeof promptId !== 'string' || !uuid.test(promptId) || prompt.promptId !== promptId ||
+        (prompt.turnPromptId !== undefined && prompt.turnPromptId !== promptId)) {
       record('permission_origin', 'prompt_mismatch')
 
       return false
     }
 
     // The journal may catch up, but a recorded call must never disappear or change
-    if (pinned && (peer.uuid !== pinned.peer || (pinned.recorded && !recorded) ||
+    if (pinned && (peer.uuid !== pinned.peer || prompt.uuid !== pinned.prompt || (pinned.recorded && !recorded) ||
         (pinned.recorded === recorded && last.uuid !== pinned.last))) {
       return false
     }
 
     if (!pinned || pinned.recorded !== recorded) {
       record('permission_origin', recorded ? 'transcript' : 'live_hook')
-      pinned = { peer: peer.uuid, last: last.uuid, recorded }
+      pinned = { peer: peer.uuid, prompt: prompt.uuid, last: last.uuid, recorded }
     }
 
     return true
@@ -71,8 +71,7 @@ function unmatched(reason) {
   return false
 }
 
-// Only explicit MCP proposals may follow a verified continuation. Native
-// permissions remain bound to the original prompt and its live hook
+// A task completion can establish the destination, never the decision
 const identifier = /^[\w-]{1,128}$/
 const approvals = 'mcp__agentdeck_approvals__request'
 
@@ -218,7 +217,7 @@ function tracker(chain) {
   return { collect, consume }
 }
 
-function continuation(rows, peer, last) {
+function continuation(rows, peer, last, requireMcpTask) {
   if (peer.isMeta !== true || peer.promptSource !== 'system' || peer.turnOrigin !== 'peer' ||
       !Number.isSafeInteger(peer.origin.verifiedPeerPid) || peer.origin.verifiedPeerPid <= 1 ||
       !uuid.test(peer.promptId) || peer.turnPromptId !== peer.promptId) {
@@ -265,6 +264,10 @@ function continuation(rows, peer, last) {
     }
 
     if (row.subtype === 'compact_boundary') {
+      if (requireMcpTask) {
+        return 'permission_turn_changed'
+      }
+
       if (boundary || !chain.has(row.uuid) || row.type !== 'system' || row.parentUuid !== null ||
           row.compactMetadata?.trigger !== 'auto' ||
           row.compactMetadata.preservedSegment?.tailUuid !== row.logicalParentUuid) {
@@ -311,6 +314,10 @@ function continuation(rows, peer, last) {
 
     const task = row.origin?.kind === 'task-notification'
     const expected = task ? notification(row) : row.origin?.kind === 'peer' && handback(row)
+
+    if (requireMcpTask && expected?.type !== 'mcp') {
+      return 'permission_turn_changed'
+    }
 
     if (!expected || !tasks.consume(expected)) {
       return task ? 'task_unverified' : row.origin?.handback ? 'handback_unverified' : 'new_input'
@@ -365,7 +372,9 @@ export function matchesTurn(data, messageId, { source, proposal, created }) {
     return unmatched('receipt_mismatch')
   }
 
-  if (permission && (prompt !== peer || proposal.agentId)) {
+  const liveBash = proposal.action === 'bash' && Boolean(hook)
+
+  if (permission && (proposal.agentId !== undefined || (prompt !== peer && !liveBash))) {
     return unmatched('permission_turn_changed')
   }
 
@@ -385,7 +394,7 @@ export function matchesTurn(data, messageId, { source, proposal, created }) {
   }
 
   if (prompt !== peer) {
-    const result = continuation(rows, peer, last)
+    const result = continuation(rows, peer, last, liveBash)
 
     if (typeof result === 'string') {
       return unmatched(result)
@@ -393,7 +402,9 @@ export function matchesTurn(data, messageId, { source, proposal, created }) {
 
     record('origin_detail', result.reason)
 
-    return true
+    if (!permission) {
+      return true
+    }
   }
 
   const completed = new Set()
@@ -406,7 +417,8 @@ export function matchesTurn(data, messageId, { source, proposal, created }) {
     }
 
     if (row === prompt) {
-      return !hook || hook(source, proposal, row, last, recorded)
+      // The relay identifies the chat, the live hook identifies the active prompt
+      return !hook || hook(source, proposal, peer, prompt, last, recorded)
     }
 
     if (!recorded && results(row)) {
@@ -420,7 +432,7 @@ export function matchesTurn(data, messageId, { source, proposal, created }) {
       const blocks = row.message?.content
 
       if (!Array.isArray(blocks) || blocks.some(b => b.type === 'tool_use' && (!b.id || !completed.has(b.id)))) {
-        return false
+        return unmatched('unresolved_call')
       }
     }
   }

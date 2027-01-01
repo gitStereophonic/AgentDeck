@@ -1137,9 +1137,8 @@ test('losing ADV hands Bash to its origin once and invalidates the device ticket
   assert.equal((await job).status, 'declined')
 })
 
-function relayCase(t) {
+function relayCase(t, sessionId = randomUUID()) {
   const log = t.mock.method(console, 'error', () => {})
-  const sessionId = randomUUID()
   const proposal = { action: 'push', target: 'origin' }
   const created = Date.now()
   const source = { sessionId }
@@ -1234,6 +1233,112 @@ function relayCase(t) {
 
   return { rows, peer, check, tool, background, handback, notify, compact, log }
 }
+
+test('a background MCP completion routes a separate live Bash review to the original chat without ADV', async t => {
+  const thread = randomUUID()
+  const matches = request => matchesTurn(rows.map(row => JSON.stringify(row)).join('\n'), peer.uuid, request)
+  const notify = t.mock.fn((available, request, setRoute) => setRoute(matches(request), thread))
+  const verifyOrigin = t.mock.fn(async (request, id) => id === thread && matches(request))
+  const { queue, agents: [agent], signal } = setup(t, { notify, verifyOrigin })
+  const { peer, rows, background, notify: complete } = relayCase(t, agent.sessionId)
+  background()
+  const notice = complete('example')
+  const input = { command: 'printf private-value' }
+  const event = { ...permission(agent, input), prompt_id: notice.promptId }
+  const job = bashPermission(event, request =>
+    queue.bash(permissionSource(agent.pid, request, signal), request.input, signal), signal)
+  await flush()
+  const [item] = queue.list(false, undefined, thread)
+  assert.equal(item?.action, 'bash')
+  assert.deepEqual(queue.list(), [])
+  assert.deepEqual(queue.list(false, item.id, randomUUID()), [])
+  assert.equal(verifyOrigin.mock.callCount(), 0)
+  rows.push({
+    type: 'assistant', sessionId: agent.sessionId, uuid: randomUUID(), parentUuid: notice.uuid,
+    timestamp: new Date().toISOString(), message: { content: [{ type: 'tool_use', name: 'Bash', id: 'shell', input }] }
+  })
+  const ask = t.mock.fn(async view => {
+    assert.deepEqual(view.input, input)
+
+    return { action: 'accept', content: { confirmation: 'Bash' } }
+  })
+  assert.equal(await queue.review(item.id, ask, signal, thread), 'approved')
+  assert.equal((await job).hookSpecificOutput.decision.behavior, 'allow')
+  assert.equal(verifyOrigin.mock.callCount(), 2)
+  assert.equal(notify.mock.callCount(), 1)
+  assert.equal(ask.mock.callCount(), 1)
+  assert.equal(await queue.review(item.id, assert.fail, signal, thread), 'unavailable')
+  assert.doesNotMatch(JSON.stringify(console.error.mock.calls), /private-value/)
+})
+
+test('Bash after an MCP task needs the current hook, exact launch, prompt and invocation on every check', t => {
+  const { peer, rows, background, notify } = relayCase(t)
+  const result = background()
+  const notice = notify('example')
+  const { sessionId } = peer
+  const input = { command: 'printf original' }
+  const proposal = { action: 'bash', input }
+  const controller = new AbortController()
+  const source = (changes = {}) => permissionSource(10, {
+    sessionId, op: 'bash', cwd: '/demo', input, promptId: notice.promptId, ...changes
+  }, controller.signal)
+  const created = Date.now()
+  const call = { type: 'tool_use', name: 'Bash', id: 'shell', input }
+  const last = { type: 'assistant', sessionId, uuid: randomUUID(), parentUuid: notice.uuid,
+    timestamp: new Date(created).toISOString(), message: { content: [call] } }
+  const check = (owner, extra = [last]) => matchesTurn([...rows, ...extra].map(row =>
+    JSON.stringify(row)).join('\n'), peer.uuid, { source: owner, proposal, created })
+  const live = source()
+  assert.equal(check(live), true)
+  assert.equal(check(live, []), false)
+  assert.equal(check(live, [{ ...last, uuid: randomUUID() }]), false)
+
+  for (const change of [{ promptId: undefined }, { promptId: peer.promptId }, { agentId: 'child' },
+    { input: { ...input, timeout: 30 } }]) {
+    assert.equal(check(source(change)), false)
+  }
+
+  assert.equal(check(source(), [{ ...last, parentUuid: peer.uuid }]), false)
+  assert.equal(check(source(), [{ ...last, timestamp: new Date(created - 31000).toISOString() }]), false)
+  assert.equal(check(source(), [{ ...last, message: { content: [{ ...call, input: {} }] } }]), false)
+  result.sourceToolAssistantUUID = randomUUID()
+  assert.equal(check(live), false)
+  result.sourceToolAssistantUUID = result.parentUuid
+  const oldUuid = notice.uuid
+  notice.uuid = randomUUID()
+  last.parentUuid = notice.uuid
+  assert.equal(check(live), false)
+  notice.uuid = oldUuid
+  last.parentUuid = oldUuid
+  assert.equal(check(live), true)
+  controller.abort()
+  assert.equal(check(live), false)
+})
+
+test('other continuations cannot route live Bash even if they can route an explicit proposal', t => {
+  const input = { command: 'printf example' }
+
+  for (const kind of ['shell', 'agent', 'compact']) {
+    const { peer, tool, handback, compact, notify, check, rows } = relayCase(t)
+
+    if (kind === 'shell') {
+      tool('Bash', { run_in_background: true }, { backgroundTaskId: 'local', interrupted: false }, '', 'cmd')
+      notify('local', 'cmd')
+    } else if (kind === 'agent') {
+      tool('Agent', {}, { status: 'async_launched', isAsync: true, agentId: 'child' })
+      handback('child')
+    } else {
+      compact()
+    }
+
+    assert.equal(check(), true)
+    const source = permissionSource(10, {
+      sessionId: peer.sessionId, op: 'bash', cwd: '/demo', input, promptId: rows.at(-1).promptId
+    }, new AbortController().signal)
+    const data = rows.map(row => JSON.stringify(row)).join('\n')
+    assert.equal(matchesTurn(data, peer.uuid, { source, proposal: { action: 'bash', input }, created: Date.now() }), false)
+  }
+})
 
 test('a completed approval in the background preserves routing only for a fresh exact MCP call', t => {
   const { background, notify, check, log, peer } = relayCase(t)
